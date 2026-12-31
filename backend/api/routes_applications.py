@@ -1059,8 +1059,8 @@ def prep_bundle(app_id: str, db: Session = Depends(get_db)):
         sal = money(job.salary_min, job.salary_max)
         if sal:
             from backend.api.routes_jobs import _salary_state
-            guess = _salary_state(job) == "estimated"
-            add(("- Estimated salary (from H-1B filings, not from the posting): " if guess else "- Listed salary: ") + sal)
+            add(("- Estimated salary (from the employer's H-1B filings, not the posting): "
+                 if _salary_state(job) == "estimated" else "- Listed salary: ") + sal)
         if job_link(job):
             add("- Posting: " + job_link(job))
     add("- Stage: " + (app.status or "applied").capitalize())
@@ -1159,9 +1159,10 @@ def _app_to_dict(a: Application, lookup=None, tailored=None, has_cover_letter=Fa
         "location": job.location if job else None,
         "salary_min": job.salary_min if job else None,
         "salary_max": job.salary_max if job else None,
-        # as the feed says it: what the posting states, never the H-1B estimate
-        "pay": _pay(job) if job else None,
+        # as on the job (routes_jobs): the pay as stated, and whether the yearly figure is only an estimate
         "salary_state": _salary_state(job) if job else "unknown",
+        "salary_source": job.salary_source if job else None,
+        "pay": _pay(job) if job else None,
         "source": job.source if job else None,
         "has_cached_page": bool(job.cached_page_html) if job else False,
         "discovered_at": job.discovered_at.isoformat() if (job and job.discovered_at) else None,

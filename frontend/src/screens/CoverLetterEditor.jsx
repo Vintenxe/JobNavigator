@@ -26,6 +26,7 @@ const UI_KEY = 'v2_cl_sections'
 const loadUI = () => { try { return JSON.parse(localStorage.getItem(UI_KEY)) || {} } catch { return {} } }
 
 import { ago } from '../time'
+import { webLink } from '../linkKinds'
 
 // Contact-item cells are 1:1 with the Résumé editor's header — both are `Input` now.
 
@@ -406,8 +407,8 @@ export default function CoverLetterEditor() {
               {doc.job_id && (
                 <MenuItem icon="☰" onClick={() => { setMenuOpen(false); navigate(`/feed?job=${doc.job_id}`) }}>View job in feed</MenuItem>
               )}
-              {doc.job_url && (
-                <MenuItem icon="↗" href={doc.job_url} target="_blank" onClick={() => setMenuOpen(false)}>Open job posting</MenuItem>
+              {webLink(doc.job_url) && (
+                <MenuItem icon="↗" href={webLink(doc.job_url)} target="_blank" onClick={() => setMenuOpen(false)}>Open job posting</MenuItem>
               )}
               <MenuItem danger icon="✕" onClick={remove}>Delete letter</MenuItem>
             </Menu>
