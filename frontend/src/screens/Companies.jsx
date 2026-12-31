@@ -7,6 +7,7 @@ import { useToasts, ToastStack } from '../Toast'
 import ConfirmDialog from '../ConfirmDialog'
 import CopyFrom from '../CopyFrom'
 import { useSettled, useWarm, NBSP, DASH } from '../hooks'
+import { webLink } from '../linkKinds'
 import { Button, DashedAdd, Dot, Drawer as UiDrawer, FlaskGlyph, FooterRow, HeaderRow, Heading, Helper, IconButton, Input, Label, Link, Menu, MenuItem, ModalPanel, Mono, Notice, PageTitle, Pill, Row, Rule, SearchInput, Segmented, ShowMore, Spinner, TableHead, TableRow, Tag } from '../ui'
 import '../theme.css'
 
@@ -562,7 +563,7 @@ export default function Companies() {
                 {menuId === c.id && (
                   <Menu ariaLabel={`${c.name} actions`} onDismiss={() => setMenuId(null)} style={{ position: 'absolute', top: '100%', right: 0, zIndex: 40, marginTop: 4, width: 236, textAlign: 'left' }}>
                     <MenuItem icon="✎" onClick={() => { setMenuId(null); openDrawer(c) }}>Edit config</MenuItem>
-                    {urls.length > 0 && <MenuItem icon="↗" onClick={() => { setMenuId(null); urls.forEach((u) => window.open(u, '_blank', 'noopener,noreferrer')) }}>{urls.length > 1 ? `Open ${urls.length} career pages` : 'Open career page'}</MenuItem>}
+                    {urls.length > 0 && <MenuItem icon="↗" onClick={() => { setMenuId(null); urls.filter(webLink).forEach((u) => window.open(u, '_blank', 'noopener,noreferrer')) }}>{urls.length > 1 ? `Open ${urls.length} career pages` : 'Open career page'}</MenuItem>}
                     <MenuItem icon="☰" href={`/feed?company=${encodeURIComponent(c.name)}`}
                       onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; e.preventDefault(); setMenuId(null); navigate(`/feed?company=${encodeURIComponent(c.name)}`) }}>View jobs in feed</MenuItem>
                     <MenuItem danger icon="✕" onClick={() => { setMenuId(null); deleteCompany(c) }}>Delete company</MenuItem>
@@ -1003,7 +1004,7 @@ function TestModal({ test, onClose, showShots, setShowShots }) {
                 <span style={{ flex: '0 0 62px' }}><span style={{ fontSize: 9.5, letterSpacing: '.06em', textTransform: 'uppercase', padding: '2px 7px', borderRadius: 'var(--radius-control)', background: st.tagBg, color: st.tagFg }}>{st.tag}</span></span>
                 <span title={st.reason} style={{ flex: '0 0 260px', fontSize: 11, color: st.reasonFg, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', paddingRight: 10 }}>{st.reason}</span>
                 {/* Link takes `rel`, so the ↗ isn't a hand-written anchor; it keeps the row's own 11px glyph size */}
-                <span style={{ flex: '0 0 40px', textAlign: 'right' }}><Link href={j.url} target="_blank" rel="noopener noreferrer" style={{ fontSize: 11, fontWeight: 400, lineHeight: 'inherit' }}>↗</Link></span>
+                <span style={{ flex: '0 0 40px', textAlign: 'right' }}>{webLink(j.url) && <Link href={webLink(j.url)} target="_blank" rel="noopener noreferrer" style={{ fontSize: 11, fontWeight: 400, lineHeight: 'inherit' }}>↗</Link>}</span>
               </TableRow>
             )
           })}
