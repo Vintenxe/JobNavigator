@@ -2068,6 +2068,7 @@
 /* Keyboard-only ring on non-input controls. win98 swaps --focus-outline/-shadow
    for a 1px dotted outline; saas/cobalt for a 3px halo. */
 .jn-v2 [tabindex="0"]:focus-visible { outline:var(--focus-outline); outline-offset:-4px; box-shadow:var(--focus-shadow) !important; }
+.jn-v2 .v2-tight[tabindex="0"]:focus-visible { outline-offset:1px; }   /* a glyph smaller than that inset */
 /* The rail's nav items are real <a> elements, so the rule above (which matches
    an explicit tabindex) never reached them and Tab left only the UA hairline —
    ~1.1:1 on the dark rail. The rail rings in its own accent instead. */

@@ -5,6 +5,7 @@ import '../theme.css'
 import { useToasts, ToastStack } from '../Toast'
 import { useFlashToast, useSettled, useWarm, NBSP, DASH } from '../hooks'
 import { EMPTY } from './ResumeSections'
+import ImportBackup from './ResumeImport'
 import { ArchiveBand, Band, Button, Card, Chip, Heading, HeaderRow, Helper, Input, Label, Link, ModalPanel, Mono, NavLink, PageTitle, Pill, SearchInput, ShowMore, Spinner } from '../ui'
 
 const timeAgo = (s) => {
@@ -57,6 +58,7 @@ export default function V2Resumes() {
   const [reload, setReload] = useState(0)   // "Try again" re-arms the settle below
   const [q, setQ] = useState('')
   const [addOpen, setAddOpen] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
   const [showArchived, setShowArchived] = useState(false)
   const [loadErr, setLoadErr] = useState(false)   // a failed load is not an empty account
   const [inflight, setInflight] = useState([])   // [{baseId, jobId}] tailors in progress
@@ -298,13 +300,21 @@ export default function V2Resumes() {
           )}
       </div>
 
-      {addOpen && <AddModal onClose={() => setAddOpen(false)} onCreated={(id) => { setAddOpen(false); openResume(id) }} />}
+      {importOpen && (
+        <ImportBackup onClose={() => setImportOpen(false)} onDone={({ resumes: made }) => {
+          setImportOpen(false); load()
+          window.dispatchEvent(new CustomEvent('jn:counts-changed'))
+          const one = made.length === 1 ? made[0] : null
+          pushToast({ kind: 'success', msg: one ? `Imported ${one.name}.` : `Imported ${made.length} résumés.`, ...(one ? { action: 'Open ↗', onAction: () => openResume(one.id) } : null) })
+        }} />
+      )}
+      {addOpen && <AddModal onClose={() => setAddOpen(false)} onBackup={() => { setAddOpen(false); setImportOpen(true) }} onCreated={(id) => { setAddOpen(false); openResume(id) }} />}
       <ToastStack toasts={toasts} onClose={dismissToast} />
     </div>
   )
 }
 
-function AddModal({ onClose, onCreated }) {
+function AddModal({ onClose, onCreated, onBackup }) {
   const [name, setName] = useState('')
   // One shared flag ('' | 'create' | 'import') — the busy label follows whichever
   // action is actually running.
@@ -347,6 +357,7 @@ function AddModal({ onClose, onCreated }) {
         <Input autoFocus value={name} onChange={setName} placeholder="Résumé name (e.g. Backend — Platform v4)"
           ariaLabel="Résumé name" onKeyDown={(e) => e.key === 'Enter' && createScratch()}
           style={{ marginBottom: 14 }} />
+        <Helper style={{ marginBottom: 14 }}>Have a JSON backup? <Link className="v2-tight" onClick={busy ? undefined : onBackup}>Import a backup…</Link></Helper>
         {err && <div style={{ fontSize: 12, color: 'var(--bad)', marginBottom: 10 }}>{err}</div>}
         {/* Round 9 #12d · a classic dialog footer, which is also the shape every
             other modal in the app already uses (`ChoiceModal`): one right-aligned
