@@ -210,7 +210,7 @@ class Search(AccountScoped, Base):
     hours_old = Column(Integer, default=24)
     results_wanted = Column(Integer, default=50)
     title_include_keywords = Column(JSON, default=[])
-    title_exclude_keywords = Column(JSON, default=["intern", "junior", "associate"])
+    title_exclude_keywords = Column(JSON, default=[])
     company_filter = Column(JSON, default=[])
     company_exclude = Column(JSON, default=[])
     max_pages = Column(Integer, default=50)

@@ -168,6 +168,10 @@ async def get_job(ctx: Context, job_id: str) -> str:
 async def list_searches(ctx: Context, brief: bool = True) -> str:
     """All job-board searches with their configuration and the result of the last run.
 
+    `query_plan` says how many queries a run makes. `last_query_breakdown` is the last run per
+    term and board (null when it made one query). `cooldowns` are the boards that are left
+    alone for a while after they refused a request.
+
     `brief=false` adds the title and company filter lists of each search; they are long
     and often the same on each search.
     """
@@ -598,10 +602,18 @@ async def create_search(ctx: Context, search: dict) -> str:
     `name` is required. Usual fields: `search_mode` (`keyword` by default; for example
     `creative`, `himalayas`, `eluta`, `hiring_cafe`, `remote_rocketship`, `linkedin_personal`), `search_term`, `direct_url`,
     `location`, `country`, `is_remote`, `sources`, `title_include_keywords`,
-    `title_exclude_keywords` (default `intern`, `junior`, `associate`), `hours_old`,
+    `title_exclude_keywords` (empty by default), `hours_old`,
     `results_wanted`, `run_interval_minutes`, `auto_scoring_depth`, `active`. A field
     that is not given gets its default; a paid mode (`apify`) starts paused. The API
     refuses an unknown mode, board or country with a 400.
+
+    `search_term` is one literal query, commas and OR included. A `keyword` search can ask
+    several: `search_terms` is a list of `{"term", "enabled"}` (at most 25 terms of 200
+    characters), `job_types` a list of `fulltime`, `contract`, `parttime`, `internship`.
+    Each term is asked once per employment type, on each board, for up to `results_wanted`
+    results; `group_budget` limits the new jobs of one run (500 when empty). A job that
+    several terms find is stored and scored once. `category` (text) and `priority`
+    (0-999, lower first) order the list. Bad values give a 422 that says why.
     """
     return await _request(ctx, "POST", "/api/searches", body=search)
 
@@ -610,8 +622,10 @@ async def create_search(ctx: Context, search: dict) -> str:
 async def update_search(ctx: Context, search_id: str, updates: dict) -> str:
     """Change the fields in `updates` on one search (the same fields as `create_search`).
 
-    A list field such as `title_include_keywords` is replaced, not merged. `active=false`
-    pauses the search. The reply is the search after the change.
+    A list field such as `title_include_keywords` or `search_terms` is replaced, not merged.
+    `search_terms: null` goes back to the one `search_term`; a new `search_term` alone also
+    replaces the list. `active=false` pauses the search. The reply is the search after the
+    change.
     """
     if not updates:
         raise ToolError("Give at least one field in updates")
@@ -623,7 +637,9 @@ async def run_search(ctx: Context, search_id: str) -> str:
     """Start one search now in the background. The reply has `run_id`; wait with `get_run`.
 
     A paid mode (`apify`) costs money on each run. A search whose run is in progress,
-    or a scheduled scrape in progress, gives a 409.
+    or a scheduled scrape in progress, gives a 409. A search with several terms asks each
+    board once per term. A board that refused an earlier request (429, 403) is left out
+    until its wait is over.
     """
     return await _request(ctx, "POST", f"/api/searches/{search_id}/run")
 

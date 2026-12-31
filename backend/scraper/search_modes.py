@@ -43,6 +43,7 @@ class SearchMode:
     extension: bool = False           # a seeded browser-extension search: jobs arrive by push
     shareable: bool = False           # one fetch may feed several accounts (targets.py)
     takes_proxy: bool = False         # run(search, proxy_url=...)
+    stops_itself: bool = False        # run() reads run_control; the others are cancelled on a stop
     background_test: bool = False     # Test runs as a task and returns a run_id to poll
     uses_country: bool = False        # location + country go to the board and must agree
     boards: Optional[str] = None      # what `sources` holds: "jobspy" | "apify" | "collections" | "creative" | None
@@ -55,6 +56,11 @@ class SearchMode:
     fetch_params: tuple = ()
 
     @property
+    def asks_boards(self) -> bool:
+        """`sources` names boards that are asked, and refuse, one by one."""
+        return self.boards in ("jobspy", "creative")
+
+    @property
     def runnable(self) -> bool:
         return self.module is not None
 
@@ -65,7 +71,7 @@ class SearchMode:
 
 SEARCH_MODES: dict[str, SearchMode] = {m.key: m for m in (
     SearchMode("keyword", "Keyword (JobSpy)", "jobspy", log_source="jobspy", shareable=True,
-               takes_proxy=True, uses_country=True, boards="jobspy",
+               takes_proxy=True, uses_country=True, boards="jobspy", stops_itself=True,
                fetch_params=(("results_wanted", 50), ("hours_old", 24))),
     SearchMode("levels_fyi", "Levels.fyi", "levelsfyi", shareable=True, background_test=True,
                needs_url=True),
@@ -168,6 +174,10 @@ def config_error(search) -> Optional[str]:
             return "Apify needs a search term before it can run"
         if not configured_presets(search):
             return "Apify needs at least one board before it can run"
+    if mode.boards == "jobspy":
+        from backend.scraper.query_plan import effective_terms
+        if not effective_terms(search):
+            return "Every term of this search is turned off; turn one on before it can run"
     if mode.needs_term and not (search.search_term or "").strip():
         return f"{mode.label} needs a search term before it can run"
     if mode.boards == "creative" and not any(s in CREATIVE_BOARDS for s in (search.sources or [])):

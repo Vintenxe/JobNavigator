@@ -115,6 +115,15 @@ def cooling(sources: Optional[Iterable[str]] = None, now: Optional[datetime] = N
         db.close()
 
 
+def waiting(sources: Optional[Iterable[str]]) -> dict:
+    """`cooling()` for a run: a store that cannot be read holds no run back."""
+    try:
+        return cooling(sources)
+    except Exception as e:
+        logger.warning("Could not read the board cooldowns: %s", type(e).__name__)
+        return {}
+
+
 def cooldown_text(entry: dict) -> str:
     """"waiting until 2027-01-01 14:00 UTC after HTTP 429" for a run's per-board outcome."""
     return f"waiting until {entry['until'].strftime('%Y-%m-%d %H:%M UTC')} after {entry.get('reason') or 'a refusal'}"
