@@ -188,6 +188,24 @@ describe('new search', () => {
     expect(p).not.toHaveProperty('active')
   })
 
+  it('never shows the count of other terms beside the new ones', async () => {
+    mockApi([]); renderScreen(); await openNew()
+    const plain = api.get.getMockImplementation()
+    const plan = (n) => ({ data: { terms: n, queries: n, requests: n * 7, notes: [], new_jobs_limit: 500 } })
+    let answer
+    api.get.mockImplementation((url, o) => (url === '/searches/query-plan' ? (o.params.terms === 6 ? new Promise((r) => { answer = () => r(plan(6)) }) : o.params.terms === 7 ? Promise.reject(new Error('down')) : Promise.resolve(plan(o.params.terms))) : plain(url, o)))
+    const box = screen.getByPlaceholderText('e.g. technical program manager')
+    const type = (t) => { fireEvent.change(box, { target: { value: t } }); fireEvent.keyDown(box, { key: 'Enter' }) }
+    ;['a1', 'a2', 'a3', 'a4', 'a5'].forEach(type)
+    expect(await screen.findByText('35 requests a run')).toBeTruthy()
+    type('a6')
+    expect(screen.getByText(/^6 terms on .*counting the requests/)).toBeTruthy()
+    await waitFor(() => expect(answer).toBeTruthy()); answer()
+    expect(await screen.findByText('42 requests a run')).toBeTruthy()
+    type('a7')
+    expect(await screen.findByText(/^7 terms on .*could not be counted/)).toBeTruthy()
+  })
+
   it('the junior words are added only by the link', async () => {
     mockApi([]); renderScreen(); await openNew()
     fireEvent.change(screen.getByLabelText('Title exclude'), { target: { value: 'sales, Intern' } })

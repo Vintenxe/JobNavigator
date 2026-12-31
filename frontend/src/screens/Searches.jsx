@@ -336,19 +336,22 @@ function useQueryPlan(on, terms, types, sources) {
   const key = `${terms}|${types.join(',')}|${sources.join(',')}`
   const [, redraw] = useState(0)
   const last = useRef(null)
+  const failed = useRef(null)
   useEffect(() => {
     if (!on || planCache.has(key)) return undefined
     let live = true
     const h = setTimeout(() => {
       api.get('/searches/query-plan', { params: { terms, job_types: types.join(','), sources: sources.join(',') } })
         .then(({ data }) => { if (Array.isArray(data?.notes)) planCache.set(key, data); if (live) redraw((n) => n + 1) })
-        .catch(() => { /* silent: the count is a hint, saving does not need it */ })
+        .catch(() => { failed.current = key; if (live) redraw((n) => n + 1) })      // the count is a hint: saving does not need it
     }, 200)
     return () => { live = false; clearTimeout(h) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [on, key])
   if (planCache.has(key)) last.current = planCache.get(key)
-  return on ? last.current : null
+  // The last answer keeps its place until the next one is here, but its numbers are not those of
+  // the terms on screen: `current` says whether they are.
+  return on && last.current ? { ...last.current, current: planCache.has(key), failed: failed.current === key } : null
 }
 
 const count = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`
@@ -439,7 +442,7 @@ function ConfigForm({ d, set }) {
     )
     // A limit that is set binds whatever the search asks, so it is never hidden.
     if (nTerms > 1 || d.job_types.length > 1 || hadLimit.current) {
-      const unset = !plan ? '' : plan.queries > 1 ? `${plan.new_jobs_limit}` : 'no limit'
+      const unset = !plan?.current ? '' : plan.queries > 1 ? `${plan.new_jobs_limit}` : 'no limit'
       fields.push(<Cell key="gb" label="New jobs per run · 1–5000" mono type="number" min={BOUNDS.group_budget[0]} max={BOUNDS.group_budget[1]} value={d.group_budget} onChange={(v) => set({ group_budget: v })}
         placeholder={unset} sub={`The most this search may add. The rest wait for the next run.${unset && ` Empty = ${unset}.`}`} />)
     }
@@ -574,7 +577,9 @@ function ConfigForm({ d, set }) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           <span style={{ fontSize: 12, lineHeight: '18px', color: 'var(--text-2)' }}>
             {count(Math.max(1, nTerms), 'term')}{d.job_types.length > 1 && `, ${d.job_types.length} job types`} on {count(nBoards, 'board')}:{' '}
-            <b>{count(plan.requests, 'request')} a run</b>{d.results_wanted > 0 && `, up to ${(plan.requests * Math.min(500, d.results_wanted)).toLocaleString('en-US')} results before repeats are removed`}.
+            {plan.current
+              ? <><b>{count(plan.requests, 'request')} a run</b>{d.results_wanted > 0 && `, up to ${(plan.requests * Math.min(500, d.results_wanted)).toLocaleString('en-US')} results before repeats are removed`}.</>
+              : plan.failed ? 'the requests could not be counted.' : 'counting the requests…'}
           </span>
           <QueryNotes notes={plan.notes} />
         </div>
