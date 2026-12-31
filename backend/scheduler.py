@@ -613,7 +613,9 @@ async def _job_cleanup_for_account():
 
                 from backend.models.db import Job
                 cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-                old_jobs = db.query(Job).filter(Job.status == "skip", Job.discovered_at < cutoff).all()
+                # A job someone applied to stays: the application needs its row.
+                old_jobs = db.query(Job).filter(Job.status == "skip", Job.discovered_at < cutoff,
+                                                ~Job.applications.any()).all()
                 count = len(old_jobs)
                 for j in old_jobs:
                     db.delete(j)

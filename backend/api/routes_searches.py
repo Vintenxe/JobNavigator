@@ -289,6 +289,27 @@ def _checked_direct_url(value) -> None:
         raise HTTPException(status_code=422, detail=f"Search URL: {e}")
 
 
+# The free text of a search is matched, shown and scrubbed on every load, so it has an end. The
+# lists of terms have limits of their own (query_plan).
+_TEXT_LIMITS = {"name": 200, "direct_url": 2000, "search_term": 2000, "location": 200, "job_type": 200,
+                "auto_scoring_depth": 200}
+_TEXT_LISTS = ("title_include_keywords", "title_exclude_keywords", "company_filter", "company_exclude")
+_LIST_TEXT_MAX = 2000
+
+
+def _checked_lengths(updates: dict, search=None) -> None:
+    """422 naming the first field whose text is too long. On a PATCH only a changed value is
+    checked: the form sends every field, and a row saved before this check stays editable."""
+    for field in (*_TEXT_LIMITS, *_TEXT_LISTS):
+        value = updates.get(field)
+        if value is None or (search is not None and value == getattr(search, field)):
+            continue
+        limit = _TEXT_LIMITS.get(field, _LIST_TEXT_MAX)
+        texts = value if field in _TEXT_LISTS and isinstance(value, list) else [value]
+        if any(isinstance(t, str) and len(t) > limit for t in texts):
+            raise HTTPException(status_code=422, detail=f"{field} is too long: at most {limit:,} characters")
+
+
 def _checked(normalize, value):
     """A normalized group field, or 422 with a text for the user."""
     try:
@@ -343,6 +364,7 @@ def checked_payload(data: SearchCreate) -> dict:
     """The columns of a new search, or an HTTPException that says what is wrong with it. Shared by
     the form and the configuration import (routes_config.py)."""
     payload = data.model_dump()
+    _checked_lengths(payload)
     _checked_direct_url(payload.get("direct_url"))
     mode = _writable_mode(payload.get("search_mode") or "keyword")
     payload["search_mode"] = mode.key
@@ -408,6 +430,7 @@ def update_search(search_id: str, updates: dict, db: Session = Depends(get_db)):
         "require_salary", "auto_scoring_depth", "run_interval_minutes",
         "search_terms", "job_types", "group_budget", "category", "priority", "source_options",
     }
+    _checked_lengths(updates, search)
     # Only a changed address: a row saved before this check stays editable.
     if "direct_url" in updates and updates["direct_url"] != search.direct_url:
         _checked_direct_url(updates["direct_url"])

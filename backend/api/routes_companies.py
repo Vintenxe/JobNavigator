@@ -260,6 +260,10 @@ def _checked_resume_ids(db, value, stored=()) -> list:
     return out
 
 
+# A Phenom entry carries its JSON body behind the address, so more than an address needs.
+_SCRAPE_URL_MAX = 4000
+
+
 def _checked_scrape_urls(value, stored=()) -> list:
     """`scrape_urls` as stored, or 422 `invalid_scrape_url` naming the address and why, with
     nothing written: only public http(s) addresses (or a Phenom `POST|` entry) are ever fetched.
@@ -274,6 +278,9 @@ def _checked_scrape_urls(value, stored=()) -> list:
     for url in out:
         if url in (stored or ()):
             continue
+        if len(url) > _SCRAPE_URL_MAX:
+            raise _CompanyInputError(422, "invalid_scrape_url", f"{without_credentials(url[:200].strip())[:120]}…: "
+                                     f"the address is too long, at most {_SCRAPE_URL_MAX:,} characters")
         try:
             check_fetch_url_syntax(url)
         except UnsafeURLError as e:

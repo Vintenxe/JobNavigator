@@ -61,7 +61,7 @@ Then ask Claude Code, for example: "Which searches failed in their last runs?"
 | `list_cover_letters` | Cover letters, optionally for one job |
 | `get_resume` | One resume with its content |
 | `get_cover_letter` | One cover letter with its text |
-| `get_persona` | The Persona of the account: contact data and career facts |
+| `get_persona` | The Persona of the account: contact data and career facts. A section that `section_layout` marks as hidden is there for editing only, not for a form or a letter |
 | `get_batch` | A batch of `generate_for_jobs`: status, counts, and the jobs of one state |
 | `get_pdf_link` | A 5-minute link that downloads the PDF of a resume or cover letter with no header; with both ids, one link for each |
 | `get_interview_prep` | The interview preparation of an application: role, resume sent, posting, closing question |

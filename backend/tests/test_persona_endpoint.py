@@ -63,3 +63,14 @@ def test_persona_patch_replaces_node_atomically(api_client, test_db):
     resp = api_client.patch("/api/persona", json={"contact": {"name": "Bob"}})
     assert resp.status_code == 200
     assert resp.json()["contact"] == {"name": "Bob"}  # phone gone
+
+
+def test_a_custom_section_without_ids_is_taken(api_client, test_db):
+    """The shape the MCP tools describe has no ids; the résumé API gives it some, so does this."""
+    _seed_first_run(test_db)
+    doc = {"custom_sections": [{"title": "Certs", "items": [{"type": "text", "text": "CCNA"}]}]}
+    r = api_client.patch("/api/persona", json={"resume_content": doc})
+    assert r.status_code == 200, r.text
+    (section,) = r.json()["resume_content"]["custom_sections"]
+    assert section["id"].startswith("custom:") and section["items"][0]["id"] and section["title"] == "Certs"
+    assert api_client.patch("/api/persona", json={"resume_content": {"custom_sections": "x"}}).status_code == 400

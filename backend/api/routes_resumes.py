@@ -870,16 +870,26 @@ def resume_shelf(db: Session = Depends(get_db)):
 # R30 D-09: a résumé is a JSON object of a few dozen KB; an import or paste of hundreds of KB
 # made every preview render take 20 s, and a non-object broke the editor and the templates.
 JSON_DATA_MAX_BYTES = 512 * 1024
+# A null character as json.dumps writes it (not the text "\\u0000"); PostgreSQL refuses it in JSONB.
+_NUL_RE = re.compile(r"(?<!\\)(?:\\\\)*\\u0000")
 
 
 def checked_json_data(value) -> dict:
     """`json_data` as stored, or 400: an object (None means empty) of at most 512 KB whose section
-    layout is sound. A custom section or item without an id gets one."""
+    layout is sound and that the database can hold. A custom section or item without an id gets one."""
     if value is None:
         return {}
     if not isinstance(value, dict):
         raise HTTPException(status_code=400, detail="json_data must be an object")
-    size = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+    try:
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:   # half of a surrogate pair
+        raise HTTPException(status_code=400, detail="The content holds text that cannot be stored")
+    except ValueError:           # Infinity or NaN, which JSONB has no form for
+        raise HTTPException(status_code=400, detail="The content holds a number that cannot be stored")
+    if _NUL_RE.search(text):
+        raise HTTPException(status_code=400, detail="The content holds a null character")
     if size > JSON_DATA_MAX_BYTES:
         raise HTTPException(status_code=400,
                             detail=f"Résumé too large ({size // 1024} KB, max {JSON_DATA_MAX_BYTES // 1024} KB)")
@@ -1171,13 +1181,14 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                 base_id_for_parent = base.id
 
             jd_text = job_description_override or ""
-            job_name = ""
+            job_name = job_title = ""
             job_ref = None
             if job_id:
                 job = db.query(Job).filter(Job.id == job_id).first()
                 if not job:
                     logger.error(f"Tailor: job {job_id} missing at execution time")
                     raise RuntimeError(f"Tailor: job {job_id} missing at execution time")
+                job_title = job.title or ""
                 job_name = f"{job.company} \u2014 {job.title}" if job.company else (job.title or "")
                 job_ref = SimpleNamespace(id=job.id, description=job.description,
                                           url=job_link(job), cached_page_text=job.cached_page_text)
@@ -1265,7 +1276,7 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                     raise ModelReplyError(UNPARSEABLE_MESSAGE)
 
         # The reply rewrites text; the facts stay the résumé's own (tailor_merge). base_data is not changed.
-        tailored_data, review = merge_tailored(base_data, llm_result, notes)
+        tailored_data, review = merge_tailored(base_data, llm_result, notes, posting=jd_text, job_title=job_title)
         if review:
             logger.info("Tailor: %d claim(s) of the reply need the user's confirmation", len(review))
 
@@ -1402,8 +1413,6 @@ def import_resumes(body: dict, db: Session = Depends(get_db)):
             checked_json_data(value)
         except HTTPException as error:
             return str(error.detail)
-        except ValueError:   # a lone surrogate cannot be stored
-            return "The content holds text that cannot be stored"
         return None
 
     try:

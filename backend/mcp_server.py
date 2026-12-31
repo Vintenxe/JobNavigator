@@ -319,7 +319,11 @@ async def get_cover_letter(ctx: Context, cover_letter_id: str) -> str:
 @_read_tool
 async def get_persona(ctx: Context) -> str:
     """The Persona of the account: contact data and career facts for application forms, and
-    `scoring_profile`, the facts and preferences that only job scoring reads."""
+    `scoring_profile`, the facts and preferences that only job scoring reads.
+
+    In `resume_content`, a section that `section_layout` marks with `"hidden": true` is kept
+    for editing only: do not use its content in a form, a letter or an answer.
+    `suggested_bullets` are questions to the user, not facts."""
     return await _get(ctx, "/api/persona")
 
 

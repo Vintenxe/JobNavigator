@@ -3,15 +3,20 @@ word for a fact.
 
 The reply may rewrite the summary, the bullets, the role descriptions and the skills. Employers,
 titles, dates, places, education and every other section stay as the user wrote them, whatever the
-reply says. A number or a skill that nothing in the résumé (or the user's notes) shows is not used:
-it goes to a review list on the copy, `json_data["_tailor_review"]`, which is never printed.
+reply says. A text that claims what nothing in the résumé (or the user's notes) shows, be it a
+number, a tool, an employer or a certification, is not used (tailor_claims): the user's own text
+stays, and the claim goes to a review list on the copy, `json_data["_tailor_review"]`, which is
+never printed.
 
 Pure: `base` is not changed.
 """
 import copy
 import re
 from datetime import datetime, timezone
+from functools import partial
 
+from backend.analyzer import tailor_claims as claims
+from backend.analyzer.tailor_claims import Evidence, terms as _terms
 from backend.resume_document import (
     BUILTIN_LABELS, drop_suggestions, flatten, iter_sections, skill_rows, visible_document,
 )
@@ -63,6 +68,7 @@ _WORDS = {w: n for n, w in enumerate(
 _WORDS.update({"thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
                "hundred": 100, "hundreds": 100, "thousand": 1000, "thousands": 1000, "million": 10**6,
                "millions": 10**6, "billion": 10**9, "billions": 10**9, "dozen": 12, "dozens": 12})
+_MULTIPLIERS = ("dozen", "hundred", "thousand", "million", "billion")
 _TIMES = {"double": 2, "doubled": 2, "doubling": 2, "twice": 2, "twofold": 2,
           "triple": 3, "tripled": 3, "tripling": 3, "threefold": 3, "quadrupled": 4, "tenfold": 10}
 _HALF = ("half", "halved", "halving")
@@ -71,13 +77,18 @@ _NUMBER_RE = re.compile(
     r"(?<![A-Za-z\d.])(\d+(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*"
     r"(%|percent\b|(?:thousand|million|billion|mm|mn|bn|[kmbx])(?![A-Za-z\d]))?", re.IGNORECASE)
 _WORD_RE = re.compile(r"[a-z]+")
+_TENURE_RE = re.compile(rf"\b(\d{{1,2}}|{'|'.join(_WORDS)})\s*\+?\s*(?:-\s*)?(?:years?|yrs?)\b", re.IGNORECASE)
 
 
 def _quantities(text) -> set:
-    """The quantities a text states, as (value, kind): kind is "%", "x" (times) or "". `1,200`,
-    `1.2K` and `1200` are the same; `twelve` is 12."""
+    """The quantities a text states, as (value, kind): kind is "%", "x" (times), " years" or "".
+    `1,200`, `1.2K` and `1200` are the same; `twelve` is 12. Years are a kind of their own: "9 years"
+    in the summary does not show "9 clients"."""
     text = str(text or "").replace("**", "").replace("×", "x")
     found = set()
+    for number in _TENURE_RE.findall(text):
+        found.add((float(number if number.isdigit() else _WORDS[number.lower()]), " years"))
+    text = _TENURE_RE.sub(" ", text)
     for number, unit in _NUMBER_RE.findall(text):
         value, unit = float(number.replace(",", "")), unit.lower()
         if unit in ("%", "percent"):
@@ -86,22 +97,30 @@ def _quantities(text) -> set:
             found.add((value, "x"))
         else:
             found.add((round(value * _SCALE.get(unit, 1), 4), ""))
-    for word in _WORD_RE.findall(_NUMBER_RE.sub(" ", text).lower()):
-        if word in _WORDS:
-            found.add((float(_WORDS[word]), ""))
-        elif word in _TIMES:
+    amount = 0   # "three hundred" is one number, and so is "twenty-five"
+    for word in [*_WORD_RE.findall(_NUMBER_RE.sub(" ; ", text).lower()), ""]:
+        value = _WORDS.get(word, 1 if word == "one" else 0)
+        if amount and value >= 12 and value > amount and word in _MULTIPLIERS:
+            amount *= value
+            continue
+        if amount in range(20, 91, 10) and 0 < value < 10:
+            amount += value
+            continue
+        if amount > 1:
+            found.add((float(amount), ""))
+        amount = value
+        if word in _TIMES:
             found.add((float(_TIMES[word]), "x"))
         elif word in _HALF:
             found.add((50.0, "%"))
     return found
 
 
-def _spell(quantities) -> str:
-    return ", ".join(f"{value:,.10g}{kind}" for value, kind in sorted(quantities))
+def _spell(quantities) -> list[str]:
+    return [f"{value:,.10g}{kind}" for value, kind in sorted(quantities)]
 
 
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
-_TENURE_RE = re.compile(r"(\d+)\s*\+?\s*(?:-\s*)?years?\b", re.IGNORECASE)
 
 
 def _years_shown(experience) -> int:
@@ -116,24 +135,6 @@ def _years_shown(experience) -> int:
 
 
 # ── Words ────────────────────────────────────────────────────────────────────
-
-_TERM_RE = re.compile(r"[^\W_][\w+#.&/]*")
-
-
-def _terms(text) -> set:
-    """The words of a text without case and simple endings, for "is this in the résumé"."""
-    out = set()
-    for term in _TERM_RE.findall(str(text or "").lower().replace("**", "")):
-        for part in term.split("/"):
-            part = part.rstrip(".&/")
-            for ending in ("ing", "ed", "es", "s"):
-                if part.endswith(ending) and len(part) > len(ending) + 3:
-                    part = part[:-len(ending)]
-                    break
-            if part and part not in ("and", "or", "of", "the", "in", "for", "with", "to", "a", "on"):
-                out.add(part)
-    return out
-
 
 def _shown(skill: str, lines: list[set]) -> bool:
     """Whether one line of the résumé holds every word of `skill`. One line, not the whole text:
@@ -224,12 +225,62 @@ def _suggestions(value) -> list[str]:
     return out
 
 
-def merge_tailored(base: dict, reply, notes: str | None = None) -> tuple[dict, list[dict]]:
+class _Check:
+    """What the résumé and the notes show, and whether a rewritten text stays inside it."""
+
+    def __init__(self, doc: dict, notes: str, posting: str, job_title: str):
+        roles = [e for e in doc.get("experience") or [] if isinstance(e, dict)]
+        header = doc.get("header")
+        self.notes = claims.affirmed(notes)
+        sections = flatten({**doc, "experience": []}, contact=False)
+        self.common = Evidence("\n".join([_with_heading(sections), _all_text(header), self.notes]))
+        self._roles = {id(e): Evidence(_role_text(e)) for e in roles}
+        self.everywhere = [self.common, *self._roles.values()]
+        self.pending = claims.qualified(sections, "\n".join(_role_text(e) for e in roles), self.notes)
+        self._noted = Evidence(self.notes)
+        self.title = job_title or next((line.strip() for line in str(posting or "").splitlines() if line.strip()), "")[:120]
+        self.foreign = claims.posting_names(posting, self.title)
+
+    def summary(self, text: str, numbers: set) -> str:
+        return claims.problems(text, self.everywhere, self.everywhere, self.pending, summary=True, title=self.title,
+                               foreign=self.foreign, numbers=_spell(numbers))
+
+    def role(self, role: dict, text: str, numbers: set, source: str) -> str:
+        """What the résumé says about the person as a whole (summary, skills, education, added
+        sections) may be used in any role, except a tool, which has to be one of this role."""
+        own = self._roles[id(role)]
+        return claims.problems(text, [own, self.common], self.everywhere, self.pending, source=source, used=[own, self._noted],
+                               foreign=self.foreign, numbers=_spell(numbers))
+
+
+def _role_text(role: dict) -> str:
+    return flatten({"experience": [role]}).partition("\n")[2]
+
+
+def _with_heading(sections: str) -> str:
+    """The lines of a section such as "Certifications" each say so, because a line is looked at by
+    itself."""
+    out, heading = [], ""
+    for line in sections.splitlines():
+        if line.startswith("## "):
+            heading = line[3:] if re.search(r"certif|licen[cs]|clearance|credential|education", line, re.IGNORECASE) else ""
+        out.append(f"{heading}: {line}" if heading else line)
+    return "\n".join(out)
+
+
+def _all_text(value) -> str:
+    if isinstance(value, dict):
+        value = list(value.values())
+    return "\n".join(_all_text(v) for v in value) if isinstance(value, list) else str(value or "")
+
+
+def merge_tailored(base: dict, reply, notes: str | None = None, *, posting: str = "", job_title: str = "") -> tuple[dict, list[dict]]:
     """(the tailored document, the review list).
 
     A review item is {kind, where, proposed, kept, reason}: kind is "summary", "bullet",
     "description", "skill" or "role"; `proposed` is the text that was not used and `kept` what the
-    copy has instead (null when nothing took its place)."""
+    copy has instead (null when nothing took its place). `posting` and `job_title` are what the
+    copy is written for: they show nothing about the user, but tell a name from an ordinary word."""
     data = without_run_state(base)
     reply = reply if isinstance(reply, dict) else {}
     review: list[dict] = []
@@ -240,19 +291,19 @@ def merge_tailored(base: dict, reply, notes: str | None = None) -> tuple[dict, l
 
     doc = visible_document(base)
     source = flatten(doc, contact=False)
-    noted = str(notes or "")
-    everywhere = _quantities(source) | _quantities(noted)
-    common = _quantities(doc.get("summary")) | _quantities(noted) | _quantities(
+    check = _Check(doc, str(notes or ""), posting, job_title)
+    everywhere = _quantities(source) | _quantities(check.notes)
+    common = _quantities(doc.get("summary")) | _quantities(check.notes) | _quantities(
         " ; ".join(f"{k}: {v}" for k, v in skill_rows(doc.get("skills"))))
     visible = {s["id"] for s in iter_sections(base)}
 
     summary = reply.get("summary")
     if "summary" in visible and isinstance(summary, str) and summary.strip():
-        new = _quantities(summary) - everywhere
         span = _years_shown(doc.get("experience") or [])
-        new -= {(float(n), "") for n in _TENURE_RE.findall(summary) if int(n) <= span}
-        if new:
-            flag("summary", "Summary", summary, data.get("summary") or "", _not_shown(_spell(new)))
+        new = {q for q in _quantities(summary) - everywhere if not (q[1] == " years" and q[0] <= span)}
+        problem = check.summary(summary, new)
+        if problem:
+            flag("summary", "Summary", summary, data.get("summary") or "", problem)
         else:
             data["summary"] = summary
 
@@ -265,11 +316,12 @@ def merge_tailored(base: dict, reply, notes: str | None = None) -> tuple[dict, l
                 name = _role_name(entry)
                 flag("role", "Experience", name, None, "This role is not in the résumé")
                 continue
-            _merge_role(data["experience"][matched[j]], entry, common, flag)
+            i = matched[j]
+            _merge_role(data["experience"][i], entry, common, partial(check.role, doc["experience"][i]), flag)
 
     if "skills" in visible and isinstance(reply.get("skills"), (dict, list)):
-        lines = [_terms(line) for line in (source + "\n" + noted).splitlines()]
-        skills = _merge_skills(data.get("skills"), reply["skills"], lines, flag)
+        lines = [_terms(line) for line in (source + "\n" + check.notes).splitlines()]
+        skills = _merge_skills(data.get("skills"), reply["skills"], lines, check.pending, flag)
         if skills:
             data["skills"] = skills
 
@@ -278,16 +330,13 @@ def merge_tailored(base: dict, reply, notes: str | None = None) -> tuple[dict, l
     return data, review
 
 
-def _not_shown(what: str) -> str:
-    return f"{what} is not in the résumé or your notes"
-
-
 def _role_name(entry: dict) -> str:
     return " · ".join(str(entry[k]) for k in ("company", "title") if entry.get(k)) or "role"
 
 
-def _merge_role(role: dict, entry: dict, common: set, flag) -> None:
-    """Rewrite one role's bullets and description in place; nothing else of it changes."""
+def _merge_role(role: dict, entry: dict, common: set, problem, flag) -> None:
+    """Rewrite one role's bullets and description in place; nothing else of it changes.
+    `problem(text, new numbers, source text)` says why a text cannot be used, or ""."""
     where = f"Experience · {_role_name(role)}"
     source = [b if isinstance(b, str) else str(b) for b in role.get("bullets") or [] if b is not None]
     allowed = common | _quantities(" ; ".join(
@@ -299,22 +348,22 @@ def _merge_role(role: dict, entry: dict, common: set, flag) -> None:
         bullets = []
         for n, text in enumerate(proposed):
             origin = pairs.get(n)
-            new = _quantities(text) - allowed
             if origin is None:
                 flag("bullet", where, text, None, "This bullet has no source in the role")
-            elif new:
-                flag("bullet", where, text, source[origin], _not_shown(_spell(new)))
-                bullets.append(source[origin])
-            else:
-                bullets.append(text)
+                continue
+            reason = "" if text == source[origin] else problem(text, _quantities(text) - allowed, source[origin])
+            if reason:
+                flag("bullet", where, text, source[origin], reason)
+            bullets.append(source[origin] if reason else text)
         if bullets:
             role["bullets"] = bullets
 
     description = entry.get("description")
     if isinstance(description, str) and _key(description) and str(role.get("description") or "").strip():
-        new = _quantities(description) - allowed
-        if new:
-            flag("description", where, description, role["description"], _not_shown(_spell(new)))
+        reason = "" if description == role["description"] else problem(
+            description, _quantities(description) - allowed, str(role["description"]))
+        if reason:
+            flag("description", where, description, role["description"], reason)
         else:
             role["description"] = description
 
@@ -343,25 +392,44 @@ def _source_bullets(proposed: list[str], source: list[str]) -> dict:
     return pairs
 
 
-_ITEM_SPLIT_RE = re.compile(r"[,;\n](?![^()]*\))")
+def _items(value) -> list[str]:
+    return _strings(value) if isinstance(value, list) else claims.cut(str(value or ""))
 
 
-def _merge_skills(base, reply, lines: list[set], flag) -> dict:
+def _merge_skills(base, reply, lines: list[set], pending: dict, flag) -> dict:
     """The reply's skills without the ones nothing shows, as {category: text}, or {category: list}
-    where the résumé has a list. A category that loses all of its items keeps what it had."""
+    where the résumé has a list. A category that loses all of its items keeps what it had. A
+    skill the résumé qualifies ("CISSP (in progress)") stays as the résumé has it."""
     stored = {label.strip().lower(): (label, value) for label, value in
               (base.items() if isinstance(base, dict) else skill_rows(base))}
+    own = [(item, claims.item_status(item)) for _, value in stored.values() for item in _items(value)]
+    as_stored = {key: {i.lower() for i in _items(value)} for key, (_, value) in stored.items()}
+    # Under "Certifications in progress" an entry is qualified by its label, so only there it stays as it is.
+    anywhere = {i for key, (label, _) in stored.items() if not claims.item_status("", label) for i in as_stored[key]}
     out = {}
     pairs = reply.items() if isinstance(reply, dict) else skill_rows(reply)
     for label, value in pairs:
         if not isinstance(label, str) or not isinstance(value, (str, list)):
             continue
-        items = _strings(value) if isinstance(value, list) else [i.strip() for i in _ITEM_SPLIT_RE.split(value) if i.strip()]
-        kept = [i for i in items if _shown(i, lines)]
+        items = _items(value)
         old_label, old_value = stored.get(label.strip().lower(), (label, None))
+        where = f"Skills · {old_label}" if old_label else "Skills"
+        known = anywhere | as_stored.get(label.strip().lower(), set())
+        kept = []
         for item in items:
-            if item not in kept:
-                flag("skill", f"Skills · {old_label}" if old_label else "Skills", item, None, _not_shown(item))
+            use, reason = item, ""
+            if not _shown(item, lines):
+                use, reason = None, claims.not_shown([item])
+            elif item.lower() not in known:
+                full = next((i for i, status in own if status and _terms(item) and _terms(item) < _terms(i)
+                             and not claims.keeps_status(item, status)), None)
+                said = full or claims.unqualified(item, pending)
+                if said:
+                    use, reason = full, f"The résumé says “{said[:120]}”"
+            if reason:
+                flag("skill", where, item, use, reason)
+            if use and use not in kept:
+                kept.append(use)
         if not kept:
             if old_value:
                 out[old_label] = copy.deepcopy(old_value)
@@ -369,6 +437,5 @@ def _merge_skills(base, reply, lines: list[set], flag) -> dict:
         if isinstance(old_value, list) or (old_value is None and isinstance(value, list)):
             out[old_label] = kept
         else:
-            out[old_label] = value if isinstance(value, str) and len(kept) == len(items) else ", ".join(kept)
+            out[old_label] = value if isinstance(value, str) and kept == items else ", ".join(kept)
     return out
-

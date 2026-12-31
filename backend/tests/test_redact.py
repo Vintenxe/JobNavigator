@@ -1,4 +1,6 @@
 """backend/redact.py: credentials out of stored error texts, the rest of the text kept."""
+import time
+
 import pytest
 
 from backend.redact import scrub
@@ -45,6 +47,31 @@ def test_credentials_are_hidden(text, secret):
 ])
 def test_ordinary_text_stays(text):
     assert scrub(text) == text
+
+
+HOSTILE = ["a-", "senior-software-engineer-", "sk-aaaa", "sk-", "eyJaaaaaaaaa-", "eyJ", "password:", "password: ", "password=,",
+           "secret", "api-key-", "access_token", "bearer ", "bearer a", "Authorization: Basic ", "authorization", "://a", "a://", "a+a.",
+           "ya29.", "AIza", "ghp_", "123456789:", "1//", "?key=", "?key", " ", "\t:", "password" + " " * 40, "cookie:'", "xoxb-", "a"]
+
+
+@pytest.mark.parametrize("piece", HOSTILE)
+def test_a_long_text_is_scrubbed_in_no_time(piece):
+    """One regex holds up the whole server. 50 KB took minutes for some of these; now it is well
+    under a second, and the limit leaves room for a busy machine."""
+    from backend.scraper._shared.url_safety import without_credentials
+    text = "https://example.com/" + (piece * (50_000 // len(piece) + 1))[:50_000]
+    started = time.perf_counter()
+    scrub(text)
+    without_credentials(text)
+    assert time.perf_counter() - started < 5
+
+
+def test_a_key_is_found_wherever_it_stands_in_a_long_text():
+    run = "senior-software-engineer-" * 40
+    for text, secret in ((f"{run}?api_key=hunter2abc", "hunter2abc"), (f"{run}api_key=hunter2abc", "hunter2abc"),
+                         (f"https://dana:hunter2@x.example/{run}", "hunter2"), (f"{run} {KEY} {run}", KEY),
+                         ("x-my-client-secret: " + "Ab" * 30, "AbAb"), (f"{run} {JWT}", "eyJzdWIiOiIx")):
+        assert secret not in scrub(text) and scrub(text).startswith(text[:5])
 
 
 def test_none_and_other_types():

@@ -67,6 +67,9 @@ def update_persona(updates: dict, db: Session = Depends(get_db)):
         updates = {**updates, "scoring_profile": clean}
     if "resume_content" in updates:
         from backend.api.routes_resumes import check_section_layout
+        from backend.resume_document import with_ids
+        if isinstance(updates["resume_content"], dict):
+            updates = {**updates, "resume_content": with_ids(updates["resume_content"])}
         check_section_layout(updates["resume_content"])
 
     p = _account_persona(db)
