@@ -15,6 +15,9 @@ Target keys
     largest value among subscribers and each account trims its copy afterwards — but
     only among subscribers whose values are close (`split_search_targets`, QA F10 /
     R4-05), so one account's 500 rows / 30 days never inflates another's 50 rows / 1 day.
+    A search with several terms or job types is a target of its own, but each of its
+    queries has the key a one-term search would have (`query_key`), so accounts still
+    share the queries they have in common (`QueryFetches`).
   - levels_fyi: normalised direct_url + max_pages.
   - freehire: the API query the search builds (direct_url filters + term); results_wanted
     is taken as the max and trimmed per account.
@@ -216,6 +219,14 @@ def shared_fetch_for(key, params: Optional[dict] = None) -> "SharedFetch":
         return fresh
 
 
+class QueryFetches:
+    """What a search with several queries gets instead of one SharedFetch: each query's own,
+    shared with any search of any account that asks the same (a one-term search included)."""
+
+    def for_query(self, key, params: dict) -> SharedFetch:
+        return shared_fetch_for(key, params)
+
+
 def reset_shared_fetches() -> None:
     """Forget every recent fetch (tests)."""
     with _recent_lock:
@@ -269,19 +280,27 @@ def _norm(text) -> str:
     return " ".join(str(text or "").split()).lower()
 
 
+def query_key(search, query) -> tuple:
+    """The key of one JobSpy query of a keyword search (query_plan.Query)."""
+    from backend.countries import DEFAULT_COUNTRY
+    return (
+        "keyword",
+        tuple(sorted(set(query.sources))),
+        _norm(query.term),
+        _norm(search.location),
+        _norm(search.country or DEFAULT_COUNTRY),
+        _norm(query.job_type),
+        search.is_remote,
+    )
+
+
 def search_key(search) -> tuple:
     mode = search.search_mode or "keyword"
     if mode == "keyword":
-        from backend.countries import DEFAULT_COUNTRY
-        return (
-            "keyword",
-            tuple(sorted({s for s in (search.sources or []) if s != "direct"})),
-            _norm(search.search_term),
-            _norm(search.location),
-            _norm(search.country or DEFAULT_COUNTRY),
-            _norm(search.job_type or "fulltime"),
-            search.is_remote,
-        )
+        from backend.scraper.query_plan import expand
+        queries = expand(search).queries
+        if len(queries) == 1:
+            return query_key(search, queries[0])
     if mode == "levels_fyi":
         return ("levels_fyi", target_url(search.direct_url), search.max_pages or 50)
     if mode == "freehire":
@@ -296,7 +315,8 @@ def search_key(search) -> tuple:
         # The whole corpus, no query: every trulyremote search is the same fetch.
         return ("trulyremote",)
     # linkedin_personal / jobright (the account's own session), apify (each account pays
-    # with its own token, see the module docstring) and unknown modes
+    # with its own token, see the module docstring), a keyword search with several queries
+    # (shared per query, see QueryFetches) and unknown modes
     return (mode, "own", str(search.id))
 
 
@@ -479,6 +499,18 @@ def load_active(db, model, account_ids=None) -> list:
         return q.all()
     with unscoped():
         return q.filter(model.account_id.in_(ids)).all()
+
+
+def by_priority(searches: list) -> list:
+    """Each account's searches in its own priority order (lower first, unset last), otherwise in
+    load order. An account keeps its places in the batch: its priorities never move it ahead of
+    another account's searches."""
+    mine: dict = {}
+    for s in searches:
+        mine.setdefault(s.account_id, []).append(s)
+    ordered = {a: iter(sorted(rows, key=lambda s: (s.priority is None, s.priority or 0)))
+               for a, rows in mine.items()}
+    return [next(ordered[s.account_id]) for s in searches]
 
 
 def now_utc() -> datetime:
