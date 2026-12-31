@@ -54,7 +54,8 @@ from backend.models.db import Search
 from backend.scraper._shared import job_boards
 from backend.scraper._shared.html_text import html_to_text
 from backend.scraper._shared.job_boards import (Board, BoardError, annual_usd, city_of, country_name,
-                                                employer_apply, iso_from_ts, make_row, pay_facts, term_of)
+                                                employer_apply, iso_from_ts, keeping, make_row, pay_facts,
+                                                term_of)
 from backend.scraper._shared.job_facts import ld_facts
 from backend.scraper._shared.urls import host_matches
 
@@ -112,21 +113,22 @@ async def _behance_list(client: httpx.AsyncClient, search: Search, limit: int) -
     if search.is_remote:
         variables["filter"] = {"remoteStatus": "REMOTE"}
     rows, page = [], 1
-    while len(rows) < limit:
-        data = await _gql(client, f"{_BEHANCE}/v3/graphql", _BEHANCE_LIST, dict(variables, page=page), headers)
-        conn = data.get("combinedJobListings") or {}
-        for n in conn.get("nodes") or []:
-            places = [l.get("displayName") for l in n.get("locations") or [] if l.get("displayName")]
-            status = str(n.get("remoteStatus") or ("REMOTE" if n.get("isRemote") else "")).upper()
-            rows.append(make_row(
-                title=n.get("title"), company=n.get("companyName") or "", url=n.get("url") or "",
-                location="; ".join(places) or n.get("location") or ("Remote" if status == "REMOTE" else ""),
-                arrangement=_ARRANGEMENT.get(status), facts={"employment_type": n.get("jobType")},
-                ref={"headers": headers, "oid": n.get("oid"), "id": n.get("id"),
-                     "brief": n.get("jobType") == "FREELANCE"}))
-        if not (conn.get("pageInfo") or {}).get("hasNextPage"):
-            break
-        page += 1
+    with keeping(rows):
+        while len(rows) < limit:
+            data = await _gql(client, f"{_BEHANCE}/v3/graphql", _BEHANCE_LIST, dict(variables, page=page), headers)
+            conn = data.get("combinedJobListings") or {}
+            for n in conn.get("nodes") or []:
+                places = [l.get("displayName") for l in n.get("locations") or [] if l.get("displayName")]
+                status = str(n.get("remoteStatus") or ("REMOTE" if n.get("isRemote") else "")).upper()
+                rows.append(make_row(
+                    title=n.get("title"), company=n.get("companyName") or "", url=n.get("url") or "",
+                    location="; ".join(places) or n.get("location") or ("Remote" if status == "REMOTE" else ""),
+                    arrangement=_ARRANGEMENT.get(status), facts={"employment_type": n.get("jobType")},
+                    ref={"headers": headers, "oid": n.get("oid"), "id": n.get("id"),
+                         "brief": n.get("jobType") == "FREELANCE"}))
+            if not (conn.get("pageInfo") or {}).get("hasNextPage"):
+                break
+            page += 1
     return rows[:limit]
 
 
@@ -175,10 +177,13 @@ _HOLLYLIST_DETAIL = """query($slug: String) {
 }"""
 
 
-async def _hollylist_market(client: httpx.AsyncClient, search: Search, market, limit: int) -> list:
+async def _hollylist_market(client: httpx.AsyncClient, search: Search, market, limit: int,
+                            rows: Optional[list] = None) -> list:
+    """One market's jobs. `rows` is the list they go into, so that a caller has them when a later page fails."""
+    rows = [] if rows is None else rows
     variables = {"term": term_of(search) or None, "loc": city_of(search) or None, "market": market,
                  "remote": True if search.is_remote else None, "limit": _HOLLYLIST_PAGE}
-    rows, skip = [], 0
+    skip = 0
     while len(rows) < limit:
         data = await _gql(client, f"{_HOLLYLIST}/graphql", _HOLLYLIST_LIST, dict(variables, skip=skip))
         jobs = (data.get("getJobs") or {}).get("jobs") or []
@@ -198,8 +203,14 @@ async def _hollylist_market(client: httpx.AsyncClient, search: Search, market, l
 
 async def _hollylist_list(client: httpx.AsyncClient, search: Search, limit: int) -> list:
     """Both markets, newest first. A Location belongs to one market; the other returns nothing."""
-    found = await asyncio.gather(*(_hollylist_market(client, search, m, limit) for m in _HOLLYLIST_MARKETS))
-    rows = sorted((r for market in found for r in market), key=lambda r: r["posted"] or "", reverse=True)
+    found = [[] for _ in _HOLLYLIST_MARKETS]
+    ended = await asyncio.gather(*(_hollylist_market(client, search, market, limit, rows)
+                                   for market, rows in zip(_HOLLYLIST_MARKETS, found)), return_exceptions=True)
+    rows = sorted((r for market in found for r in market[:limit]), key=lambda r: r["posted"] or "", reverse=True)
+    with keeping(rows):
+        for error in ended:
+            if isinstance(error, BaseException):
+                raise error
     return rows[:limit]
 
 
@@ -266,17 +277,18 @@ async def _wana_list(client: httpx.AsyncClient, search: Search, limit: int) -> l
     if filt:
         params["filter_by"] = filt
     rows, page = [], 1
-    while len(rows) < limit:
-        resp = await client.get(f"{endpoint}/collections/jobs/documents/search",
-                                params=dict(params, page=page), headers={"X-TYPESENSE-API-KEY": key})
-        if resp.status_code >= 400:
-            raise BoardError(f"HTTP {resp.status_code} from the Wana Create search", resp)
-        body = resp.json()
-        hits = body.get("hits") or []
-        rows += [_wana_row(h.get("document") or {}) for h in hits]
-        if not hits or page * _WANA_PAGE >= (body.get("found") or 0):
-            break
-        page += 1
+    with keeping(rows):
+        while len(rows) < limit:
+            resp = await client.get(f"{endpoint}/collections/jobs/documents/search",
+                                    params=dict(params, page=page), headers={"X-TYPESENSE-API-KEY": key})
+            if resp.status_code >= 400:
+                raise BoardError(f"HTTP {resp.status_code} from the Wana Create search", resp)
+            body = resp.json()
+            hits = body.get("hits") or []
+            rows += [_wana_row(h.get("document") or {}) for h in hits]
+            if not hits or page * _WANA_PAGE >= (body.get("found") or 0):
+                break
+            page += 1
     return rows[:limit]
 
 
@@ -406,14 +418,15 @@ async def _artstation_list(client: httpx.AsyncClient, search: Search, limit: int
     if search.is_remote:
         params["work_remotely"] = "true"
     rows = []
-    for page in range(1, 6):
-        resp = await client.get(_ARTSTATION_JOBS, params=dict(params, page=page))
-        if resp.status_code >= 400:
-            raise BoardError(f"HTTP {resp.status_code} from the ArtStation jobs API", resp)
-        jobs = resp.json().get("data") or []
-        rows += [_artstation_row(j) for j in jobs]
-        if len(jobs) < _ARTSTATION_PAGE or len(rows) >= limit:
-            break
+    with keeping(rows):
+        for page in range(1, 6):
+            resp = await client.get(_ARTSTATION_JOBS, params=dict(params, page=page))
+            if resp.status_code >= 400:
+                raise BoardError(f"HTTP {resp.status_code} from the ArtStation jobs API", resp)
+            jobs = resp.json().get("data") or []
+            rows += [_artstation_row(j) for j in jobs]
+            if len(jobs) < _ARTSTATION_PAGE or len(rows) >= limit:
+                break
     return rows[:limit]
 
 

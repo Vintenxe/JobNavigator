@@ -31,7 +31,8 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from backend.analyzer.work_arrangement import HYBRID, ONSITE, REMOTE
 from backend.models.db import Search
 from backend.scraper._shared import cooldown, job_boards
-from backend.scraper._shared.job_boards import Board, BoardError, annual_usd, employer_apply, make_row, pay_facts
+from backend.scraper._shared.job_boards import (Board, BoardError, annual_usd, employer_apply, keeping, make_row,
+                                                pay_facts)
 
 SITE_HOSTS = ("remoterocketship.com",)
 PAGE_SIZE = 20
@@ -142,28 +143,29 @@ async def _list(_client, search: Search, limit: int) -> list:
     hours = getattr(search, "hours_old", None) or 0
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours) if hours and sorted_by_date(url) else None
     rows, seen = [], set()
-    async with _session() as session:
-        for page in range(1, _MAX_PAGES + 1):
-            if page > 1:
-                await asyncio.sleep(_GAP)
-            resp = await session.get(page_url(url, page))
-            if resp.status_code in (403, 429, 503):
-                if rows:
-                    cooldown.refused_by("remote_rocketship", resp, served=True)
-                    break       # keep what the earlier pages gave
-                raise BoardError(f"Remote Rocketship refused the request (HTTP {resp.status_code})", resp)
-            if resp.status_code >= 400:
-                raise BoardError(f"HTTP {resp.status_code} from Remote Rocketship")
-            jobs = page_data(resp.text).get("initialJobOpenings") or []
-            for job in jobs:
-                row = parse_job(job)
-                if row and row["url"] not in seen:
-                    seen.add(row["url"])
-                    rows.append(row)
-            if len(jobs) < PAGE_SIZE or len(rows) >= limit:
-                break
-            if cutoff and _older_than(jobs[-1], cutoff):
-                break           # newest first: every later page is older still
+    with keeping(rows):
+        async with _session() as session:
+            for page in range(1, _MAX_PAGES + 1):
+                if page > 1:
+                    await asyncio.sleep(_GAP)
+                resp = await session.get(page_url(url, page))
+                if resp.status_code in (403, 429, 503):
+                    if rows:
+                        cooldown.refused_by("remote_rocketship", resp, served=True)
+                        break       # keep what the earlier pages gave
+                    raise BoardError(f"Remote Rocketship refused the request (HTTP {resp.status_code})", resp)
+                if resp.status_code >= 400:
+                    raise BoardError(f"HTTP {resp.status_code} from Remote Rocketship")
+                jobs = page_data(resp.text).get("initialJobOpenings") or []
+                for job in jobs:
+                    row = parse_job(job)
+                    if row and row["url"] not in seen:
+                        seen.add(row["url"])
+                        rows.append(row)
+                if len(jobs) < PAGE_SIZE or len(rows) >= limit:
+                    break
+                if cutoff and _older_than(jobs[-1], cutoff):
+                    break           # newest first: every later page is older still
     return rows[:limit]
 
 

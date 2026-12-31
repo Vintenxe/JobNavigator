@@ -86,7 +86,7 @@ def test_create_search_rejects_an_unknown_search_mode(client):
                        json={"name": "M", "search_mode": "banana"}).status_code == 400
 
 
-TOO_LONG = [("name", "n" * 201), ("direct_url", "https://example.com/" + "a-" * 1000), ("search_term", "x" * 2001),
+TOO_LONG = [("name", "n" * 201), ("direct_url", "https://example.com/" + "a-" * 8000), ("search_term", "x" * 2001),
             ("location", "x" * 201), ("title_exclude_keywords", ["ok", "x" * 2001]), ("company_filter", ["x" * 2001])]
 
 
@@ -104,6 +104,35 @@ def test_the_text_of_a_search_has_an_end(client, test_db, field, value):
     setattr(row, field, value)
     test_db.commit()
     assert client.patch(f"/api/searches/{sid}", json={field: value, "min_fit_score": 7}).status_code == 200
+
+
+def _hiring_cafe_link(places):
+    """A link as the site makes it: every place goes in with its parts, position and options."""
+    import json
+    from urllib.parse import quote_plus
+    place = {"formatted_address": "New York, NY, US", "types": ["locality"], "id": "FxY1yZQBoEtHp_8UEq7V",
+             "geometry": {"location": {"lat": "40.71427", "lon": "-74.00597"}},
+             "address_components": [{"long_name": n, "short_name": n, "types": [t]} for n, t in (
+                 ("New York", "locality"), ("New York State", "administrative_area_level_1"), ("United States", "country"))],
+             "options": {"radius": 50, "radius_unit": "miles", "ignore_radius": False}}
+    state = {"searchQuery": "network engineer", "locations": [place] * places, "dateFetchedPastNDays": 4,
+             "excludedIndustries": [f"Industry number {i}" for i in range(15)]}
+    return "https://hiring.cafe/?searchState=" + quote_plus(json.dumps(state, separators=(",", ":")))
+
+
+def test_a_link_with_many_places_is_taken_and_can_be_imported(client):
+    url = _hiring_cafe_link(12)
+    assert 8_000 < len(url) < 16_000
+    row = {"name": "Cafe", "search_mode": "hiring_cafe", "direct_url": url}
+    made = client.post("/api/searches", json=row)
+    assert made.status_code == 200 and made.json()["direct_url"] == url
+    document = client.get("/api/config/export").json()
+    exported, = [s for s in document["searches"] if s["name"] == "Cafe"]
+    assert exported["direct_url"] == url
+    for address, status in ((url, "added"), (url + "x" * 16_000, "invalid")):
+        document["searches"] = [{**row, "name": "Again", "direct_url": address}]
+        entry, = client.post("/api/config/import", json={"document": document}).json()["searches"]
+        assert entry["status"] == status, entry
 
 
 def test_a_search_address_of_an_ordinary_length_is_taken(client):

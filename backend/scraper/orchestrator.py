@@ -324,6 +324,11 @@ def search_config_error(search) -> Optional[str]:
 
 # ── Fan-out: all active searches + companies ────────────────────────────────
 
+def only_waited(log) -> bool:
+    """True for the row of a run that asked no board, because each was waiting after a refusal."""
+    return bool(log is not None and (log.query_breakdown or {}).get("not_asked"))
+
+
 def _record_search_log(db, search: Search, result: dict, run_id=None, started_at=None) -> ScrapeLog:
     """The ScrapeLog row of one search run, under the current account. A clean run that
     found nothing is a warning (same rule company scrapes use) so /health/entities can flag
@@ -339,8 +344,18 @@ def _record_search_log(db, search: Search, result: dict, run_id=None, started_at
     if not result.get("not_asked"):
         search.last_run_at = started_at or datetime.now(timezone.utc)
     queries = result.get("query_breakdown")
-    if result.get("stopped"):   # the user ended it: neither an error nor a quiet day
-        queries = {**(queries or {"totals": {}, "queries": [], "notes": []}), "stopped": True}
+    # Two outcomes that are no failure of the source: the user ended the run, or it only waited.
+    for flag in ("stopped", "not_asked"):
+        if result.get(flag):
+            queries = {**(queries or {"totals": {}, "queries": [], "notes": []}), flag: True}
+    if result.get("not_asked"):
+        # The search stays due, so it comes back on every tick until the wait is over. All those
+        # runs are one row: the first is shown, the later ones only keep its text up to date.
+        last = db.query(ScrapeLog).filter(ScrapeLog.search_id == search.id).order_by(ScrapeLog.ran_at.desc()).first()
+        if only_waited(last):
+            last.error, last.source_breakdown, last.query_breakdown = scrub(result.get("error")), breakdown, queries
+            db.commit()
+            return last
     log = ScrapeLog(
         search_id=search.id,
         source=_source_for_search(search),

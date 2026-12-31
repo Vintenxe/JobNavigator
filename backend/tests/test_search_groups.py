@@ -849,6 +849,19 @@ async def test_the_users_limit_binds_a_search_of_one_query_and_says_so(test_db, 
     assert (await _run(search))["new_jobs"] == 1 and _log(test_db, search).query_breakdown is None
 
 
+@pytest.mark.asyncio
+async def test_a_posting_returned_twice_was_not_filtered(test_db, boards):
+    rows = [_row("linkedin", i, title=f"E{i}") for i in range(5)]
+    boards.rows = {"a": rows + rows[:4]}
+    search = _search(test_db, None, search_term="a", group_budget=2, sources=["linkedin"])
+    tested = (await js.preview(search, test_db))["query_breakdown"]["totals"]
+    await _run(search)
+    stored = _log(test_db, search).query_breakdown["totals"]
+    for totals in (tested, stored):
+        assert {k: totals[k] for k in ("fetched", "unique", "new", "over_budget", "duplicate", "known", "filtered")} == {
+            "fetched": 9, "unique": 5, "new": 2, "over_budget": 3, "duplicate": 4, "known": 0, "filtered": 0}
+
+
 # ── stop ─────────────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -903,6 +916,33 @@ async def test_a_job_the_user_ignored_stays_ignored(test_db, boards, way):
     test_db.expire_all()
     assert {j.title: j.status for j in test_db.query(Job).all()} == {"Network Engineer": "ignored",
                                                                      "Systems Engineer": "new"}
+
+
+@pytest.mark.parametrize("way", ["bulk", "patch"])
+@pytest.mark.asyncio
+async def test_an_undo_gives_a_filtered_job_back_to_the_filters(test_db, boards, way):
+    """It is not the user's own "ignored": another search may still bring the job to the feed."""
+    from fastapi import BackgroundTasks
+    from backend.api.routes_jobs import bulk_update_jobs, update_job
+    boards.rows = {"x": [_row("indeed", 1)]}
+    strict = _search(test_db, None, "A", search_term="x", title_include_keywords=["Nurse"], sources=["indeed"])
+    other = _search(test_db, None, "B", search_term="x", sources=["indeed"])
+    await _run(strict)
+    job = test_db.query(Job).one()
+    sid = str(job.id)
+
+    async def change(updates):
+        if way == "bulk":
+            return bulk_update_jobs({"job_ids": [sid], "updates": updates}, db=test_db)["previous"][sid]
+        return (await update_job(sid, updates, BackgroundTasks(), db=test_db))["previous"]
+    was = await change({"status": "skip"})
+    assert was == {"status": "ignored", "ignored_reason": "filter"} and job.ignored_reason is None
+    assert await change(was) == {"status": "skip"}
+    assert (await _run(other))["new_jobs"] == 1
+    test_db.expire_all()
+    assert (job.status, job.ignored_reason) == ("new", None)
+    await change({"status": "saved", "ignored_reason": "filter"})      # it belongs to `ignored` alone
+    assert (job.status, job.ignored_reason) == ("saved", None)
 
 
 @pytest.mark.asyncio

@@ -839,6 +839,8 @@ async def _scrape_collection(page, url: str, collection_name: str) -> list[dict]
             logger.info(f"No new jobs on page {page_num + 1}, stopping pagination")
             break
 
+        if not all_jobs:
+            cooldown.answered(cooldown.own_key("linkedin_personal"))
         all_jobs.extend(page_jobs)
 
         if (page_num + 1) % 3 == 0:

@@ -1940,10 +1940,21 @@ def get_failing_entities(window: Annotated[int, Query(ge=1, le=100)] = 3):
     """
     from backend.models.db import ScrapeLog, Company, Search, is_acknowledged
     from backend.redact import scrub
-    from backend.scraper.orchestrator import empty_sources, source_errors, source_label
+    from backend.scraper._shared import cooldown
+    from backend.scraper.orchestrator import (cooldown_sources, empty_sources, only_waited, source_errors,
+                                              source_label)
     db = SessionLocal()
     try:
-        def _reason(entity_col, entity_id, acknowledged_at=None):
+        waiting = cooldown.waiting(None)
+
+        def _keeps_refusing(search):
+            """Its source refused `window` times in a row, whoever asked. A search that only waits
+            has one row for the whole wait, too few to say so."""
+            entry = next((waiting[k] for k in cooldown_sources(search)
+                          if k in waiting and waiting[k]["hits"] >= window), None)
+            return f"Its source keeps refusing: {cooldown.cooldown_text(entry)}" if entry else None
+
+        def _reason(entity_col, entity_id, acknowledged_at=None, search=None):
             recent = (db.query(ScrapeLog).filter(entity_col == entity_id)
                       .order_by(ScrapeLog.ran_at.desc()).limit(window).all())
             # Acknowledging reads healthy until something *newer* than the
@@ -1958,6 +1969,8 @@ def get_failing_entities(window: Annotated[int, Query(ge=1, le=100)] = 3):
                     return " · ".join(
                         f"{source_label(k)} failed ({e})" for k, e in failed
                     ) + " on the last run"
+                if search is not None and only_waited(recent[0]) and (refusing := _keeps_refusing(search)):
+                    return refusing
             if len(recent) < window or not all(r.error or r.is_warning for r in recent):
                 return None
             err = scrub(next((r.error for r in recent if r.error), None))
@@ -1986,7 +1999,7 @@ def get_failing_entities(window: Annotated[int, Query(ge=1, le=100)] = 3):
 
         searches = []
         for s in db.query(Search).filter(Search.active == True).all():
-            reason = _reason(ScrapeLog.search_id, s.id, s.warning_acknowledged_at)
+            reason = _reason(ScrapeLog.search_id, s.id, s.warning_acknowledged_at, s)
             if reason:
                 searches.append({"id": str(s.id), "name": s.name, "reason": reason})
 

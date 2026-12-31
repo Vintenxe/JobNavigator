@@ -21,7 +21,7 @@ import httpx
 from backend.countries import split_country_suffix
 from backend.models.db import Search
 from backend.scraper._shared import job_boards
-from backend.scraper._shared.job_boards import Board, BoardError, make_row, term_of, too_old
+from backend.scraper._shared.job_boards import Board, BoardError, keeping, make_row, term_of, too_old
 from backend.scraper._shared.html_text import html_to_text
 
 _BASE = "https://www.eluta.ca"
@@ -86,21 +86,17 @@ async def _list(client: httpx.AsyncClient, search: Search, limit: int) -> list:
     city = split_country_suffix(search.location or "")[0].strip()
     q = f"{term_of(search)} sort:post" + (f" radius:{_RADIUS_KM}" if city else "")
     rows = []
-    for page in range(1, _MAX_PAGES + 1):
-        resp = await _get(client, f"{_BASE}/rss", {"q": q, "l": city, "pg": page})
-        if resp.status_code >= 400:
-            raise BoardError(f"HTTP {resp.status_code} from the Eluta feed", resp)
-        try:
+    with keeping(rows):
+        for page in range(1, _MAX_PAGES + 1):
+            resp = await _get(client, f"{_BASE}/rss", {"q": q, "l": city, "pg": page})
+            if resp.status_code >= 400:
+                raise BoardError(f"HTTP {resp.status_code} from the Eluta feed", resp)
             items = _items(resp.content)
-        except BoardError:
-            if rows:
-                break               # keep what the earlier pages gave
-            raise
-        batch = [_row(it) for it in items]
-        fresh = [r for r in batch if not too_old(r, search.hours_old)]
-        rows += fresh
-        if len(items) < 20 or len(fresh) < len(batch) or len(rows) >= limit:
-            break
+            batch = [_row(it) for it in items]
+            fresh = [r for r in batch if not too_old(r, search.hours_old)]
+            rows += fresh
+            if len(items) < 20 or len(fresh) < len(batch) or len(rows) >= limit:
+                break
     return rows[:limit]
 
 

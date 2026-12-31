@@ -1014,7 +1014,7 @@ def _store(search, plan, answers, merged: Merged, breakdown: dict, result: dict,
             wanted = len(kept)
             result["query_breakdown"] = _query_breakdown(
                 plan, answers, merged, new_ids,
-                {"filtered": len(ids) - wanted, "over_budget": over_budget,
+                {"filtered": len(set(ids)) - wanted, "over_budget": over_budget,
                  "known": wanted - over_budget - len(new_ids)},
                 [f"{over_budget} new postings were left for the next run: the limit is "
                  f"{_budget(search, plan)} new jobs a run"] if over_budget else [])
@@ -1167,5 +1167,5 @@ def _describe(search, db, plan, answers, merged: Merged) -> dict:
         if plan.grouped or over_budget:
             out["query_breakdown"] = _query_breakdown(
                 plan, answers, merged, new,
-                {"filtered": len(merged.ids) - len(kept), "over_budget": over_budget, "known": len(kept & known)})
+                {"filtered": len(set(merged.ids)) - len(kept), "over_budget": over_budget, "known": len(kept & known)})
     return out

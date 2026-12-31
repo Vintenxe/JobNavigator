@@ -102,7 +102,9 @@ async def _fetch_all(search: Search, wanted: int | None = None) -> list[dict]:
                 break
             params = dict(base, limit=PAGE_SIZE, offset=offset)
             resp = await client.get(API_URL, params=params)
-            cooldown.refused_by("freehire", resp, served=bool(out))
+            if cooldown.refused_by("freehire", resp, served=bool(out)) and out:
+                logger.warning("freehire answered HTTP %s after %d jobs, which are used", resp.status_code, len(out))
+                break       # each carries its description, so nothing of them is missing
             resp.raise_for_status()
             payload = resp.json()
             batch = payload.get("data") or []

@@ -1,11 +1,12 @@
 """A board that refused is left alone for a while (scraper/_shared/cooldown.py)."""
+import json
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 
 from backend.accounts.context import use_account
-from backend.models.db import Account, Search, Setting, SourceCooldown
+from backend.models.db import Account, Job, ScrapeLog, Search, Setting, SourceCooldown
 from backend.scraper import orchestrator as orch
 from backend.scraper._shared import cooldown as cd
 from backend.scraper._shared import job_boards
@@ -328,3 +329,259 @@ async def test_the_other_subscribers_of_a_fetch_still_get_what_it_brought(test_d
     test_db.commit()
     assert (await orch.run_search(search, shared=shared))["new_jobs"] == 1 and ran == [["row"]]
     assert (await orch.run_search(search, shared=SharedFetch(("trulyremote",))))["not_asked"]
+
+
+# ── a source that stops part way ─────────────────────────────────────────────
+
+@pytest.fixture
+def one_page_then(monkeypatch):
+    """Page 1 of a board answers with jobs, the next one `last`; returns the pages asked."""
+    import time as clock
+    from backend.tests import test_creative_source as creative_tests
+
+    async def analyzed(job, db=None, arrangement=None):
+        return None
+    monkeypatch.setattr(job_boards, "analyze_inline", analyzed)
+    now = clock.time()
+
+    def himalayas(request):
+        jobs = [{"title": f"E{i}", "companyName": "A", "applicationLink": f"https://himalayas.app/j/{i}",
+                 "pubDate": now, "description": "text"} for i in range(20)]
+        return int(request.url.params["page"]), {"jobs": jobs}
+
+    def artstation(request):
+        jobs = [{"title": f"E{i}", "company_name": "A", "hash_id": f"h{i}", "description": "text"} for i in range(100)]
+        return int(request.url.params["page"]), {"data": jobs}
+
+    def wanacreate(request):
+        if request.url.path.endswith("/config"):
+            return 1, {"api_key": "k", "endpoint": "https://search.wanacreate.art"}
+        docs = [{"document": {"id": f"w{i}", "title": f"E{i}", "description": "text"}} for i in range(100)]
+        return int(request.url.params["page"]), {"found": 200, "hits": docs}
+
+    def freehire(request):
+        jobs = [{"title": f"E{i}", "company": "A", "public_slug": f"s{i}", "url": f"https://acme.test/{i}",
+                 "description": "text"} for i in range(100)]
+        return 1 + int(request.url.params["offset"]) // 100, {"data": jobs, "meta": {"total": 300}}
+
+    sites = creative_tests.FakeSites()
+    sites.behance_pages[2] = []
+
+    def behance(request):
+        answer = sites(request)
+        page = (json.loads(request.content).get("variables") or {}).get("page", 1) if request.content else 1
+        return page, answer
+
+    def start(name, last):
+        asked = []
+
+        def handler(request):
+            page, body = {"himalayas": himalayas, "artstation": artstation, "wanacreate": wanacreate,
+                          "freehire": freehire, "behance": behance}[name](request)
+            asked.append(page)
+            if page > 1:
+                if isinstance(last, Exception):
+                    raise last
+                return httpx.Response(last)
+            return body if isinstance(body, httpx.Response) else httpx.Response(200, json=body)
+        client = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(
+            **{**kw, "transport": httpx.MockTransport(handler), "mounts": None}))
+        return asked
+    return start
+
+
+def _part_way(name, test_db):
+    fields = {"search_mode": name} if name in ("himalayas", "freehire") else {"search_mode": "creative", "sources": [name]}
+    search = Search(name="S", active=True, search_term="x", results_wanted=300, hours_old=0, company_exclude=[], **fields)
+    test_db.add(search)
+    test_db.commit()
+    return search
+
+
+@pytest.mark.parametrize("name,jobs", [("himalayas", 20), ("artstation", 100), ("wanacreate", 100), ("behance", 2),
+                                       ("freehire", 100)])
+@pytest.mark.asyncio
+async def test_a_board_that_refuses_a_later_page_keeps_the_first_and_was_not_refused_in_a_row(
+        test_db, one_page_then, name, jobs):
+    asked = one_page_then(name, 429)
+    search = _part_way(name, test_db)
+    for run in range(3):
+        out = await orch.run_search(search)
+        assert out["error"] is None and out["new_jobs"] == (0 if run else jobs) and 2 in asked
+        test_db.expire_all()
+        row = test_db.get(SourceCooldown, name)
+        assert row.hits == 1
+        row.until = datetime.now(timezone.utc) - timedelta(seconds=1)       # the wait is over
+        test_db.commit()
+    assert test_db.query(Job).count() == jobs
+    assert all(j.description for j in test_db.query(Job))
+
+
+@pytest.mark.parametrize("last", [500, httpx.ReadTimeout("slow")], ids=["500", "timeout"])
+@pytest.mark.asyncio
+async def test_a_listing_that_breaks_off_keeps_its_jobs_and_says_so(test_db, one_page_then, last):
+    one_page_then("himalayas", last)
+    out = await orch.run_search(_part_way("himalayas", test_db))
+    assert out["new_jobs"] == 20 and cd.cooling() == {}
+    assert out["source_breakdown"]["himalayas"]["error"].endswith("The 20 jobs read before that were kept")
+
+
+@pytest.mark.asyncio
+async def test_one_refused_hollylist_market_leaves_the_other_its_jobs(test_db, monkeypatch):
+    from backend.scraper.sources import creative
+
+    async def gql(client, url, query, variables, headers=None):
+        if variables["market"] == "europe":
+            raise job_boards.BoardError("HTTP 429", httpx.Response(429))
+        return {"getJobs": {"jobs": [{"slugUrl": f"j{i}", "title": f"T{i}", "organization": "A", "isPublic": True,
+                                      "dateAdded": f"2026-10-0{i}", "location": {}} for i in (3, 2, 1)]}}
+    monkeypatch.setattr(creative, "_gql", gql)
+    search = Search(search_mode="creative", search_term="x", sources=["hollylist"], results_wanted=50)
+    cd.refused("hollylist", 429, None, datetime.now(timezone.utc) - timedelta(days=2))
+    rows, breakdown = await job_boards._collect(None, search, {"hollylist": creative.BOARDS["hollylist"]}, 2)
+    assert [r["title"] for r in rows] == ["T3", "T2"] and breakdown["hollylist"]["error"].startswith("HTTP 429")
+    assert cd.cooling()["hollylist"]["hits"] == 1
+
+
+@pytest.mark.asyncio
+async def test_job_pages_not_read_after_a_429_leave_their_jobs_for_the_next_run(test_db):
+    """A feed snippet is no reason to store such a job: its page would never be read."""
+    async def detail(client, row):
+        raise job_boards.BoardError("HTTP 429", httpx.Response(429))
+    boards = {"eluta": job_boards.Board("Eluta", None, detail)}
+    rows = [job_boards.make_row(title=str(i), url=f"https://b.test/{i}", source="eluta", description="snippet")
+            for i in range(6)]
+    breakdown = {"eluta": {"seen": 6, "new": 0}}
+    await job_boards._fill_details(None, rows, boards)
+    assert job_boards._defer_failed_details(rows, breakdown) == [] and breakdown["eluta"]["deferred"] == 6
+
+
+@pytest.mark.asyncio
+async def test_a_linkedin_collection_that_gave_jobs_ends_the_row_of_refusals(test_db, monkeypatch):
+    from backend.scraper.sources import linkedin_personal as lp
+
+    class Page:
+        url = "https://www.linkedin.com/jobs/collections/recommended/"
+
+        async def goto(self, url, **kw):
+            return None
+
+        async def title(self):
+            return "Jobs"
+
+        async def evaluate(self, script):
+            return ""
+    pages = [[{"job_id": "1"}], []]
+
+    async def cards(page, seen, name):
+        return pages.pop(0)
+
+    async def no_wait(_seconds):
+        return None
+    monkeypatch.setattr(lp, "_scrape_page_with_clicks", cards)
+    monkeypatch.setattr(lp.asyncio, "sleep", no_wait)
+    key = cd.own_key("linkedin_personal")
+    cd.refused(key, 429, None, datetime.now(timezone.utc) - timedelta(days=60))
+    assert len(await lp._scrape_collection(Page(), Page.url, "recommended")) == 1
+    now = datetime.now(timezone.utc)
+    assert cd.refused(key, 429, None, now) == now + timedelta(hours=1)
+
+
+# ── a search that only waits ─────────────────────────────────────────────────
+
+@pytest.fixture
+def scheduled(test_db, monkeypatch):
+    """`tick()` is one scheduled scrape and its health check; `alerts` what the owner was sent."""
+    from backend import scheduler
+    from backend.notifier import telegram
+    from backend.scraper.sources import himalayas
+
+    class Clockwork:
+        alerts, asked, status = [], 0, 403
+
+        async def tick(self):
+            since = datetime.now(timezone.utc)
+            await orch.run_all()
+            await scheduler.check_scrape_health(since=since)
+            await scheduler.check_scrape_health()
+            test_db.expire_all()
+
+        def wait_is_over(self):
+            row = test_db.get(SourceCooldown, "himalayas")
+            row.until = datetime.now(timezone.utc) - timedelta(seconds=1)
+            test_db.commit()
+
+        def rows(self, search):
+            return test_db.query(ScrapeLog).filter(ScrapeLog.search_id == search.id).order_by(ScrapeLog.ran_at).all()
+    clockwork = Clockwork()
+    clockwork.alerts = []
+
+    async def alert(message):
+        clockwork.alerts.append(message)
+
+    async def listing(client, search, limit):
+        clockwork.asked += 1
+        raise job_boards.BoardError("HTTP 403", httpx.Response(clockwork.status))
+    monkeypatch.setattr(telegram, "send_system_alert", alert)
+    monkeypatch.setattr(himalayas, "BOARDS", {"himalayas": job_boards.Board("Himalayas", listing)})
+    return clockwork
+
+
+def _daily(test_db, name="Daily"):
+    search = Search(name=name, search_mode="himalayas", search_term="x", active=True, run_interval_minutes=1440)
+    test_db.add(search)
+    test_db.commit()
+    return search
+
+
+@pytest.mark.asyncio
+async def test_a_search_that_only_waits_is_written_down_once_and_alerts_nobody(test_db, scheduled):
+    cd.refused("himalayas", 403)
+    search = _daily(test_db)
+    await scheduled.tick()
+    row, = scheduled.rows(search)
+    assert "Himalayas was not asked: waiting until" in row.error and search.last_run_at is None
+    first = (row.id, row.ran_at)
+    cd.refused("himalayas", 429, "172800")          # somebody's Test, meanwhile
+    for _ in range(4):
+        await scheduled.tick()
+    row, = scheduled.rows(search)
+    assert (row.id, row.ran_at) == first and "after HTTP 429" in row.error
+    assert scheduled.alerts == [] and scheduled.asked == 0
+    by_hand = await orch._run_search_by_id(str(search.id))
+    assert "waiting until" in by_hand["error"] and len(scheduled.rows(search)) == 1
+    # once the board is asked again, the next wait is a new one
+    scheduled.wait_is_over()
+    await scheduled.tick()
+    assert scheduled.asked == 1 and [bool(orch.only_waited(r)) for r in scheduled.rows(search)] == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_keeps_refusing_alerts_by_its_refusals_and_shows_in_health(test_db, scheduled):
+    from backend.main import get_failing_entities
+    asking, starved = _daily(test_db, "Asks first"), _daily(test_db, "Finds it waiting")
+    asking.priority, starved.priority = 1, 2
+    test_db.commit()
+    for refusals in (1, 2, 3):
+        asking.last_run_at = None       # due again
+        test_db.commit()
+        await scheduled.tick()
+        await scheduled.tick()
+        assert scheduled.asked == refusals and bool(scheduled.alerts) is (refusals == 3)
+        if refusals < 3:
+            scheduled.wait_is_over()
+    assert len(scheduled.rows(asking)) == 3 and len(scheduled.rows(starved)) == 1
+    reasons = {s["name"]: s["reason"] for s in get_failing_entities()["searches"]}
+    assert set(reasons) == {"Asks first", "Finds it waiting"}
+    assert reasons["Finds it waiting"].startswith("Its source keeps refusing: waiting until")
+
+
+@pytest.mark.asyncio
+async def test_one_wait_is_not_a_failing_search(test_db, scheduled):
+    from backend.main import get_failing_entities
+    cd.refused("himalayas", 429)
+    _daily(test_db)
+    for _ in range(4):
+        await scheduled.tick()
+    assert get_failing_entities()["searches"] == []

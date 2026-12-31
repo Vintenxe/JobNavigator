@@ -16,8 +16,11 @@ Target keys
     only among subscribers whose values are close (`split_search_targets`, QA F10 /
     R4-05), so one account's 500 rows / 30 days never inflates another's 50 rows / 1 day.
     A search with several terms or job types is a target of its own, but each of its
-    queries has the key a one-term search would have (`query_key`), so accounts still
-    share the queries they have in common (`QueryFetches`).
+    queries has the key a one-term search would have (`query_key`), so accounts share the
+    queries they have in common (`QueryFetches`) when both ask the same boards in one request.
+    The boards are part of the key: a run that asks two of them apart, to give each the terms
+    it is owed (`query_plan.in_turn`), shares neither request with a search that asks them
+    together, and those boards are then asked the same term twice.
   - levels_fyi: normalised direct_url + max_pages.
   - freehire: the API query the search builds (direct_url filters + term); results_wanted
     is taken as the max and trimmed per account.
