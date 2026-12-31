@@ -558,6 +558,7 @@ async def scrape_career_pages(force: bool = False, account_ids=None,
         # dedup against earlier inserts. Loaded lazily under that account's context.
         external_ids_by_account: dict = {}
 
+        from backend.analyzer.cv_scorer import pass_due
         now = datetime.now(timezone.utc)
         sweep_accounts: list = []   # accounts that need the post-batch scoring sweep
         for target in group_targets(companies, company_key):
@@ -631,8 +632,8 @@ async def scrape_career_pages(force: bool = False, account_ids=None,
                         # Mark for one pool sweep per account at batch end rather than per company — the
                         # sweep picks up all unscored auto-score jobs (including retries), so per-company
                         # would re-walk it N times.
-                        if (auto_depth in ("light", "full") and result.get("new_jobs", 0) > 0
-                                and account not in sweep_accounts):
+                        if (auto_depth in ("light", "full") and account not in sweep_accounts
+                                and pass_due(result.get("new_jobs", 0))):
                             sweep_accounts.append(account)
                     except Exception as e:
                         # Roll back first: after a failed flush every ORM attribute access

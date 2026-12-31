@@ -187,6 +187,7 @@ DEFAULT_SETTINGS = {
         {"provider": "openrouter", "model": "mistralai/mistral-large-2512"},
     ]), "Known LLM models per provider (JSON array, user can add custom entries)"),
     "scoring_max_concurrent": ("5", "Max parallel scoring jobs (others queue until a slot opens)"),
+    "scoring_max_jobs_per_pass": ("0", "The most jobs one automatic scoring pass scores; the rest wait for the next pass. 0 = no limit. Jobs scored by hand are not counted"),
     "tailoring_max_concurrent": ("2", "Max concurrent resume-tailoring LLM calls"),
     "scrape_max_concurrent": ("1", "Scrapes at once, 1 or 2: Run all, one company, one search and the scheduled scrape; others wait their turn"),
     "tailor_auto_quick_score": ("light", "After tailoring finishes, auto-launch a score chain. Values: 'off' | 'light' | 'full'. Default 'light'. Legacy 'true'='light', 'false'='off'."),
@@ -695,6 +696,8 @@ REQUIRED_COLUMN_STATEMENTS = [f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c}" fo
     ("searches", "search_terms JSONB"), ("searches", "job_types JSONB"),
     ("searches", "group_budget INTEGER"), ("searches", "category VARCHAR(60)"),
     ("searches", "priority INTEGER"), ("searches", "source_options JSONB"),
+    ("searches", "selected_resume_ids JSONB"), ("job_sightings", "kept BOOLEAN"),
+    ("llm_call_log", "run_id UUID"),
     ("scrape_log", "query_breakdown JSONB"),
     ("jobs", "score_meta JSONB"), ("jobs", "score_error VARCHAR"),
     ("jobs", "score_error_at TIMESTAMPTZ"), ("jobs", "posting_hash VARCHAR(120)"),
@@ -854,6 +857,7 @@ def run_migrations(db):
         "CREATE INDEX IF NOT EXISTS ix_llm_call_log_created_at ON llm_call_log(created_at)",
         "CREATE INDEX IF NOT EXISTS ix_llm_call_log_purpose ON llm_call_log(purpose)",
         "CREATE INDEX IF NOT EXISTS ix_llm_call_log_job_id ON llm_call_log(job_id)",
+        "CREATE INDEX IF NOT EXISTS ix_llm_call_log_run_id ON llm_call_log(run_id)",
         # Fix FK drift: the CREATE TABLE above is a no-op on live DBs where
         # create_all() already built the table with no ondelete; re-align to SET NULL.
         """ALTER TABLE llm_call_log DROP CONSTRAINT IF EXISTS llm_call_log_job_id_fkey""",
@@ -1982,21 +1986,23 @@ def is_sample_resume(resume) -> bool:
 
 
 def _move_off_sample(db, sample, target) -> None:
-    """Point the default résumé and the companies' résumé picks at `target` wherever they hold
+    """Point the default résumé and the résumé picks of companies and searches at `target` wherever they hold
     the sample. A row holding the sample's id belongs to the sample's account. No commit."""
     sid, tid = str(sample.id), str(target.id)
     for row in _all_rows(db, "default_resume_id"):
         if (row.value or "").strip() == sid:
             row.value = tid
-    for company in db.query(Company).filter(Company.account_id == sample.account_id).all():
-        picks = company.selected_resume_ids or []
+    owners = [row for model in (Company, Search)
+              for row in db.query(model).filter(model.account_id == sample.account_id).all()]
+    for owner in owners:
+        picks = owner.selected_resume_ids or []
         if sid in picks:
             moved = []
             for pick in picks:
                 pick = tid if pick == sid else pick
                 if pick not in moved:
                     moved.append(pick)
-            company.selected_resume_ids = moved
+            owner.selected_resume_ids = moved
 
 
 def adopt_first_own_resume(db, resume) -> bool:

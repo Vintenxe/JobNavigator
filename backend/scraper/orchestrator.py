@@ -391,6 +391,7 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
     import uuid
     from backend.accounts.background import account_session, acting_as
     from backend.accounts.context import current_account
+    from backend.analyzer.cv_scorer import pass_due
     from backend.scraper.search_modes import is_extension
     from backend.scraper._shared.run_control import SearchAlreadyRunning
     from backend.scraper.targets import (
@@ -523,8 +524,8 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
 
                         # Auto CV-score: mark the account for one pool sweep after all searches
                         # (the sweep is a common pool — per-search invocations re-walked it N times).
-                        if (auto_depth in ("light", "full") and result.get("new_jobs", 0) > 0
-                                and account not in sweep_accounts):
+                        if (auto_depth in ("light", "full") and account not in sweep_accounts
+                                and pass_due(result.get("new_jobs", 0))):
                             sweep_accounts.append(account)
                     except Exception as e:
                         # e.g. the ScrapeLog write failed: this subscriber only. Roll back
@@ -663,8 +664,8 @@ async def _run_search_by_id(search_id: str, auto_score: Optional[bool] = None) -
         if failed_sources:
             logger.warning(f"Search '{search.name}': {describe_source_errors(breakdown)}")
 
-        if should_score and result and result.get("new_jobs", 0) > 0:
-            from backend.analyzer.cv_scorer import analyze_unscored_jobs
+        from backend.analyzer.cv_scorer import analyze_unscored_jobs, pass_due
+        if should_score and result and pass_due(result.get("new_jobs", 0)):
             await analyze_unscored_jobs(status="new")
 
         return result

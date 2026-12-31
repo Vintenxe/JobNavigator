@@ -36,6 +36,9 @@ def test_the_upgrade_keeps_every_row_and_value():
 def test_new_columns_arrive_empty_so_old_rows_keep_their_meaning(pg_upgraded):
     for s in _rows(pg_upgraded, "searches"):
         assert s["search_terms"] is None and s["job_types"] is None and s["group_budget"] is None
+        assert s["selected_resume_ids"] is None
+    assert all(r["kept"] is None for r in _rows(pg_upgraded, "job_sightings"))
+    assert all(r["run_id"] is None for r in _rows(pg_upgraded, "llm_call_log"))
     legacy = [s for s in _rows(pg_upgraded, "searches") if s["name"].startswith("Legacy, comma")]
     assert len(legacy) == 2
     assert {s["search_term"] for s in legacy} == {'"network engineer", OR (sysadmin AND linux)'}

@@ -13,6 +13,7 @@ from backend.countries import (DEFAULT_COUNTRY, normalize_country,
 from backend.models.db import get_db, Search, ScrapeLog, Job, JobSighting, is_acknowledged
 from backend.accounts.owned import get_owned_or_404
 from backend.accounts.settings import get_setting
+from backend.api.routes_companies import _CompanyInputError, _checked_resume_ids
 from backend.redact import scrub
 from backend.scraper import query_plan, search_modes as _modes, source_options
 from backend.scraper._shared import cooldown, run_control
@@ -86,6 +87,8 @@ class SearchCreate(BaseModel):
     require_salary: bool = False
     run_interval_minutes: int = 0
     auto_scoring_depth: str = "off"
+    # Which résumés its jobs are scored against, as for a company; checked by _resume_picks.
+    selected_resume_ids: Any = None
 
 
 # The filter lists a `brief=1` listing leaves out: often the same long lists on each search.
@@ -391,9 +394,20 @@ def checked_payload(data: SearchCreate) -> dict:
     return payload
 
 
+def _resume_picks(db, value, stored=()) -> Optional[list]:
+    """`selected_resume_ids` as stored (None: the default résumé). The same rule and the same 422
+    as a company's; raises _CompanyInputError."""
+    return _checked_resume_ids(db, value, stored) or None
+
+
 @router.post("")
 def create_search(data: SearchCreate, db: Session = Depends(get_db)):
-    search = Search(**checked_payload(data))
+    payload = checked_payload(data)
+    try:
+        payload["selected_resume_ids"] = _resume_picks(db, payload["selected_resume_ids"])
+    except _CompanyInputError as e:
+        return e.response()
+    search = Search(**payload)
     db.add(search)
     db.commit()
     return _search_to_dict(search)
@@ -408,7 +422,7 @@ def search_clone_sources(db: Session = Depends(get_db)):
 
 @router.post("/clone")
 def clone_search(body: dict, db: Session = Depends(get_db)):
-    """Copy one search of another account (`{source_id}`) into this account, due at once. A name clash becomes "<name> (copy)" / "(copy 2)". 409 `needs_two_accounts` / `builtin_search`, 404 `source_not_found` for an own or unknown id."""
+    """Copy one search of another account (`{source_id}`) into this account, due at once, without that account's résumés. A name clash becomes "<name> (copy)" / "(copy 2)". 409 `needs_two_accounts` / `builtin_search`, 404 `source_not_found` for an own or unknown id."""
     from backend.accounts import admin
     try:
         new_id = admin.clone_search(db, (body or {}).get("source_id"))
@@ -431,6 +445,7 @@ def update_search(search_id: str, updates: dict, db: Session = Depends(get_db)):
         "company_exclude", "exclude_active_companies", "max_pages", "min_fit_score",
         "require_salary", "auto_scoring_depth", "run_interval_minutes",
         "search_terms", "job_types", "group_budget", "category", "priority", "source_options",
+        "selected_resume_ids",
     }
     _checked_lengths(updates, search)
     # Only a changed address: a row saved before this check stays editable.
@@ -475,6 +490,12 @@ def update_search(search_id: str, updates: dict, db: Session = Depends(get_db)):
     # unless the patch sets `active` itself (same rule as a new one).
     if mode is not None and mode.starts_paused and switching_mode and "active" not in updates:
         updates["active"] = False
+    if "selected_resume_ids" in updates:
+        try:
+            updates["selected_resume_ids"] = _resume_picks(
+                db, updates["selected_resume_ids"], stored=search.selected_resume_ids)
+        except _CompanyInputError as e:
+            return e.response()
     for key, value in updates.items():
         if key in allowed:
             setattr(search, key, value)
@@ -974,6 +995,7 @@ def _search_to_dict(s: Search, last_log=None, waiting: Optional[dict] = None) ->
         "min_fit_score": s.min_fit_score,
         "require_salary": s.require_salary,
         "auto_scoring_depth": s.auto_scoring_depth,
+        "selected_resume_ids": s.selected_resume_ids or [],
         "run_interval_minutes": s.run_interval_minutes,
         "last_run_at": s.last_run_at.isoformat() if s.last_run_at else None,
         "warning_acknowledged_at": s.warning_acknowledged_at.isoformat() if s.warning_acknowledged_at else None,

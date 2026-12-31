@@ -51,6 +51,7 @@ export const SETTING_GROUPS = [
     scoring_full_scope: 'Full run over several résumés',
     scoring_candidate_context: 'Send facts from the Persona with a score',
     scoring_job_text_chars: 'Characters of a posting to send',
+    scoring_max_jobs_per_pass: 'Most jobs per automatic scoring pass',
     on_save_action: 'Score a job when it is saved',
     tailor_auto_quick_score: 'Score after tailoring',
     fit_score_threshold: 'Alert from score',

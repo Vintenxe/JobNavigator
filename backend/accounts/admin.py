@@ -93,7 +93,14 @@ def _company_copy(c, model, account_id, selected_resume_ids, **overrides):
                   selected_resume_ids=selected_resume_ids, last_scraped_at=None, **overrides)
 
 
-def _search_copy(s, model, account_id, **overrides):
+def _copied_picks(picks, resume_map: dict) -> list:
+    """`selected_resume_ids` for a copy in another account: "persona" stays (each account has its
+    own), a copied résumé becomes the copy, any other id is dropped."""
+    out = ["persona" if str(p) == "persona" else resume_map.get(str(p)) for p in picks or []]
+    return [p for p in out if p]
+
+
+def _search_copy(s, model, account_id, resume_map=None, **overrides):
     """One search row for `account_id`, due at once (last_run_at cleared). An Apify search
     is copied paused: it bills the new account's Apify token (or the owner's, on inherit),
     so its owner resumes it on purpose, the same rule as a new Apify search. So is a source
@@ -102,6 +109,7 @@ def _search_copy(s, model, account_id, **overrides):
     mode = get_mode(s.search_mode)
     if mode is not None and mode.starts_paused:
         overrides.setdefault("active", False)
+    overrides["selected_resume_ids"] = _copied_picks(s.selected_resume_ids, resume_map or {}) or None
     return _clone(s, model, account_id, skip=("created_at", "warning_acknowledged_at"),
                   last_run_at=None, **overrides)
 
@@ -213,7 +221,8 @@ def clone_company(db, source_id):
 
 
 def clone_search(db, source_id):
-    """Copy one search of another account into the caller's (due now). Name clash ->
+    """Copy one search of another account into the caller's (due now); the other account's résumés
+    are not picked in the copy. Name clash ->
     " (copy)", " (copy 2)", ... (search names are free labels, so renaming beats refusing).
     Built-in extension searches -> 409 `builtin_search`. Adds + commits; returns the new id."""
     from backend.models.db import Search
@@ -333,13 +342,7 @@ def copy_from(db, source_id, new_id, items: Iterable[str], owner_id) -> dict:
         if "companies" in items:
             n = 0
             for c in db.query(Company).filter(Company.account_id == source_id).order_by(Company.name).all():
-                selected = []
-                for rid in (c.selected_resume_ids or []):
-                    if str(rid) == "persona":
-                        selected.append("persona")
-                    elif str(rid) in resume_map:
-                        selected.append(resume_map[str(rid)])
-                db.add(_company_copy(c, Company, new_id, selected))
+                db.add(_company_copy(c, Company, new_id, _copied_picks(c.selected_resume_ids, resume_map)))
                 n += 1
             done["companies"] = n
 
@@ -348,7 +351,7 @@ def copy_from(db, source_id, new_id, items: Iterable[str], owner_id) -> dict:
             for s in (db.query(Search).filter(Search.account_id == source_id,
                                               Search.search_mode.notin_(EXTENSION_SEARCH_MODES))
                       .order_by(Search.created_at).all()):
-                db.add(_search_copy(s, Search, new_id))   # due at once, like the companies above
+                db.add(_search_copy(s, Search, new_id, resume_map))   # due at once, like the companies above
                 n += 1
             done["searches"] = n
 

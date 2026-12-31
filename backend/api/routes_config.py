@@ -36,8 +36,8 @@ MAX_NAME, MAX_TEXT, MAX_LIST = 200, 2000, 2000
 MAX_NUMBER = 10_000_000
 
 # What a search is made of: the fields its form sends. `active` is in the file to read; an
-# imported search is always paused.
-SEARCH_FIELDS = tuple(SearchCreate.model_fields)
+# imported search is always paused. Its résumés are ids of this account, so they stay out.
+SEARCH_FIELDS = tuple(k for k in SearchCreate.model_fields if k != "selected_resume_ids")
 NULLABLE_FIELDS = {k for k, f in SearchCreate.model_fields.items()
                    if f.annotation is Any or type(None) in get_args(f.annotation)}
 
@@ -47,6 +47,7 @@ SETTING_KEYS = (
     "dedup_copy_link", "dedup_copy_city", "dedup_copy_repost", "dedup_distinct_requisitions", "dedup_tracking_params",
     # scoring and writing
     "scoring_default_depth", "scoring_full_scope", "scoring_candidate_context", "scoring_job_text_chars",
+    "scoring_max_jobs_per_pass",
     "on_save_action", "tailor_auto_quick_score", "fit_score_threshold", "prompt_caching_enabled",
     "resume_template", "cover_letter_template", "cover_letter_default_voice", "autofill_default_length", "prep_include",
     "email_llm_enabled", "email_llm_confidence_threshold",

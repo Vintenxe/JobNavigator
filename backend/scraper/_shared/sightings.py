@@ -39,7 +39,7 @@ class Seen:
     url: Optional[str] = None
     source_job_id: Optional[str] = None
     facts: dict = field(default_factory=dict)   # job_facts.apply_job_facts
-    kept: bool = True                     # passed this search's filters
+    kept: Optional[bool] = True           # passed this search's filters; None: they never ran
     # The listing's text and place, only used to fill a dropped row that returns to the feed.
     description: Optional[str] = None
     location: Optional[str] = None
@@ -165,16 +165,22 @@ def _note_chunk(db, by_ext: dict, sid, promoted: list) -> dict:
     for job in jobs:
         rows = by_ext[job.external_id]
         # One term may return a posting twice in a run: that is one sighting.
-        for key, one in {origin_key(sid, s.source, s.query): s for s in rows}.items():
+        by_key: dict = {}
+        for s in rows:
+            by_key.setdefault(origin_key(sid, s.source, s.query), []).append(s)
+        for key, same in by_key.items():
+            one, verdicts = same[-1], {s.kept for s in same}
+            kept = True if True in verdicts else None if None in verdicts else False
             row = known.get((job.id, key))
             if row is None:
                 db.add(JobSighting(job_id=job.id, account_id=job.account_id, search_id=sid,
                                    origin_key=key, source=one.source, query=one.query, url=one.url,
-                                   source_job_id=one.source_job_id,
+                                   source_job_id=one.source_job_id, kept=kept,
                                    first_seen_at=now, last_seen_at=now))
             else:
                 row.last_seen_at = now
                 row.times_seen = (row.times_seen or 0) + 1
+                row.kept = kept
             counts["sighted"] += 1
         filled = [apply_job_facts(job, s.facts) for s in rows if s.facts]
         counts["filled"] += int(any(filled))
