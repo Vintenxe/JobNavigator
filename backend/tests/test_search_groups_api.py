@@ -59,6 +59,23 @@ def test_typed_text_is_taken_too(api):
     assert _create(api, search_terms='a, "b, c"\nd')["search_terms"] == _on("a", "b, c", "d")
 
 
+def test_the_editor_can_ask_what_a_run_would_send_before_saving(api):
+    q = {"terms": 3, "job_types": "fulltime,contract", "sources": "linkedin,indeed,direct"}
+    plan = api.get("/api/searches/query-plan", params=q).json()
+    # Indeed filters by both types; LinkedIn by none, so it is asked once per term.
+    assert (plan["terms"], plan["queries"], plan["requests"]) == (3, 6, 9)
+    assert len(plan["notes"]) == 1 and "LinkedIn" in plan["notes"][0]
+    row = _create(api, search_terms=["a", "b", "c"], job_types=["fulltime", "contract"],
+                  sources=["linkedin", "indeed", "direct"])
+    assert {k: plan[k] for k in ("terms", "queries", "notes")} == row["query_plan"]
+    assert plan["new_jobs_limit"] == 500
+    assert api.get("/api/searches/query-plan", params={"terms": 25, "sources": "indeed",
+                   "job_types": "fulltime,contract,parttime"}).json()["queries"] == 60
+    assert api.get("/api/searches/query-plan").json()["requests"] == 0
+    for bad in ({"terms": 26}, {"terms": 0}, {"job_types": "w2"}, {"sources": "nowhere"}):
+        assert api.get("/api/searches/query-plan", params=bad).status_code == 422
+
+
 def test_an_old_client_that_saves_everything_changes_nothing(api):
     row = _create(api, search_terms=["a", "b"], job_types=["fulltime", "contract"])
     after = _patch(api, row["id"], name="New name", search_term="a", job_type="fulltime")

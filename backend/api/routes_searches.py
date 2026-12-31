@@ -3,7 +3,7 @@ import asyncio
 import logging
 import uuid
 from typing import Any, Optional
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -153,6 +153,29 @@ def _cooldown_rows(waiting: dict, sources=None) -> list:
 def list_countries():
     """The countries Indeed supports, straight from the installed jobspy library, so the search form offers exactly what the scraper accepts."""
     return [{"value": value, "label": label} for value, label in supported_countries()]
+
+
+@router.get("/query-plan")
+def preview_query_plan(sources: str = "", job_types: str = "fulltime",
+                       terms: int = Query(1, ge=1, le=query_plan.MAX_TERMS)):
+    """What one run of a keyword search with these settings would ask, for the editor to say
+    before anything is saved: `{terms, queries, requests, notes, new_jobs_limit}`. `sources` and
+    `job_types` are comma-separated. Only the number of terms is taken: no term is needed to
+    count, so none reaches an access log. `requests` counts each board of each query;
+    `new_jobs_limit` is what a search with several queries adds at most when it sets no limit."""
+    from types import SimpleNamespace
+    from backend.scraper.sources.jobspy import DEFAULT_GROUP_BUDGET
+    boards = [b for b in sources.split(",") if b]
+    error = _modes.bad_sources("keyword", boards)
+    if error:
+        raise HTTPException(status_code=422, detail=error)
+    types = _checked(query_plan.normalize_job_types, [t for t in job_types.split(",") if t] or None)
+    plan = query_plan.expand(SimpleNamespace(
+        search_mode="keyword", sources=boards, search_term=None, job_type=None,
+        search_terms=[{"term": str(n), "enabled": True} for n in range(terms)], job_types=types))
+    return {"terms": len(plan.terms), "queries": len(plan.queries),
+            "requests": sum(len(q.sources) for q in plan.queries), "notes": plan.notes,
+            "new_jobs_limit": DEFAULT_GROUP_BUDGET}
 
 
 @router.get("/apify-boards")
@@ -326,7 +349,7 @@ def create_search(data: SearchCreate, db: Session = Depends(get_db)):
 
 @router.get("/clone-sources")
 def search_clone_sources(db: Session = Depends(get_db)):
-    """Other accounts' searches for the "Copy from…" picker: `{accounts: [{id, name, color, role, items: [{id, name, search_mode, search_term, direct_url, location, country, active}]}]}`. Empty `accounts` with a single account; never the caller's own rows; built-in extension searches left out."""
+    """Other accounts' searches for the "Copy from…" picker: `{accounts: [{id, name, color, role, items: [{id, name, search_mode, search_term, term_count, direct_url, location, country, active}]}]}`. Empty `accounts` with a single account; never the caller's own rows; built-in extension searches left out."""
     from backend.accounts import admin
     return admin.search_clone_sources(db)
 
