@@ -23,6 +23,10 @@ bash tests/tools/fe-test.sh           # frontend Vitest (node:24-alpine one-off)
 bash tests/e2e/run.sh [case-filter]   # Playwright e2e, see tests/e2e/README.md
 ```
 
+PostgreSQL tests (migrations, constraints) skip unless `JN_TEST_PG_URL` names a server where databases may be created, e.g. `JN_TEST_PG_URL=postgresql://postgres@127.0.0.1:5432/postgres python -m pytest backend/tests -k pg_`. Never point it at real data.
+
+A new column goes on the model **and** into `REQUIRED_COLUMN_STATEMENTS` (`backend/seed.py`), nullable and without a default, and raises `SCHEMA_REVISION` (`backend/version.py`) so the first start backs the database up. Startup stops when a mapped column is missing.
+
 Add tests with the change. Backend tests run with `MT_STRICT=1`: a query with no account context raises.
 
 ## Rules
@@ -76,6 +80,6 @@ Copy `backend/scraper/ats/lever.py` (pure HTTP) or `meta.py` (Playwright) and `b
 1. Copy a folder in `backend/resume_templates/` or `backend/cover_letter_templates/` (e.g. `inter/`). The folder name (`[a-z0-9_]+`) is the template id; folders are discovered on every request.
 2. Files: `template.html.j2` (required), `meta.json` (`{"name", "description"}`), optional `fonts/*.ttf` (passed to the template as `fonts`, data URIs). Prefer Google Fonts `@import`; the PDF renderer blocks every other host and runs without JavaScript.
 3. Keep the print layout the tests check: `@page` margin equal to the `.page` padding, and `.page { width: auto; padding: 0; margin: 0; }` inside `@media print` (the résumé footer is drawn in the `@page` bottom margin).
-4. Variables: résumés get `header`, `summary`, `experience`, `skills`, `education`, `projects`, `publications`, `page_format`, `fonts`; cover letters get `header`, `recipient`, `date`, `greeting`, `body_paragraphs`, `closing`, `signature`, `page_format`, `fonts`.
+4. Variables: résumés get `header`, `summary`, `experience`, `skills`, `education`, `projects`, `publications`, `page_format`, `fonts`, and `sections`: the visible sections in the user's order, each `{id, kind, label, custom_label, content}` (`backend/resume_document.py`). Loop over `sections` as `inter/` does; a template that does not is reported as `supports_sections: false`, and gets hidden sections emptied but no order or added sections. All text arrives HTML-escaped; cover letters get `header`, `recipient`, `date`, `greeting`, `body_paragraphs`, `closing`, `signature`, `page_format`, `fonts`.
 
 The `garamond/` templates are git-ignored (licensed fonts) and exist only on the maintainer's machine; `garamond_alt/` is the public equivalent.

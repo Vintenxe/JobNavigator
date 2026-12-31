@@ -12,9 +12,12 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.models.db import SessionLocal, Job, Search, get_existing_external_ids
 from backend.accounts.settings import get_setting
+from backend.scraper._shared import cooldown
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
+from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
+from backend.scraper._shared.sightings import Seen, report_sightings
 from backend.scraper._shared.filters import include_hit
 
 logger = logging.getLogger("jobnavigator.linkedin")
@@ -102,12 +105,14 @@ async def _handle_rate_limit(page, context_msg: str = "") -> bool:
 async def _get_linkedin_browser():
     """Launch Playwright Chromium with stealth settings + cookie persistence."""
     from playwright.async_api import async_playwright
+    from backend.scraper._shared import egress
     from backend.scraper._shared.browser import _STEALTH_ARGS, _USER_AGENT
 
     pw = await async_playwright().start()
     browser = await pw.chromium.launch(
         headless=True,
         args=_STEALTH_ARGS,
+        **await egress.launch_options(),
     )
     context = await browser.new_context(
         user_agent=_USER_AGENT,
@@ -755,11 +760,15 @@ async def _scrape_page_with_clicks(page, seen_ids: set, collection_name: str) ->
     return jobs
 
 
-async def _open_page(page, page_url: str, label: str, collected: list) -> bool:
+async def _open_page(page, page_url: str, label: str, collected: list, again: bool = False) -> bool:
     """Load one collection page. A failed load raises when no jobs are collected yet;
-    with jobs it returns False, and the caller stops and keeps them."""
+    with jobs it returns False, and the caller stops and keeps them. `again`: the second try
+    after a rate limit; a 429 now leaves LinkedIn Personal alone for a while (cooldown.py), for
+    this account only: LinkedIn refused its session, not the others'."""
     try:
-        await page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+        response = await page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+        if again:
+            cooldown.refused_by(cooldown.own_key("linkedin_personal"), response, served=bool(collected))
     except Exception as e:
         if not collected:
             raise
@@ -796,7 +805,7 @@ async def _scrape_collection(page, url: str, collection_name: str) -> list[dict]
 
         if await _handle_rate_limit(page, f"page {page_num + 1}"):
             rate_limit_hits += 1
-            if not await _open_page(page, page_url, f"{collection_name} page {page_num + 1}", all_jobs):
+            if not await _open_page(page, page_url, f"{collection_name} page {page_num + 1}", all_jobs, again=True):
                 break
             if await _check_rate_limit(page):
                 if rate_limit_hits >= 2 or not all_jobs:
@@ -830,6 +839,8 @@ async def _scrape_collection(page, url: str, collection_name: str) -> list[dict]
             logger.info(f"No new jobs on page {page_num + 1}, stopping pagination")
             break
 
+        if not all_jobs:
+            cooldown.answered(cooldown.own_key("linkedin_personal"))
         all_jobs.extend(page_jobs)
 
         if (page_num + 1) % 3 == 0:
@@ -839,6 +850,15 @@ async def _scrape_collection(page, url: str, collection_name: str) -> list[dict]
 
     logger.info(f"Extracted {len(all_jobs)} jobs from {collection_name}")
     return all_jobs
+
+
+def _facts(j: dict) -> dict:
+    return {"pay_text": j.get("salary_text")}
+
+
+def _seen(j: dict, ext_id: str) -> Seen:
+    return Seen(ext_id, "linkedin_personal", url=j.get("linkedin_url") or j["url"], source_job_id=j.get("job_id") or None,
+                facts=_facts(j), description=j.get("description") or None, location=j.get("location") or None)
 
 
 async def run(search: Search) -> dict:
@@ -937,7 +957,7 @@ async def run(search: Search) -> dict:
         try:
             existing_ids = get_existing_external_ids(db)
             # Load existing LinkedIn job IDs to skip jobs already imported via extension
-            existing_li_ids = {r[0] for r in db.query(Job.linkedin_job_id).filter(Job.linkedin_job_id != None).all()}
+            existing_li_ids = dict(db.query(Job.linkedin_job_id, Job.external_id).filter(Job.linkedin_job_id != None).all())
 
             # The loop below writes rows; H-1B lookups for the new jobs happen before it (S2-01).
             from backend.scraper._shared.analysis import prefetch_h1b
@@ -948,6 +968,7 @@ async def run(search: Search) -> dict:
             ])
 
             landed = await resolve_short_links([j.get("apply_url") or j["url"] for j in kept_jobs])
+            seen = []
             for j in kept_jobs:
                 # Use apply URL (company career page) as primary, LinkedIn URL as fallback
                 job_url = j.get("apply_url") or j["url"]
@@ -955,15 +976,18 @@ async def run(search: Search) -> dict:
 
                 li_id = j.get("job_id") or ""
                 if li_id and li_id in existing_li_ids:
+                    seen.append(_seen(j, existing_li_ids[li_id]))
                     continue
 
                 ext_id = make_external_id(j["company"], j["title"], job_url)
                 if ext_id in existing_ids:
+                    seen.append(_seen(j, ext_id))
                     continue
                 # Also check LinkedIn URL to avoid duplicates across URL formats
                 if job_url != linkedin_url:
                     alt_id = make_external_id(j["company"], j["title"], linkedin_url)
                     if alt_id in existing_ids:
+                        seen.append(_seen(j, alt_id))
                         continue
 
                 content_hash = make_content_hash(j["company"], j["title"])
@@ -1014,18 +1038,22 @@ async def run(search: Search) -> dict:
                     continue
 
                 # Use savepoint so one duplicate doesn't kill the whole batch
+                apply_job_facts(job, _facts(j))
                 try:
                     with db.begin_nested():
                         db.add(job)
                         db.flush()
                     new_jobs += counts_as_new(job)
                     existing_ids.add(ext_id)
+                    seen.append(_seen(j, ext_id))
                 except IntegrityError:
                     logger.debug(f"Duplicate external_id for '{j['title']}' at {j.get('company')}, skipping")
                     continue
                 except Exception as e:
                     logger.warning(f"Insert failed for '{j['title']}' at {j.get('company')} ({job_url}): {e}")
                     continue
+
+            new_jobs += len(report_sightings(db, seen, search))
 
             # Update last_run_at
             search_obj = db.query(Search).filter(Search.id == search.id).first()

@@ -1,6 +1,8 @@
 """posting_links.py: a new job that repeats a posting the feed has is stored as its duplicate."""
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from backend.models.db import Account, Job
 from backend.scraper._shared.dedup import make_content_hash, make_external_id
 from backend.tests.test_same_role import BODY
@@ -789,3 +791,142 @@ def test_saving_the_text_of_a_stored_copy_from_the_extension_answers_with_the_po
     test_db.refresh(linkedin)
     assert linkedin.duplicate_of == indeed.id
     assert out["id"] == str(indeed.id) and out["saved"] is True and "reason" not in out
+
+
+# ── two requisition numbers are two openings ──────────────────────────────────
+
+REQ = "https://acme.wd1.myworkdayjobs.com/x/job/{}/Engineer_R-{}"
+
+
+def _req(db, number, place="Austin", **kw):
+    kw.setdefault("description", BODY)
+    return _job(db, REQ.format(place, number), company="Acme", title="Engineer", source="direct",
+                location=f"{place}, TX", city=(place, "TX"), **kw)
+
+
+def test_the_same_text_under_another_requisition_stays_in_the_feed(test_db):
+    a, b = _req(test_db, 10001, days_old=1), _req(test_db, 10002)
+    c = _req(test_db, 10003, place="Dallas")
+    assert [x.requisition_id for x in (a, b, c)] == ["R-10001", "R-10002", "R-10003"]
+    assert (b.status, b.duplicate_of, b.copy_kind) == ("new", a.id, "repost")
+    assert (c.status, c.duplicate_of, c.copy_kind) == ("new", a.id, "city")
+    assert a.apply_url is None and a.posting_key == "workday:acme:R-10001"
+
+
+def test_the_same_requisition_under_another_link_is_still_a_copy(test_db):
+    a, b = _req(test_db, 10001, days_old=2), _req(test_db, 10002, days_old=1)
+    again_a = _job(test_db, REQ.format("Austin-TX", 10001), company="Acme", title="Engineer",
+                   location="Austin, TX", city=("Austin", "TX"))
+    again_b = _job(test_db, REQ.format("Austin-TX", 10002), company="Acme", title="Engineer",
+                   location="Austin, TX", city=("Austin", "TX"))
+    second_listing = _req(test_db, "10001-1")
+    assert again_a.status == "ignored" and again_a.duplicate_of == a.id
+    assert again_b.status == "ignored" and again_b.duplicate_of == b.id and again_b.copy_kind == "link"
+    assert again_b.ignored_reason == "copy"
+    assert second_listing.status == "ignored" and second_listing.duplicate_of == a.id
+
+
+def test_two_requisitions_in_one_flush(test_db):
+    a, b = _req(test_db, 10001, commit=False), _req(test_db, 10002, commit=False)
+    b2 = _job(test_db, REQ.format("Austin-TX", 10002), company="Acme", title="Engineer", commit=False,
+              location="Austin, TX", city=("Austin", "TX"))
+    test_db.commit()
+    assert (a.status, b.status, b2.status) == ("new", "new", "ignored")
+    assert b.duplicate_of == a.id and b2.duplicate_of == b.id
+
+
+def test_follow_sends_them_where_the_copy_settings_say(test_db):
+    from backend.models.db import Setting
+    test_db.add(Setting(key="dedup_distinct_requisitions", value="follow"))
+    test_db.commit()
+    a, b = _req(test_db, 10001, days_old=1), _req(test_db, 10002)
+    assert (b.status, b.duplicate_of, b.copy_kind) == ("ignored", a.id, "repost")
+
+
+def test_a_listing_that_names_no_requisition_is_a_copy_as_before(test_db):
+    a = _req(test_db, 10001, days_old=1)
+    listing = _job(test_db, "https://www.linkedin.com/jobs/view/4445868057", company="Acme", title="Engineer",
+                   description=BODY, location="Austin, TX", city=("Austin", "TX"))
+    assert listing.status == "ignored" and listing.duplicate_of == a.id
+
+
+def test_a_backfill_keeps_two_requisitions_apart(test_db):
+    from backend.scraper._shared.posting_links import relink_account
+    a, b = _req(test_db, 10001, days_old=2), _req(test_db, 10002, days_old=1)
+    b2 = _job(test_db, REQ.format("Austin-TX", 10002), company="Acme", title="Engineer", description=BODY,
+              location="Austin, TX", city=("Austin", "TX"))
+    for j in (b, b2):
+        j.status, j.duplicate_of, j.copy_kind = "new", None, None
+    test_db.commit()
+    relink_account(test_db, a.account_id)
+    for j in (a, b, b2):
+        test_db.refresh(j)
+    assert (a.duplicate_of, b.status, b.duplicate_of) == (None, "new", a.id)
+    assert (b2.status, b2.duplicate_of) == ("ignored", b.id)
+
+
+def test_a_second_requisition_can_be_saved_by_hand(test_db, api_client):
+    from backend.models.db import Setting
+    test_db.add(Setting(key="dashboard_api_key", value=""))
+    first = _req(test_db, 10001, status="applied")
+    body = {"title": "Engineer", "company": "Acme", "description": BODY}
+    out = api_client.post("/api/jobs/save-from-extension", json={**body, "url": REQ.format("Austin", 10002)}).json()
+    assert out["new"] is True and out["saved"] is True and out["id"] != str(first.id)
+    # its own link again answers with it, not with the first requisition
+    again = api_client.post("/api/jobs/save-from-extension", json={**body, "url": REQ.format("Austin", 10002) + "?src=x"}).json()
+    assert again["new"] is False and again["id"] == out["id"]
+    # the first one under another spelling is the first one
+    known = api_client.post("/api/jobs/manual", json={"title": "Engineer", "company": "Acme", "url": REQ.format("Austin-TX", 10001)}).json()
+    assert known == {"id": str(first.id), "created": False, "status": "applied"}
+    third = api_client.post("/api/jobs/manual", json={"title": "Engineer", "company": "Acme", "url": REQ.format("Austin", 10003)}).json()
+    assert third["created"] is True
+    # a link that names no posting proves nothing: company + title decides, as before
+    vague = api_client.post("/api/jobs/manual", json={"title": "Engineer", "company": "Acme", "url": "https://acme.test/careers/x"}).json()
+    assert vague["created"] is False
+
+
+def test_another_id_in_the_same_system_is_another_posting_to_save(test_db, api_client):
+    from backend.models.db import Setting
+    test_db.add(Setting(key="dashboard_api_key", value=""))
+    _job(test_db, "https://job-boards.greenhouse.io/acme/jobs/4012345", company="Acme", title="PM")
+    save = lambda url: api_client.post("/api/jobs/manual", json={"title": "PM", "company": "Acme", "url": url}).json()["created"]  # noqa: E731
+    assert save("https://www.linkedin.com/jobs/view/4445868057") is False   # may be the same posting
+    assert save("https://boards.greenhouse.io/embed/job_app?token=4012345") is False
+    assert save("https://job-boards.greenhouse.io/acme/jobs/4099999") is True
+
+
+def test_an_extension_save_whose_text_is_a_copy_answers_with_the_posting(test_db, api_client):
+    from backend.models.db import Setting
+    test_db.add(Setting(key="dashboard_api_key", value=""))
+    test_db.commit()
+    known = _job(test_db, "https://ca.indeed.com/viewjob?jk=ea350c71cecaca20", company="Cognizant",
+                 title="Sr. DevOps Architect", source="jobspy_indeed", description=BODY)
+    out = api_client.post("/api/jobs/save-from-extension", json={
+        "title": "Senior DevOps Architect", "company": "Cognizant",
+        "url": "https://www.linkedin.com/jobs/view/4495349095", "description": BODY}).json()
+    assert out["id"] == str(known.id) and out["new"] is False and out["saved"] is True and "reason" not in out
+
+
+def test_the_setting_is_checked(api_client, test_db):
+    from backend.seed import DEFAULT_SETTINGS, invalid_setting_values
+    assert DEFAULT_SETTINGS["dedup_distinct_requisitions"][0] == "new"
+    assert not invalid_setting_values({"dedup_distinct_requisitions": "follow"})
+    assert invalid_setting_values({"dedup_distinct_requisitions": "hide"})
+
+
+@pytest.mark.parametrize("first,second,copy", [
+    ("R-12345", "R-12345-1", True), ("JR-1234", "JR-1234-1", True), ("JR-1234-2", "JR-1234", True),
+    ("JR-1234", "JR-1235", False), ("JR-1234", "JR-12341", False)])
+def test_a_second_workday_listing_is_a_copy_whatever_its_length(test_db, first, second, copy):
+    text = "You run the network of a hospital group and keep forty sites online across the region. " * 12
+
+    def job(req):
+        return Job(external_id=req, content_hash=make_content_hash("Acme", "Network Engineer"), company="Acme",
+                   title="Network Engineer", source="direct", description=text, location="Austin, TX", status="new",
+                   url=f"https://acme.wd1.myworkdayjobs.com/x/job/Austin/Network-Engineer_{req}")
+    test_db.add(job(first))
+    test_db.commit()
+    later = job(second)
+    test_db.add(later)
+    test_db.commit()
+    assert later.duplicate_of and later.status == ("ignored" if copy else "new")

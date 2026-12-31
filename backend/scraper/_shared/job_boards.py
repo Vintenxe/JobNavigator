@@ -1,5 +1,6 @@
 """One pipeline for the boards read from their own JSON API or feed: sources/creative.py (six
-boards, picked in `sources`), sources/himalayas.py and sources/eluta.py (one board each).
+boards, picked in `sources`), sources/himalayas.py, sources/eluta.py and sources/usajobs.py (one
+board each).
 
 No login, no browser, no Apify key. A source describes each board as a `Board` and calls `run`
 and `preview` here. Each board writes its own row into `source_breakdown`, and its key is the
@@ -18,6 +19,7 @@ import json
 import logging
 import time
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
@@ -29,13 +31,18 @@ from backend.accounts.settings import get_setting
 from backend.analyzer.work_arrangement import HYBRID, ONSITE, REMOTE
 from backend.countries import normalize_country, split_country_suffix, supported_countries
 from backend.models.db import SessionLocal, Job, Search, get_existing_external_ids
+from backend.scraper._shared import cooldown
 from backend.scraper._shared.analysis import analyze_inline, prefetch_h1b
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored
+from backend.scraper._shared.errors import clean_error_text
 from backend.scraper._shared.filters import (build_search_exclude_sets, company_included,
                                              search_title_filters, title_kept)
+from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.link_kinds import EASY_APPLY, _on_board
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
+from backend.scraper._shared.sightings import FILTER, Seen, report_sightings
+from backend.scraper._shared.url_safety import public_client
 
 logger = logging.getLogger("jobnavigator.job_boards")
 
@@ -47,7 +54,46 @@ _DETAIL_CONCURRENCY = 3
 
 
 class BoardError(Exception):
-    """A board failure the run history shows as is."""
+    """A board failure the run history shows as is. `response` is the HTTP answer it was read
+    from: a 429 or 403 leaves the board alone for a while (cooldown.py)."""
+
+    def __init__(self, message: str, response=None):
+        super().__init__(message)
+        self.response = response
+
+
+class NoneAsked(BoardError):
+    """Every board of the search is waiting after a refusal; `breakdown` says until when."""
+
+    def __init__(self, breakdown: dict):
+        super().__init__("No board was asked: each one refused an earlier request and is left alone for a while")
+        self.breakdown = breakdown
+
+
+class PartialListing(BoardError):
+    """The listing broke off after some pages: `rows` holds what was read, and is used."""
+
+    def __init__(self, message: str, rows: list, response=None):
+        super().__init__(message, response)
+        self.rows = rows
+
+
+@contextmanager
+def keeping(rows: list):
+    """Around the paging of a listing: a page that fails after `rows` got some ends the listing
+    with those (PartialListing), so the pages before it are used and count as served."""
+    try:
+        yield
+    except Exception as e:
+        if not rows:
+            raise
+        raise PartialListing(f"{_error_text(e)}. The {len(rows)} jobs read before that were kept", rows,
+                             getattr(e, "response", None)) from None
+
+
+class NotReadYet(BoardError):
+    """A job's text could not be had now, for a reason that says nothing about the job: it waits
+    for the next run, unsaved, even when the listing gave a summary."""
 
 
 @dataclass(frozen=True)
@@ -63,6 +109,9 @@ class Board:
     local_city: bool = False
     # One more rule for this board's rows: (row, search) -> why it is dropped, or None.
     check: Optional[Callable[[dict, Search], Optional[str]]] = None
+    # The board has its own "posted within" option (`check`), so the search's Hours old, which
+    # is 24 unless somebody changed it, drops nothing here.
+    own_age: bool = False
 
 
 def clamp_results(value) -> int:
@@ -112,10 +161,30 @@ def employer_apply(link) -> Optional[str]:
 def make_row(**kw) -> dict:
     base = {"title": "", "company": "", "url": "", "location": "", "description": "",
             "salary_min": None, "salary_max": None, "arrangement": None, "posted": None, "ref": None,
-            "apply_url": None, "easy_apply": False}
+            "apply_url": None, "easy_apply": False,
+            "facts": {}}     # job_facts.apply_job_facts; `posted` is added to it (_facts)
     base.update(kw)
     base["title"] = " ".join((base["title"] or "").split())
     return base
+
+
+def pay_facts(lo, hi, period, currency) -> dict:
+    """The pay as the board states it, in its own currency and period (annual_usd takes the part
+    of it that is comparable with a US salary)."""
+    period = str(period or "")
+    return {"pay_min": lo, "pay_max": hi, "pay_currency": currency,
+            "pay_period": "year" if period.upper() == "ANNUAL" else period}
+
+
+def _facts(r: dict) -> dict:
+    return {"posted_at": r.get("posted"), **(r.get("facts") or {})}
+
+
+def _seen(r: dict, ext_id: str, kept: bool = True) -> Seen:
+    ref = r.get("ref")
+    return Seen(ext_id, r["source"], url=r["url"], source_job_id=ref if isinstance(ref, str) else None,
+                facts=_facts(r), kept=kept, description=r.get("description") or None,
+                location=r.get("location") or None)
 
 
 def too_old(r: dict, hours_old) -> Optional[str]:
@@ -132,8 +201,8 @@ def too_old(r: dict, hours_old) -> Optional[str]:
 
 
 def http_client(mounts=None) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=httpx.Timeout(30), follow_redirects=True, mounts=mounts,
-                             headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+    """The boards' client: job links and redirects come from the boards, so it is the checked one."""
+    return public_client(mounts=mounts, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
 
 
 def _defer_over_budget(fresh: list, breakdown: dict, boards: dict) -> list:
@@ -151,13 +220,15 @@ def _defer_over_budget(fresh: list, breakdown: dict, boards: dict) -> list:
 
 
 def _defer_failed_details(fresh: list, breakdown: dict) -> list:
-    """Drop the rows whose detail query failed and left them with no description: saved
-    empty, scoring would fall back to reading the board's page, which these boards draw by
-    script (Behance), so the text would be the page chrome. They are counted as `deferred`
-    and read again on the next run. A row that kept a listing text (Eluta's feed snippet) stays."""
+    """Drop the rows whose page the board would not give now (`unread`): saved with the listing's
+    text they would never be read again. Drop also those whose detail query failed and left them
+    with no description: saved empty, scoring would fall back to reading the board's page, which
+    these boards draw by script (Behance), so the text would be the page chrome. Both are counted
+    as `deferred` and read again on the next run. Another row that kept a listing text (Eluta's
+    feed snippet) stays."""
     out = []
     for r in fresh:
-        if r.get("detail_error") and not (r.get("description") or "").strip():
+        if r.get("unread") or r.get("detail_error") and not (r.get("description") or "").strip():
             breakdown[r["source"]]["deferred"] = breakdown[r["source"]].get("deferred", 0) + 1
             continue
         out.append(r)
@@ -165,24 +236,35 @@ def _defer_failed_details(fresh: list, breakdown: dict) -> list:
 
 
 def _error_text(e: BaseException) -> str:
-    return str(e) if isinstance(e, BoardError) else f"{type(e).__name__}: {e}"[:200]
+    return str(e) if isinstance(e, BoardError) else clean_error_text(f"{type(e).__name__}: {e}")
 
 
 async def _collect(client: httpx.AsyncClient, search: Search, boards: dict, limit: int) -> tuple[list, dict]:
     """Every board concurrently: (unique rows, breakdown). A failed board writes `error` into
-    its breakdown row and the others still count."""
+    its breakdown row and the others still count. A board that refused lately is not asked, and
+    one that refuses now is left alone by the next runs."""
     if not boards:
         raise BoardError("no board selected")
-    keys = list(boards)
+    waiting = cooldown.waiting(list(boards))
+    left_out = {k: {"seen": 0, "new": 0, "error": cooldown.cooldown_text(waiting[k])} for k in boards if k in waiting}
+    keys = [k for k in boards if k not in waiting]
+    if not keys:
+        raise NoneAsked(left_out)
     outcomes = await asyncio.gather(*(boards[k].listing(client, search, limit) for k in keys),
                                     return_exceptions=True)
-    breakdown, rows, seen = {}, [], set()
+    breakdown, rows, seen = left_out, [], set()
     for key, outcome in zip(keys, outcomes):
-        if isinstance(outcome, BaseException):
-            breakdown[key] = {"seen": 0, "new": 0, "error": _error_text(outcome)}
+        breakdown[key] = {"seen": 0, "new": 0}
+        if not isinstance(outcome, BaseException):
+            cooldown.answered(key)
+        else:
+            cooldown.refused_by(key, getattr(outcome, "response", None), served=isinstance(outcome, PartialListing))
+            breakdown[key]["error"] = _error_text(outcome)
             logger.warning(f"{key} for '{search.name}' failed: {breakdown[key]['error']}")
-            continue
-        breakdown[key] = {"seen": 0, "new": 0, "returned": len(outcome)}
+            if not isinstance(outcome, PartialListing):
+                continue
+            outcome = outcome.rows[:limit]
+        breakdown[key]["returned"] = len(outcome)
         for r in outcome:
             r["source"] = key
             if r["url"] and r["title"] and r["url"] not in seen:
@@ -193,17 +275,29 @@ async def _collect(client: httpx.AsyncClient, search: Search, boards: dict, limi
 
 async def _fill_details(client: httpx.AsyncClient, rows: list, boards: dict) -> None:
     """Run the board's detail query for each row that needs one. A row whose query fails
-    keeps its listing fields and gets `detail_error`."""
+    keeps its listing fields and gets `detail_error`. After a 429 the board's other pages are
+    not asked for, and those rows are `unread`; a 403 may be about one page, so only the
+    listing's counts as a refusal."""
     sem = asyncio.Semaphore(_DETAIL_CONCURRENCY)
+    limited = set()
 
     async def one(r):
         detail = boards[r["source"]].detail
         if detail is None:
             return
         async with sem:
+            if r["source"] in limited:
+                r["detail_error"], r["unread"] = "not asked: the board had just answered HTTP 429", True
+                return
             try:
                 await detail(client, r)
             except Exception as e:
+                response = getattr(e, "response", None)
+                too_many = getattr(response, "status_code", None) == 429
+                if too_many and r["source"] not in limited:
+                    limited.add(r["source"])
+                    cooldown.refused_by(r["source"], response, served=True)
+                r["unread"] = too_many or isinstance(e, NotReadYet)
                 r["detail_error"] = _error_text(e)
                 logger.warning(f"{r['source']} detail failed for {r['url']}: {r['detail_error']}")
     await asyncio.gather(*(one(r) for r in rows))
@@ -233,11 +327,11 @@ def _rejection(r: dict, search: Search, boards: dict, include_kw, exclude_kw, gl
     if (board and board.local_city and city and r.get("arrangement") != REMOTE
             and city.lower() not in (r.get("location") or "").lower()):
         return f"Not in {city}"
-    return too_old(r, search.hours_old)
+    return None if board and board.own_age else too_old(r, search.hours_old)
 
 
 def _all_failed(breakdown: dict, boards: dict) -> Optional[str]:
-    if breakdown and all(v.get("error") for v in breakdown.values()):
+    if breakdown and all(v.get("error") and "returned" not in v for v in breakdown.values()):
         return " · ".join(f"{boards[k].label if k in boards else k}: {v['error']}" for k, v in breakdown.items())
     return None
 
@@ -265,14 +359,17 @@ async def run(search: Search, boards: dict, mounts=None) -> dict:
                 def bump(r, field):
                     breakdown[r["source"]][field] = breakdown[r["source"]].get(field, 0) + 1
 
-                fresh = []
+                fresh, seen = [], []
                 for r in rows:
                     if rejected(r):
                         bump(r, "filtered")
                         continue
                     kept += 1
                     bump(r, "seen")
-                    if make_external_id(r["company"], r["title"], r["url"]) not in existing_ids:
+                    ext_id = make_external_id(r["company"], r["title"], r["url"])
+                    if ext_id in existing_ids:
+                        seen.append(_seen(r, ext_id))
+                    else:
                         fresh.append(r)
                 fresh = _defer_over_budget(fresh, breakdown, boards)
                 await _fill_details(client, fresh, boards)
@@ -301,8 +398,11 @@ async def run(search: Search, boards: dict, mounts=None) -> dict:
                 if id(r) in late_ids:
                     # Dropped after its job page was read (Behance dates arrive there): kept as
                     # "ignored", so the next run's dedup skips it before reading the page again.
-                    mark_ignored(job)
-                    ignored_jobs += _store(db, job, ext_id, existing_ids, r)
+                    mark_ignored(job, FILTER)
+                    apply_job_facts(job, _facts(r))
+                    if _store(db, job, ext_id, existing_ids, r):
+                        ignored_jobs += 1
+                        seen.append(_seen(r, ext_id, kept=False))
                     continue
                 if r.get("salary_min"):
                     job.salary_min = r["salary_min"]
@@ -315,14 +415,20 @@ async def run(search: Search, boards: dict, mounts=None) -> dict:
                 if job.h1b_jd_flag:
                     # Kept as "ignored" (as company scrapes do), so its page is read once.
                     logger.info(f"Ignored (body exclusion): {r['title']} @ {r.get('company') or '?'}")
-                    mark_ignored(job)
+                    mark_ignored(job, "body")
+                apply_job_facts(job, _facts(r))
                 if not _store(db, job, ext_id, existing_ids, r):
                     continue
+                seen.append(_seen(r, ext_id))
                 if job.status == "ignored":
                     ignored_jobs += 1
                 elif counts_as_new(job):
                     new_jobs += 1
                     breakdown[r["source"]]["new"] += 1
+
+            for source in report_sightings(db, seen, search):
+                new_jobs += 1
+                breakdown[source]["new"] += 1
 
             search_obj = db.query(Search).filter(Search.id == search.id).first()
             if search_obj:
@@ -343,8 +449,9 @@ async def run(search: Search, boards: dict, mounts=None) -> dict:
         logger.error(f"{mode} scrape failed for '{search.name}': {msg}")
         from backend.activity import log_activity
         log_activity("scrape", f"{mode} '{search.name}' failed: {msg}")
-        return {"jobs_found": 0, "new_jobs": 0, "error": msg, "duration": duration,
-                "source_breakdown": breakdown}
+        failed = {"jobs_found": 0, "new_jobs": 0, "error": msg, "duration": duration,
+                  "source_breakdown": breakdown}
+        return {**failed, "source_breakdown": e.breakdown, "not_asked": True} if isinstance(e, NoneAsked) else failed
 
 
 def _store(db, job: Job, ext_id: str, existing_ids: set, r: dict) -> bool:
@@ -429,7 +536,7 @@ async def preview(search: Search, db, boards: dict, mounts=None) -> dict:
             "preview_note": preview_note,
             "raw_count": len(rows),
             "after_filter": sum(1 for x in results if x["kept"]),
-            "source_breakdown": {k: v.get("returned", 0) for k, v in breakdown.items() if not v.get("error")},
+            "source_breakdown": {k: v["returned"] for k, v in breakdown.items() if "returned" in v},
             "source_errors": {k: v["error"] for k, v in breakdown.items() if v.get("error")},
             "company_breakdown": dict(Counter(r["company"] for r in rows if r.get("company")).most_common(20)),
             "include_keywords": include_kw,

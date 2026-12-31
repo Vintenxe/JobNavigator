@@ -11,12 +11,16 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.models.db import SessionLocal, Job, Search, get_existing_external_ids
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
+from backend.scraper._shared.errors import clean_error_text
+from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
-from backend.scraper._shared.browser import _get_browser, _new_page, _close_page
+from backend.scraper._shared.sightings import Seen, report_sightings
+from backend.scraper._shared.browser import _get_browser, _new_page, _close_page, guarded_goto
 from backend.scraper._shared.filters import _apply_company_filters, include_hit
-from backend.scraper._shared import levels_jobs
+from backend.scraper._shared import cooldown, levels_jobs
 from backend.scraper._shared.link_kinds import EASY_APPLY
+from backend.scraper._shared.urls import host_matches
 
 logger = logging.getLogger("jobnavigator.playwright")
 
@@ -25,7 +29,7 @@ logger = logging.getLogger("jobnavigator.playwright")
 
 def _is_levelsfyi(url: str) -> bool:
     """Check if URL is a levels.fyi job search page."""
-    return "levels.fyi" in url.lower() and "/jobs" in url.lower()
+    return host_matches(url, "levels.fyi") and "/jobs" in urlsplit(url).path.lower()
 
 
 class LevelsFyiPageError(RuntimeError):
@@ -264,6 +268,8 @@ async def _levelsfyi_extract_detail(page, job_url: str) -> dict:
 
 async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pages: int = 50) -> list[dict] | tuple:
     """Scrape levels.fyi job listings via Playwright DOM extraction (paginate, then enrich detail pages); returns a list of job dicts, or (jobs, rejected) when debug=True."""
+    if not _is_levelsfyi(url):   # the Test reaches this without run()'s check
+        raise LevelsFyiPageError("This is not a levels.fyi jobs address (https://www.levels.fyi/jobs…)")
     own_browser = browser is None
     pw = None
     if own_browser:
@@ -275,8 +281,10 @@ async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pag
     page_num = 0
     try:
         page = await _new_page(browser)
-        response = await page.goto(_listing_url(url), wait_until="domcontentloaded", timeout=45000)
+        response = await guarded_goto(page, _listing_url(url), wait_until="domcontentloaded", timeout=45000)
+        cooldown.refused_by("levels_fyi", response)
         _check_listing(response.status if response else None, await page.title())
+        cooldown.answered("levels_fyi")
 
         # Wait for job cards to render (client-side decryption + React render)
         try:
@@ -380,7 +388,7 @@ async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pag
                     break
 
             except Exception as e:
-                logger.warning(f"levels.fyi pagination error: {e}")
+                logger.warning(f"levels.fyi pagination error: {clean_error_text(e)}")
                 break
 
             if page_count == 0 and page_num > 2:
@@ -443,7 +451,7 @@ async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pag
     except LevelsFyiPageError:
         raise
     except Exception as e:
-        logger.error(f"levels.fyi scraper error: {e}")
+        logger.error(f"levels.fyi scraper error: {clean_error_text(e)}")
         if debug:
             rejected.append({"title": "(error)", "url": url, "company": "", "reason": str(e)})
     finally:
@@ -459,6 +467,17 @@ async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pag
     if debug:
         return jobs, rejected
     return jobs
+
+
+def _facts(j: dict) -> dict:
+    """Levels.fyi gives yearly US dollars, and the card an age ("3 days ago")."""
+    return {"posted_at": j.get("date_posted"), "pay_min": j.get("salary_min"), "pay_max": j.get("salary_max"),
+            "pay_currency": "USD", "pay_period": "year"}
+
+
+def _seen(j: dict, ext_id: str) -> Seen:
+    return Seen(ext_id, "levels_fyi", url=j["url"], source_job_id=_levelsfyi_job_id(j["url"]) or None,
+                facts=_facts(j), description=j.get("description") or None, location=j.get("location") or None)
 
 
 async def run(search: Search, shared=None) -> dict:
@@ -513,7 +532,7 @@ async def run(search: Search, shared=None) -> dict:
         # plus active companies when search.exclude_active_companies is on)
         db_excl = SessionLocal()
         try:
-            from backend.scraper.sources.jobspy import get_setting_value
+            from backend.accounts.settings import get_setting
             from backend.scraper._shared.filters import build_search_exclude_sets
             global_exclude_set, search_exclude_set = build_search_exclude_sets(db_excl, search)
             if global_exclude_set or search_exclude_set:
@@ -528,7 +547,7 @@ async def run(search: Search, shared=None) -> dict:
                     logger.info(f"levels.fyi: company exclude removed {before - len(kept_jobs)} jobs")
 
             # Body exclusion description check — drop jobs with exclusion phrases (H-1B + language)
-            body_phrases_raw = get_setting_value(db_excl, "body_exclusion_phrases", "[]")
+            body_phrases_raw = get_setting(db_excl, "body_exclusion_phrases", "[]")
             try:
                 body_phrases = json.loads(body_phrases_raw)
             except json.JSONDecodeError:
@@ -598,6 +617,7 @@ async def run(search: Search, shared=None) -> dict:
                 if make_external_id(j["company"], j["title"], j.get("application_url") or j["url"]) not in existing_ids
             ])
             landed = await resolve_short_links([j.get("application_url") or j["url"] for j in kept_jobs])
+            seen = []
             for j in kept_jobs:
                 # Use application_url as primary URL if available, fallback to levels.fyi URL
                 apply_url = j.get("application_url") or ""
@@ -607,11 +627,13 @@ async def run(search: Search, shared=None) -> dict:
                 # Dual dedup: check both application URL and levels.fyi URL
                 ext_id = make_external_id(j["company"], j["title"], job_url)
                 if ext_id in existing_ids:
+                    seen.append(_seen(j, ext_id))
                     continue
                 # Also check the other URL format to handle transition from old data
                 if apply_url and apply_url != levelsfyi_url:
                     alt_id = make_external_id(j["company"], j["title"], levelsfyi_url)
                     if alt_id in existing_ids:
+                        seen.append(_seen(j, alt_id))
                         continue
 
                 content_hash = make_content_hash(j["company"], j["title"])
@@ -662,18 +684,22 @@ async def run(search: Search, shared=None) -> dict:
                     logger.info(f"Skipping job (body exclusion): {j['title']} @ {job.company or j.get('company') or '?'} — matched phrase: {_phrase!r}")
                     continue
 
+                apply_job_facts(job, _facts(j))
                 try:
                     with db.begin_nested():
                         db.add(job)
                         db.flush()
                     new_jobs += counts_as_new(job)
                     existing_ids.add(ext_id)
+                    seen.append(_seen(j, ext_id))
                 except IntegrityError:
                     logger.debug(f"Duplicate external_id for '{j['title']}' at {j.get('company')}, skipping")
                     continue
                 except Exception as e:
                     logger.warning(f"Insert failed for '{j['title']}' at {j.get('company')} ({job_url}): {e}")
                     continue
+
+            new_jobs += len(report_sightings(db, seen, search))
 
             # Update last_run_at
             search_obj = db.query(Search).filter(Search.id == search.id).first()
@@ -693,12 +719,13 @@ async def run(search: Search, shared=None) -> dict:
 
     except Exception as e:
         duration = time.time() - start_time
-        logger.error(f"levels.fyi scrape failed for '{search.name}': {e}")
+        error = clean_error_text(e, limit=500) or type(e).__name__
+        logger.error(f"levels.fyi scrape failed for '{search.name}': {error}")
 
         from backend.activity import log_activity
-        log_activity("scrape", f"levels.fyi '{search.name}' failed: {e}")
+        log_activity("scrape", f"levels.fyi '{search.name}' failed: {error}")
 
-        return {"jobs_found": 0, "new_jobs": 0, "error": str(e), "duration": duration}
+        return {"jobs_found": 0, "new_jobs": 0, "error": error, "duration": duration}
     finally:
         if browser:
             await browser.close()

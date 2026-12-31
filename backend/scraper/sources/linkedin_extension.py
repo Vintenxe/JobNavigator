@@ -12,6 +12,7 @@ from backend.models.db import (
 )
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
 from backend.scraper._shared.postings import is_short_link, resolve_short_link
+from backend.scraper._shared.sightings import Seen, report_sightings
 from backend.analyzer.salary_extractor import apply_salary_to_job
 from backend.analyzer.work_arrangement import apply_arrangement_to_job
 from backend.analyzer.location import apply_location_to_job
@@ -172,6 +173,11 @@ async def _voyager_fetch(page, lid: str) -> dict | None:
     return d
 
 
+def _seen(lid: str, ext_id: str, **kw) -> Seen:
+    return Seen(ext_id, "linkedin_extension", url=f"https://www.linkedin.com/jobs/view/{lid}",
+                source_job_id=lid, **kw)
+
+
 async def enrich(linkedin_ids: list[str], db=None):
     """Background: fetch LinkedIn job data via in-browser Voyager, create jobs."""
     import re
@@ -182,9 +188,8 @@ async def enrich(linkedin_ids: list[str], db=None):
     db = SessionLocal()
     try:
         # Pre-check: skip LinkedIn IDs already in the DB (avoid unnecessary fetches)
-        existing_li_ids = {
-            r[0] for r in db.query(Job.linkedin_job_id).filter(Job.linkedin_job_id != None).all()
-        }
+        existing_li_ids = dict(db.query(Job.linkedin_job_id, Job.external_id)
+                               .filter(Job.linkedin_job_id != None).all())
         pre_dedup = [lid for lid in linkedin_ids if lid not in existing_li_ids]
         pre_skipped = len(linkedin_ids) - len(pre_dedup)
         if pre_skipped:
@@ -199,13 +204,20 @@ async def enrich(linkedin_ids: list[str], db=None):
             "status": "running",
         })
 
+        # Load the LinkedIn Extension search for filters + linking
+        ext_search = db.query(Search).filter(Search.search_mode == "linkedin_extension").first()
+        if pre_skipped:
+            # The feed has these; note that this capture saw them too, before any page is read.
+            # kept=None: the title and company filters below never ran on them, so they cannot
+            # bring back a job another search dropped.
+            report_sightings(db, [_seen(lid, existing_li_ids[lid], kept=None) for lid in linkedin_ids
+                                  if lid in existing_li_ids], ext_search)
+            db.commit()
+
         if not pre_dedup:
             _linkedin_import_progress["status"] = "done"
             logger.info("LinkedIn import: all IDs already exist, nothing to fetch")
             return
-
-        # Load the LinkedIn Extension search for filters + linking
-        ext_search = db.query(Search).filter(Search.search_mode == "linkedin_extension").first()
 
         # Require a persisted logged-in session (established out-of-band via
         # backend/refresh_linkedin_session.py). Without it we can't reach Voyager.
@@ -308,11 +320,13 @@ async def enrich(linkedin_ids: list[str], db=None):
                     c_hash = make_content_hash(company, title)
                     alt_ext_id = make_external_id(company, title, linkedin_url) if apply_url else None
 
-                    if ext_id in existing_ext_ids:
-                        skipped += 1
-                        continue
-                    if alt_ext_id and alt_ext_id in existing_ext_ids:
-                        skipped += 1
+                    known = next((e for e in (ext_id, alt_ext_id) if e and e in existing_ext_ids), None)
+                    if known:
+                        back = report_sightings(
+                            db, [_seen(lid, known, description=description or None, location=location or None)], ext_search)
+                        db.commit()
+                        imported += len(back)      # 1 when it returned to the feed
+                        skipped += 1 - len(back)
                         continue
 
                     landed = await resolve_short_link(job_url) if is_short_link(job_url) else job_url
@@ -361,6 +375,8 @@ async def enrich(linkedin_ids: list[str], db=None):
                         continue
 
                     db.add(job)
+                    db.flush()
+                    report_sightings(db, [_seen(lid, ext_id)], ext_search)
                     db.commit()
                     imported += 1
                     existing_ext_ids.add(ext_id)

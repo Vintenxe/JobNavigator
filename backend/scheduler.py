@@ -613,7 +613,9 @@ async def _job_cleanup_for_account():
 
                 from backend.models.db import Job
                 cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-                old_jobs = db.query(Job).filter(Job.status == "skip", Job.discovered_at < cutoff).all()
+                # A job someone applied to stays: the application needs its row.
+                old_jobs = db.query(Job).filter(Job.status == "skip", Job.discovered_at < cutoff,
+                                                ~Job.applications.any()).all()
                 count = len(old_jobs)
                 for j in old_jobs:
                     db.delete(j)
@@ -632,18 +634,21 @@ async def check_scrape_health(since=None):
     run_all_scrapes).
     Alert via Telegram if any scraper has failed 3+ times consecutively.
     With `since`, only a source that ran at or after it can alert: a source that
-    stopped running (a paused search) keeps its last three rows forever."""
+    stopped running (a paused search) keeps its last three rows forever.
+    A run that asked nothing, because the source is left alone after a refusal, did not fail
+    again: only the runs that asked are counted."""
     from backend.models.db import ScrapeLog
     db = SessionLocal()
     try:
-        q = db.query(ScrapeLog.source).distinct()
+        asked = ScrapeLog.query_breakdown["not_asked"].as_boolean().isnot(True)
+        q = db.query(ScrapeLog.source).filter(asked).distinct()
         if since is not None:
             q = q.filter(ScrapeLog.ran_at >= since)
         sources = q.all()
         alerts = []
         for (source,) in sources:
             recent = db.query(ScrapeLog).filter(
-                ScrapeLog.source == source
+                ScrapeLog.source == source, asked
             ).order_by(ScrapeLog.ran_at.desc()).limit(3).all()
             # `is_warning` is wider than this alert: since #17 it also marks a run where one
             # board returned nothing while the others delivered. That belongs in the run

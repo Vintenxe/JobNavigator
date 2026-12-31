@@ -64,7 +64,8 @@ async def _fetch_myvisajobs(company_name: str, h1b_slug: str = None) -> dict:
             slug = company_name.lower().replace(" ", "-").replace(".", "").replace(",", "")
         url = f"https://www.myvisajobs.com/employer/{slug}/"
 
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        from backend.scraper._shared.url_safety import public_client
+        async with public_client(30) as client:      # the slug is the user's or comes from a posting
             resp = await client.get(url, headers={"User-Agent": _UA})
 
             if resp.status_code in (429, 403):
@@ -124,7 +125,8 @@ async def _fetch_h1bdata(company_name: str) -> dict:
     from urllib.parse import quote
     import statistics
     url = f"https://h1bdata.info/index.php?em={quote(company_name)}"
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    from backend.scraper._shared.url_safety import public_client
+    async with public_client(30) as client:
         resp = await client.get(url, headers={"User-Agent": _UA})
     if resp.status_code in (429, 403):
         raise H1bRateLimited(f"h1bdata {resp.status_code} for {company_name}")

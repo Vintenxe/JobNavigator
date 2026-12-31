@@ -14,6 +14,7 @@ vi.mock('../api', () => ({
 }))
 
 import CopyFrom from '../CopyFrom'
+import { SEARCH_MODES } from '../searchModes'
 
 const ME = { id: 'a1', name: 'Jordan', role: 'owner', color: '#1f6feb' }
 const SOURCES = { accounts: [{ id: 'b2', name: 'Partner', color: '#2e9e6b', role: 'member', items: [
@@ -25,7 +26,7 @@ function route(count) {
   get.mockImplementation((url) => {
     if (url === '/auth/me') return Promise.resolve({ data: { account: ME, accounts_count: count } })
     if (url === '/auth/accounts') return Promise.resolve({ data: [ME, { id: 'b2', name: 'Partner', color: '#2e9e6b', role: 'member' }] })
-    if (url === '/companies/clone-sources') return Promise.resolve({ data: SOURCES })
+    if (url === '/companies/clone-sources' || url === '/searches/clone-sources') return Promise.resolve({ data: SOURCES })
     return Promise.reject(new Error('unexpected ' + url))
   })
 }
@@ -55,6 +56,15 @@ describe('CopyFrom', () => {
     expect(post).toHaveBeenCalledWith('/companies/clone', { source_id: 'c1' })
   })
 
+  it('names every kind of search that is copied paused', async () => {
+    route(2)
+    render(<CopyFrom kind="searches" pushToast={() => {}} onCloned={() => {}} />)
+    fireEvent.click(await screen.findByText('Copy from…'))
+    const hint = (await screen.findByText(/copied paused/)).textContent
+    // backend SearchMode.starts_paused: a paid source, or one that asks with the account's own key
+    for (const m of SEARCH_MODES.filter((x) => x.key === 'apify' || x.needsKey)) expect(hint).toContain(m.label)
+  })
+
   it('shows the server message and stays open when the clone is refused', async () => {
     route(2)
     post.mockRejectedValue({ response: { data: { detail: 'name_taken', message: 'You already have a company named Acme.' } } })
@@ -66,5 +76,17 @@ describe('CopyFrom', () => {
     await waitFor(() => expect(pushToast).toHaveBeenCalledWith({ kind: 'error', msg: 'You already have a company named Acme.' }))
     expect(onCloned).not.toHaveBeenCalled()
     expect(screen.getByText('Globex')).toBeTruthy()
+  })
+
+  it('a search with several terms says how many there are', async () => {
+    route(2)
+    const base = get.getMockImplementation()
+    get.mockImplementation((url) => (url === '/searches/clone-sources' ? Promise.resolve({ data: { accounts: [{ ...SOURCES.accounts[0], items: [
+      { id: 's1', name: 'Group', search_term: 'net eng', term_count: 3, location: 'Austin' }, { id: 's2', name: 'One', search_term: 'tpm', term_count: null },
+    ] }] } }) : base(url)))
+    render(<CopyFrom kind="searches" pushToast={() => {}} onCloned={() => {}} />)
+    fireEvent.click(await screen.findByText('Copy from…'))
+    expect(await screen.findByText('net eng +2 more · Austin')).toBeTruthy()
+    expect(screen.getByText('tpm')).toBeTruthy()
   })
 })

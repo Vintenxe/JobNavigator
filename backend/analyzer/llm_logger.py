@@ -6,8 +6,10 @@ from contextlib import asynccontextmanager
 from typing import Optional
 from uuid import UUID
 
+from backend.job_monitor import current_run_id
 from backend.models.db import SessionLocal, LlmCallLog
 from backend.analyzer.llm_cost import calc_cost
+from backend.redact import scrub
 
 logger = logging.getLogger("jobnavigator.llm_logger")
 
@@ -22,7 +24,7 @@ def log_llm_call(
     success: bool = True,
     error: Optional[str] = None,
 ) -> None:
-    """Insert a row into llm_call_log; swallows DB errors so logging never breaks scoring. usage: {input_tokens, output_tokens, cache_read_tokens, cache_write_tokens}."""
+    """Insert a row into llm_call_log, under the tracked run it was made in; swallows DB errors so logging never breaks scoring. usage: {input_tokens, output_tokens, cache_read_tokens, cache_write_tokens}."""
     try:
         cost = calc_cost(
             provider,
@@ -32,6 +34,7 @@ def log_llm_call(
             cache_read_tokens=usage.get("cache_read_tokens", 0),
             cache_write_tokens=usage.get("cache_write_tokens", 0),
         )
+        run_id = current_run_id()
         db = SessionLocal()
         try:
             row = LlmCallLog(
@@ -39,6 +42,7 @@ def log_llm_call(
                 provider=provider,
                 model=model,
                 job_id=job_id,
+                run_id=UUID(run_id) if run_id else None,
                 input_tokens=usage.get("input_tokens", 0),
                 output_tokens=usage.get("output_tokens", 0),
                 cache_read_tokens=usage.get("cache_read_tokens", 0),
@@ -46,7 +50,7 @@ def log_llm_call(
                 cost_usd=cost,
                 duration_ms=duration_ms,
                 success=success,
-                error=(error[:500] if error else None),  # truncate long error strings
+                error=(scrub(error)[:500] if error else None),  # truncate long error strings
             )
             db.add(row)
             db.commit()

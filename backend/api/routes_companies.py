@@ -4,13 +4,14 @@ import logging
 import re
 from datetime import datetime, timezone
 from typing import Optional, List
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from backend.models.db import get_db, Company, Job, Application, ScrapeLog, is_acknowledged
 from backend.accounts.settings import default_resume_ids as _default_resume_ids
+from backend.redact import scrub
 
 logger = logging.getLogger("jobnavigator.companies")
 
@@ -191,7 +192,7 @@ def list_companies(
             application_count=app_count,
             h1b=h1b_map.get((c.name or "").strip().lower()),
             open_jobs=open_jobs, open_jobs_week=open_week, avg_fit=avg_fit,
-            last_error=(ll.error if ll else None),
+            last_error=(scrub(ll.error) if ll else None),
             last_run_warning=(bool(ll.is_warning) if ll else False),
             last_run_at=(ll.ran_at.isoformat() if (ll and ll.ran_at) else None),
             warning_acknowledged=is_acknowledged(
@@ -259,6 +260,34 @@ def _checked_resume_ids(db, value, stored=()) -> list:
     return out
 
 
+# A Phenom entry carries its JSON body behind the address, so more than an address needs.
+_SCRAPE_URL_MAX = 4000
+
+
+def _checked_scrape_urls(value, stored=()) -> list:
+    """`scrape_urls` as stored, or 422 `invalid_scrape_url` naming the address and why, with
+    nothing written: only public http(s) addresses (or a Phenom `POST|` entry) are ever fetched.
+    An address already on the row passes, so an older company stays editable; the fetch refuses
+    it then."""
+    from backend.scraper._shared.url_safety import UnsafeURLError, check_fetch_url_syntax, without_credentials
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(u, str) for u in value):
+        raise _CompanyInputError(422, "invalid_scrape_url", "scrape_urls must be a list of web addresses")
+    out = [u for u in value if u.strip()]
+    for url in out:
+        if url in (stored or ()):
+            continue
+        if len(url) > _SCRAPE_URL_MAX:
+            raise _CompanyInputError(422, "invalid_scrape_url", f"{without_credentials(url[:200].strip())[:120]}…: "
+                                     f"the address is too long, at most {_SCRAPE_URL_MAX:,} characters")
+        try:
+            check_fetch_url_syntax(url)
+        except UnsafeURLError as e:
+            raise _CompanyInputError(422, "invalid_scrape_url", f"{without_credentials(url.strip())[:120]}: {e}")
+    return out
+
+
 def _name_taken(name: str) -> _CompanyInputError:
     return _CompanyInputError(409, "name_taken", f"You already have a company named {name}.")
 
@@ -270,13 +299,15 @@ def create_company(data: CompanyCreate, background_tasks: BackgroundTasks, db: S
         return _name_taken(data.name).response()
     try:
         resume_ids = _checked_resume_ids(db, data.selected_resume_ids)
+        scrape_urls = _checked_scrape_urls(data.scrape_urls)
     except _CompanyInputError as e:
         return e.response()
     company = Company(
         name=data.name,
         tier=data.tier,
-        scrape_urls=[u for u in data.scrape_urls if u.strip()],
+        scrape_urls=scrape_urls,
         selected_resume_ids=resume_ids,
+        resumes_chosen=True if resume_ids else None,
         scrape_interval_minutes=data.scrape_interval_minutes,
         title_include_expr=data.title_include_expr,
         title_exclude_keywords=data.title_exclude_keywords,
@@ -304,6 +335,45 @@ def create_company(data: CompanyCreate, background_tasks: BackgroundTasks, db: S
     background_tasks.add_task(_fire_h1b_async, company_id)
 
     return _company_to_dict(company)
+
+
+@router.get("/export")
+def export_companies(tiers: Optional[str] = None, db: Session = Depends(get_db)):
+    """The tracked companies as one JSON file: names, addresses, tier, filters and limits; no notes, résumé choices or jobs. `tiers` keeps some of them (comma-separated: 1, 2, 3, none). POST /companies/import reads the file back; 400 above the 200 companies it takes."""
+    import json
+    from backend import company_transfer as T
+    q = db.query(Company)
+    if tiers is not None:
+        wanted = {t.strip() for t in tiers.split(",") if t.strip()}
+        if not wanted or wanted - {str(t) for t in T.TIERS} - {"none"}:
+            raise HTTPException(status_code=422, detail="tiers must be a comma-separated list of 1, 2, 3 or none")
+        numbers = [int(t) for t in wanted if t != "none"]
+        q = q.filter(Company.tier.in_(numbers) | (Company.tier.is_(None) if "none" in wanted else False))
+    rows = q.order_by(Company.tier.asc().nullslast(), Company.name).all()
+    if len(rows) > T.MAX_COMPANIES:
+        raise HTTPException(status_code=400, detail=f"A file holds {T.MAX_COMPANIES} companies at most, and this one would "
+                                                    f"have {len(rows)}. Pick a tier first.")
+    return Response(json.dumps(T.export_document(rows), ensure_ascii=False, indent=1), media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="jobnavigator-companies-{datetime.now(timezone.utc):%Y-%m-%d}.json"'})
+
+
+@router.post("/import")
+def import_companies(body: dict, db: Session = Depends(get_db)):
+    """Add companies from an exported file: {"document": <the file>, "dry_run": true | false}. At most 200. The reply lists each one with its `action`: add, skip (there already, by name or alias; never changed) or invalid (with the reason). Added companies are paused, without auto-scoring. `dry_run` gives the same reply without adding anything; 400 when the file is no company list."""
+    from backend.company_transfer import TransferError, import_document
+    dry_run = body.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise HTTPException(status_code=400, detail="dry_run must be true or false")
+    try:
+        result = import_document(db, body.get("document"), dry_run=dry_run)
+        if result["created"]:
+            db.commit()
+    except TransferError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except IntegrityError:      # another tab added one of the names since they were read
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Your companies changed in the meantime. Nothing was added; try again.")
+    return result
 
 
 @router.get("/clone-sources")
@@ -347,6 +417,15 @@ def update_company(company_id: str, updates: dict, background_tasks: BackgroundT
                 db, updates["selected_resume_ids"], stored=company.selected_resume_ids)}
         except _CompanyInputError as e:
             return e.response()
+    if "scrape_urls" in updates:
+        try:
+            updates = {**updates, "scrape_urls": _checked_scrape_urls(
+                updates["scrape_urls"], stored=company.scrape_urls)}
+        except _CompanyInputError as e:
+            return e.response()
+    if "selected_resume_ids" in updates and (updates["selected_resume_ids"] or []) != (company.selected_resume_ids or []):
+        # Only a change: the form sends the whole company back on every save.
+        company.resumes_chosen = True
     for key, value in updates.items():
         if key in allowed:
             setattr(company, key, value)
@@ -415,7 +494,7 @@ def auto_create_from_jobs(background_tasks: BackgroundTasks, db: Session = Depen
         name = name.strip()
         company = Company(
             name=name, tier=None, active=False, playwright_enabled=False,
-            selected_resume_ids=default_resume_ids,
+            selected_resume_ids=default_resume_ids, resumes_chosen=False,
         )
         db.add(company)
         db.flush()
@@ -490,64 +569,21 @@ async def backfill_h1b_jobs(db: Session = Depends(get_db)):
 
 @router.post("/{company_id}/test-scrape")
 async def test_scrape_company(company_id: str, db: Session = Depends(get_db)):
-    """Run Playwright scrape for a company and return results WITHOUT saving to DB."""
+    """Scrape a company's addresses as its run would and return the results WITHOUT saving to DB; `url_results` says per address what was found or, in words, why it failed."""
     company = db.query(Company).filter(Company.id == company_id).first()
     if not company:
         raise HTTPException(status_code=404, detail="Company not found")
 
-    from backend.scraper._shared.browser import _get_browser, _new_page, _close_page
+    from backend.scraper._shared.browser import (
+        _get_browser, _new_page, _close_page, assert_still_public, guarded_goto,
+    )
+    from backend.scraper._shared.errors import clean_error_text, readable_fetch_error
     from backend.scraper._shared.filters import match_title_expr
+    from backend.scraper._shared.url_safety import without_credentials
     from backend.scraper.ats.generic import (
         _extract_all_pages, _wait_for_content, _setup_route_blocks,
     )
-    from backend.scraper.ats.talentbrew import (
-        is_talentbrew as _is_talentbrew_ajax,
-        scrape as _scrape_talentbrew_ajax,
-    )
-    from backend.scraper.ats.oracle_hcm import (
-        is_oracle_hcm as _is_oracle_hcm,
-        scrape as _scrape_oracle_hcm,
-    )
-    from backend.scraper.ats.phenom import (
-        is_phenom as _is_phenom_post,
-        scrape as _scrape_phenom,
-    )
-    from backend.scraper.ats.lever import (
-        is_lever as _is_lever,
-        scrape as _scrape_lever,
-    )
-    from backend.scraper.ats.workday import (
-        is_workday as _is_workday,
-        scrape as _scrape_workday,
-    )
-    from backend.scraper.ats.ashby import (
-        is_ashby as _is_ashby,
-        scrape as _scrape_ashby,
-    )
-    from backend.scraper.ats.greenhouse import (
-        is_greenhouse as _is_greenhouse,
-        scrape as _scrape_greenhouse,
-    )
-    from backend.scraper.ats.rippling import (
-        is_rippling as _is_rippling,
-        scrape as _scrape_rippling,
-    )
-    from backend.scraper.ats.smartrecruiters import (
-        is_smartrecruiters as _is_smartrecruiters,
-        scrape as _scrape_smartrecruiters,
-    )
-    from backend.scraper.ats.amazon import (
-        is_amazon as _is_amazon,
-        scrape as _scrape_amazon,
-    )
-    from backend.scraper.ats.meta import (
-        is_meta as _is_meta_careers,
-        scrape as _scrape_meta_careers,
-    )
-    from backend.scraper.ats.google import (
-        is_google as _is_google_careers,
-        scrape as _scrape_google_careers,
-    )
+    from backend.scraper.sources.company_pages import _dispatch_ats, _needs_browser
 
     urls = company.scrape_urls or []
     if not urls:
@@ -565,115 +601,72 @@ async def test_scrape_company(company_id: str, db: Session = Depends(get_db)):
     body_phrases = load_exclusion_phrases(db) or []
 
     all_jobs = []
-    urls_scraped = []
+    seen_urls = set()    # a posting two addresses list counts once, as in the run
+    urls_scraped = []    # one line per address, for display
+    url_results = []     # the same, structured
     pw = None
     browser = None
     try:
-        pw, browser = await _get_browser()
         max_pages = company.max_pages or 5
 
         all_rejected = []
         all_pagination_debug = []
         screenshots = []
         for target_url in urls:
-            target_url = target_url.strip()
+            target_url = (target_url or "").strip()
             if not target_url:
                 continue
+            ats = detect_scrape_type(target_url)
+            jobs, rejected, error = [], [], None
             page = None
             try:
-                # HTTP-based scrapers (no Playwright needed)
-                if _is_phenom_post(target_url):
-                    jobs, rejected = await _scrape_phenom(target_url, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"Phenom POST API ({len(jobs)} found)")
-                    continue
-                if _is_talentbrew_ajax(target_url):
-                    jobs, rejected = await _scrape_talentbrew_ajax(target_url, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via HTTP)")
-                    continue
-                if _is_oracle_hcm(target_url):
-                    jobs, rejected = await _scrape_oracle_hcm(target_url, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via Oracle HCM API)")
-                    continue
-                if _is_lever(target_url):
-                    jobs, rejected = await _scrape_lever(target_url, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via Lever API)")
-                    continue
-                if _is_workday(target_url):
-                    jobs, rejected = await _scrape_workday(target_url, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via Workday API)")
-                    continue
-                if _is_ashby(target_url):
-                    jobs, rejected = await _scrape_ashby(target_url, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via Ashby API)")
-                    continue
-                if _is_greenhouse(target_url):
-                    jobs, rejected = await _scrape_greenhouse(target_url, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via Greenhouse API)")
-                    continue
-                if _is_rippling(target_url):
-                    jobs, rejected = await _scrape_rippling(target_url, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via Rippling API)")
-                    continue
-                if _is_smartrecruiters(target_url):
-                    jobs, rejected = await _scrape_smartrecruiters(target_url, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via SmartRecruiters API)")
-                    continue
-                if _is_amazon(target_url):
-                    jobs, rejected = await _scrape_amazon(target_url, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via Amazon API)")
-                    continue
-                if _is_meta_careers(target_url):
-                    jobs, rejected = await _scrape_meta_careers(target_url, browser=browser, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via Meta Careers)")
-                    continue
-                if _is_google_careers(target_url):
-                    jobs, rejected = await _scrape_google_careers(target_url, browser=browser, debug=True)
-                    all_jobs.extend(jobs)
-                    all_rejected.extend(rejected)
-                    urls_scraped.append(f"{target_url[:80]}... ({len(jobs)} found via Google Careers)")
-                    continue
-
-                page = await _new_page(browser)
-                await _setup_route_blocks(page)
-                await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-                await _wait_for_content(page, company.wait_for_selector)
-                png_bytes = await page.screenshot(full_page=True)
-                screenshots.append({
-                    "url": target_url,
-                    "data": base64.b64encode(png_bytes).decode(),
-                })
-                jobs, rejected, pag_debug = await _extract_all_pages(page, target_url, max_pages, debug=True, wait_for_selector=company.wait_for_selector)
-                all_jobs.extend(jobs)
-                all_rejected.extend(rejected)
-                all_pagination_debug.extend(pag_debug)
-                urls_scraped.append(f"{target_url} ({len(jobs)} found, {len(rejected)} rejected)")
+                # Launched for the first address that needs one; most boards are plain APIs.
+                if browser is None and _needs_browser([target_url]):
+                    pw, browser = await _get_browser()
+                if not ats.startswith("Generic"):
+                    jobs, rejected = await _dispatch_ats(target_url, debug=True, shared_browser=browser,
+                                                         max_pages=max_pages)
+                else:
+                    page = await _new_page(browser)
+                    await _setup_route_blocks(page)
+                    await guarded_goto(page, target_url, wait_until="domcontentloaded", timeout=30000)
+                    await _wait_for_content(page, company.wait_for_selector)
+                    await assert_still_public(page)
+                    png_bytes = await page.screenshot(full_page=True)
+                    screenshots.append({
+                        "url": target_url,
+                        "data": base64.b64encode(png_bytes).decode(),
+                    })
+                    jobs, rejected, pag_debug = await _extract_all_pages(
+                        page, target_url, max_pages, debug=True, wait_for_selector=company.wait_for_selector)
+                    all_pagination_debug.extend(pag_debug)
             except Exception as e:
-                urls_scraped.append(f"{target_url[:80]}... (error: {e})")
+                logger.warning(f"Test scrape of '{company.name}' failed on one address: {type(e).__name__}")
+                error = readable_fetch_error(e)
             finally:
                 if page:
                     await _close_page(page)
+
+            # A handler reports its own failure in debug mode as a row with one of these titles.
+            for r in rejected:
+                if r["title"] in ("(none)", "(error)"):
+                    r["reason"] = clean_error_text(r["reason"])
+                    error = error or r["reason"]
+            for j in jobs:
+                if j["url"] not in seen_urls:
+                    seen_urls.add(j["url"])
+                    all_jobs.append(j)
+            all_rejected.extend(rejected)
+            url_results.append({
+                "url": target_url, "ats": ats, "found": len(jobs),
+                "rejected": sum(r["title"] not in ("(none)", "(error)") for r in rejected),
+                "error": error,
+            })
+            # A Phenom entry is "POST|address|payload": its address is enough here.
+            shown = without_credentials(target_url.split("|")[1].strip() if ats == "Phenom API" else target_url)
+            shown = shown[:80] + ("..." if len(shown) > 80 else "")
+            urls_scraped.append(f"{shown} (error: {error})" if error and not jobs
+                                else f"{shown} ({len(jobs)} found via {ats})")
 
         # Classify jobs with filter reasons across the layers the live run applies
         # (per-company title filters, then the global title_exclude_global setting).
@@ -752,6 +745,9 @@ async def test_scrape_company(company_id: str, db: Session = Depends(get_db)):
         return {
             "company": company.name,
             "urls_scraped": urls_scraped,
+            # [{url, ats, found, rejected, error}]: `found` counts what that address listed, so
+            # with a posting on two addresses the sum is above total_found.
+            "url_results": url_results,
             "screenshots": screenshots,
             "pagination_debug": all_pagination_debug,
             "include_expr": include_expr,
@@ -792,6 +788,7 @@ def _company_to_dict(c: Company, application_count: int = 0, h1b=None,
         "scrape_urls": urls,
         "tier": c.tier,
         "selected_resume_ids": c.selected_resume_ids or [],
+        "resumes_chosen": c.resumes_chosen,
         "playwright_enabled": c.playwright_enabled,
         "scrape_interval_minutes": c.scrape_interval_minutes,
         "title_include_expr": c.title_include_expr,

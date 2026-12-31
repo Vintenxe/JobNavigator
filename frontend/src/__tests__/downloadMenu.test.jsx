@@ -1,5 +1,5 @@
-// The résumé toolbar's Download button opens a menu offering PDF and Word (the Word export
-// is based on work by @mrAlishah). Both go through axios; a failure is an error toast.
+// The résumé toolbar's Download button opens a menu offering PDF, Word and a JSON backup (the Word export
+// is based on work by @mrAlishah). All go through axios; a failure is an error toast.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 
@@ -33,12 +33,12 @@ describe('DownloadMenu', () => {
     expect(screen.queryByRole('menu')).toBeNull()
   })
 
-  it('offers PDF and Word, and Escape closes it', () => {
+  it('offers PDF, Word and a JSON backup, and Escape closes it', () => {
     render(<DownloadMenu {...props} />)
     fireEvent.click(screen.getByRole('button', { name: /Download/ }))
     expect(screen.getByRole('button', { name: /Download/ }).getAttribute('aria-expanded')).toBe('true')
     const items = screen.getAllByRole('menuitem').map((el) => el.textContent)
-    expect(items).toEqual(['PDF.pdf', 'Word.docx'])
+    expect(items).toEqual(['PDF.pdf', 'Word.docx', 'JSON backup.json'])
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(screen.queryByRole('menu')).toBeNull()
   })
@@ -60,6 +60,24 @@ describe('DownloadMenu', () => {
     fireEvent.click(screen.getByText('PDF'))
     await waitFor(() => expect(saved).toEqual(['Resume.pdf']))
     expect(get.mock.calls[0][0]).toBe('/resumes/r1/pdf')
+  })
+
+  it('JSON backup exports this résumé with its versions, whatever the template', async () => {
+    get.mockResolvedValue({ data: new Blob(['{}']), headers: { 'content-disposition': 'attachment; filename="jobnavigator-resumes-2026-01-02.json"' } })
+    render(<DownloadMenu {...props} />)
+    fireEvent.click(screen.getByRole('button', { name: /Download/ }))
+    fireEvent.click(screen.getByText('JSON backup'))
+    await waitFor(() => expect(saved).toEqual(['jobnavigator-resumes-2026-01-02.json']))
+    expect(get).toHaveBeenCalledWith('/resumes/export', { responseType: 'blob', params: { ids: 'r1', versions: true } })
+  })
+
+  it('downloads nothing while the last edit could not be saved', async () => {
+    const onError = vi.fn()
+    render(<DownloadMenu {...props} onError={onError} beforeDownload={() => Promise.resolve(false)} />)
+    fireEvent.click(screen.getByRole('button', { name: /Download/ }))
+    fireEvent.click(screen.getByText('PDF'))
+    await waitFor(() => expect(onError).toHaveBeenCalledWith('Nothing was downloaded, because your last edit is not saved yet.'))
+    expect(get).not.toHaveBeenCalled()
   })
 
   it('a non-ASCII name downloads under its UTF-8 filename*, not the ASCII fallback', async () => {

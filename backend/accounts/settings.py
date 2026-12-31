@@ -73,7 +73,9 @@ _SECTIONS = [
     ("llm_local", "Local model servers", OWNER_ONLY, INHERIT, ["models"], ["lmstudio_base_url", "ollama_base_url"]),
     ("scoring", "Scoring behavior", POLICY, INHERIT, ["scoring"], [
         "scoring_default_depth", "on_save_action", "prompt_caching_enabled",
-        "scoring_rubric", "scoring_output_light", "scoring_output_full"]),
+        "scoring_rubric", "scoring_output_light", "scoring_output_full",
+        "scoring_candidate_context", "scoring_job_text_chars", "scoring_full_scope",
+        "scoring_max_jobs_per_pass"]),
     # A résumé id belongs to one account: never inherited (MT-4 leftover).
     ("default_resume", "Default résumé", OWN_ALWAYS, OWN, ["scoring"], ["default_resume_id"]),
     # Process-wide semaphores: one value for the install.
@@ -103,7 +105,7 @@ _SECTIONS = [
     ("dedup", "Dedup tracking params", OWNER_ONLY, INHERIT, ["dedup"], ["dedup_tracking_params"]),
     # where each kind of copy goes (posting_links.py): ignored (default) or new
     ("copies", "Copies of a posting", POLICY, INHERIT, ["copies"], [
-        "dedup_copy_link", "dedup_copy_city", "dedup_copy_repost"]),
+        "dedup_copy_link", "dedup_copy_city", "dedup_copy_repost", "dedup_distinct_requisitions"]),
     # MT-17: telegram_bot_mode / telegram_bot_token pick a member's own bot (the owner always
     # uses the household bot); telegram_own_webhook_secret signs that bot's webhook (never served).
     ("notifications", "Notifications", OWN_ALWAYS, OWN, ["notifications"], [
@@ -118,6 +120,8 @@ _SECTIONS = [
     # PR #28: a paid credential. 'own' (default) = the member's own token or none, never the
     # owner's; 'inherit' = the member's Apify searches bill the owner's Apify account.
     ("apify", "Apify", POLICY, OWN, ["apify"], ["apify_api_key"]),
+    # The API's terms forbid sharing a key, so a member never inherits the owner's.
+    ("usajobs", "USAJOBS", OWN_ALWAYS, OWN, ["usajobs"], ["usajobs_api_key", "usajobs_email"]),
     ("linkedin", "LinkedIn", POLICY, OWN, ["linkedin"], [
         "linkedin_email", "linkedin_password", "linkedin_mock_email", "linkedin_mock_password"]),
     ("advanced", "Advanced", OWNER_ONLY, INHERIT, ["advanced"], ["proxy_url", "dashboard_api_key"]),

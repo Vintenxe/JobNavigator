@@ -197,16 +197,30 @@ class Search(AccountScoped, Base):
     country = Column(String, default=DEFAULT_COUNTRY)
     is_remote = Column(Boolean, nullable=True)  # null=any
     job_type = Column(String, default="fulltime")
+    # A search with several terms (backend/scraper/query_plan.py): [{"term", "enabled"}] and
+    # ["fulltime", "contract"]. NULL = one literal `search_term` / `job_type`, as before: a
+    # stored term with commas or OR in it is never read as a list. When set, `search_term` and
+    # `job_type` mirror the first enabled entry, so older code and clients still run something.
+    search_terms = Column(JSON, nullable=True)
+    job_types = Column(JSON, nullable=True)
+    # The most postings one run of the whole group keeps for ingest; NULL = the module default.
+    group_budget = Column(Integer, nullable=True)
+    category = Column(String(60), nullable=True)   # the user's own label, for grouping the list
+    priority = Column(Integer, nullable=True)      # lower runs and lists first; NULL = last
+    # The extra filters of one source, checked per mode (backend/scraper/source_options.py).
+    source_options = Column(JSON, nullable=True)
     hours_old = Column(Integer, default=24)
     results_wanted = Column(Integer, default=50)
     title_include_keywords = Column(JSON, default=[])
-    title_exclude_keywords = Column(JSON, default=["intern", "junior", "associate"])
+    title_exclude_keywords = Column(JSON, default=[])
     company_filter = Column(JSON, default=[])
     company_exclude = Column(JSON, default=[])
     max_pages = Column(Integer, default=50)
     min_fit_score = Column(Integer, default=0)  # Jobright displayScore threshold (0=disabled)
     require_salary = Column(Boolean, default=False)  # Filter out jobs without salary info
     auto_scoring_depth = Column(String, default="off")  # off | light | full
+    # As Company.selected_resume_ids, for the jobs this search found; NULL or empty = the default résumé.
+    selected_resume_ids = Column(JSON, nullable=True)
     run_interval_minutes = Column(Integer, default=0)
     # When true, treat every active Company's name + aliases as additional
     # company_exclude entries so a keyword/URL search doesn't overlap a company scrape.
@@ -231,6 +245,9 @@ class Company(AccountScoped, Base):
     scrape_urls = Column(JSON, default=[])              # list of career/search URLs
     tier = Column(Integer, nullable=True)
     selected_resume_ids = Column(JSON, default=[])      # list of base Resume UUIDs (or empty = all)
+    # Who made that selection: True the user, False the app (it fills in the default résumé for a
+    # company it creates itself), NULL not known. The app's own yields to a search's résumés.
+    resumes_chosen = Column(Boolean, nullable=True)
     playwright_enabled = Column(Boolean, default=True)
     scrape_interval_minutes = Column(Integer, nullable=True)  # NULL = use global default
     title_include_expr = Column(String, nullable=True)  # e.g. (Product OR Project) AND Manager
@@ -331,6 +348,21 @@ class Job(AccountScoped, Base):
     salary_min = Column(Integer, nullable=True)
     salary_max = Column(Integer, nullable=True)
     salary_source = Column(String, nullable=True)  # posting | lca_estimate | unknown
+    # The pay as the posting states it, in its own currency and period (job_facts.py).
+    # salary_min / salary_max stay yearly USD only; these also hold hourly or foreign pay.
+    pay_min = Column(Float, nullable=True)
+    pay_max = Column(Float, nullable=True)
+    pay_currency = Column(String(3), nullable=True)
+    pay_period = Column(String(10), nullable=True)   # year | month | week | day | hour
+    # Facts a source states about the posting; NULL = not known, never a guess.
+    employment_type = Column(String(60), nullable=True)   # comma-joined, e.g. "contract,fulltime"
+    posted_at = Column(DateTime(timezone=True), nullable=True)
+    closes_at = Column(DateTime(timezone=True), nullable=True)
+    requisition_id = Column(String(120), nullable=True)
+    # Read out of the description (analyzer/posting_facts.py), with the sentence that says so.
+    clearance = Column(String(20), nullable=True)
+    clearance_evidence = Column(Text, nullable=True)
+    benefits_evidence = Column(Text, nullable=True)
     h1b_company_lca_count = Column(Integer, nullable=True)
     h1b_company_approval_rate = Column(Float, nullable=True)
     h1b_jd_flag = Column(Boolean, default=False)
@@ -338,6 +370,17 @@ class Job(AccountScoped, Base):
     h1b_verdict = Column(String, nullable=True)  # likely | unlikely | unknown
     cv_scores = Column(JSON, default={})     # {"<résumé id>" | "Tailored" | "Persona": score, ...}
     best_cv_score = Column(Float, nullable=True, index=True)
+    # What produced each score, keyed like cv_scores (backend/analyzer/score_meta.py): depth,
+    # time, model, and the hashes a later read compares to say the score is stale. A score with
+    # no entry was made before this existed: its provenance is unknown, not stale.
+    score_meta = Column(JSON, nullable=True)
+    # Hash of the posting as stored now (score_meta.keep_posting_hash), compared with the one in
+    # score_meta. Kept for scored jobs only; NULL is worked out from the row when it is needed.
+    posting_hash = Column(String(120), nullable=True)
+    # The last scoring attempt failed (retryable); cleared by the next success. The scores of
+    # an earlier success stay as they are.
+    score_error = Column(String, nullable=True)
+    score_error_at = Column(DateTime(timezone=True), nullable=True)
     best_cv = Column(String, nullable=True)
     scoring_report = Column(JSON, nullable=True)  # Structured report: summary, keywords, requirement mapping
     # 3.1: cv_scores / scoring_report / best_cv are keyed by résumé id ("Tailored" and "Persona"
@@ -382,6 +425,10 @@ class Job(AccountScoped, Base):
     seen = Column(Boolean, default=False)
     saved = Column(Boolean, default=False)
     status = Column(String, default="new")  # new | saved | applied | skip | ignored | duplicate
+    # Why a row was stored as ignored: filter (one search's own filters) | body | copy | country.
+    # Only "filter" may be undone, when another search that keeps the job finds it (sightings.py).
+    # NULL on rows stored before this existed: left alone.
+    ignored_reason = Column(String(10), nullable=True)
     discovered_at = Column(DateTime(timezone=True), default=utcnow)
 
     # Computed in SQL without loading the deferred blob columns; .columns[0] reaches
@@ -433,6 +480,55 @@ class JobLocation(Base):
     )
 
 
+class JobSighting(AccountScoped, Base):
+    """Which search and which of its terms found a job, and when (scraper/_shared/sightings.py).
+
+    `jobs.search_id` names only the first search; a job several terms, boards or searches
+    return keeps one row per (search, board, term) here. `query` is the term's own text, so it
+    still reads after the search is edited or deleted."""
+    __tablename__ = "job_sightings"
+    __table_args__ = (
+        UniqueConstraint("account_id", "job_id", "origin_key", name="uq_job_sighting_origin"),
+        Index("ix_job_sightings_acct_search", "account_id", "search_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    account_id = _account_fk()
+    job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE"),
+                    nullable=False, index=True)
+    search_id = Column(UUID(as_uuid=True), ForeignKey("searches.id", ondelete="SET NULL"), nullable=True)
+    # search id + source + query, hashed: NOT NULL, so the unique constraint holds for every row.
+    origin_key = Column(String(64), nullable=False)
+    source = Column(String, nullable=True)       # as jobs.source
+    query = Column(String, nullable=True)
+    url = Column(String, nullable=True)          # the link this source gave
+    source_job_id = Column(String, nullable=True)
+    first_seen_at = Column(DateTime(timezone=True), default=utcnow)
+    last_seen_at = Column(DateTime(timezone=True), default=utcnow)
+    times_seen = Column(Integer, default=1, nullable=False)
+    # False: the search's own filters dropped the posting the last time it returned it, so it is
+    # not a reason to score the job. NULL: not known (a row from before this column).
+    kept = Column(Boolean, nullable=True)
+
+    # As JobLocation: the ORM deletes these itself, the FK cascade is the backstop.
+    job = relationship("Job", backref=backref("sightings", cascade="all, delete-orphan"))
+
+
+class SourceCooldown(Base):
+    """A board that refused this install (429 / 403) and until when it is left alone.
+
+    Install-wide on purpose: boards without a login see one client, this server, so another
+    account's search must not ask a board that has just refused. Holds no account data and no
+    search terms. See scraper/_shared/cooldown.py."""
+    __tablename__ = "source_cooldowns"
+
+    source = Column(String(60), primary_key=True)
+    until = Column(DateTime(timezone=True), nullable=False)
+    reason = Column(String(200), nullable=True)
+    hits = Column(Integer, default=1, nullable=False)   # refusals in a row: each waits longer
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 from sqlalchemy import event
 
 # Postgres rejects any text value containing a NUL (0x00) byte with
@@ -454,9 +550,31 @@ def sanitize_text(value):
     return _CONTROL_CHARS_RE.sub("", value)
 
 
+# What a browser reads as "name a scheme", after dropping the whitespace it drops
+# (`java\tscript:` is `javascript:` to it). `host.name:8080/x` is a host and a port, not a scheme.
+_LINK_SCHEME_RE = re.compile(r"([a-z][a-z0-9+\-]*):", re.I)
+
+
+def is_web_link(value) -> bool:
+    """False for a link with a scheme other than http(s) (`javascript:`, `file:`, `data:`…).
+    A job's link is opened by the dashboard, embedded in its preview and fetched by the server,
+    and most of them come from pages we do not control. A link without a scheme passes."""
+    if not isinstance(value, str):
+        return True
+    m = _LINK_SCHEME_RE.match(re.sub(r"[\x00-\x20\x7f]", "", value))
+    return m is None or m.group(1).lower() in ("http", "https")
+
+
 @event.listens_for(Job.url, "set", retval=True)
 def _clean_job_url(target, value, oldvalue, initiator):
-    return Job.clean_url(sanitize_text(value))
+    value = sanitize_text(value)
+    return Job.clean_url(value) if is_web_link(value) else ""
+
+
+@event.listens_for(Job.apply_url, "set", retval=True)
+def _clean_apply_url(target, value, oldvalue, initiator):
+    value = sanitize_text(value)
+    return value if is_web_link(value) else None
 
 
 def _make_job_field_sanitizer():
@@ -469,10 +587,10 @@ def _make_job_field_sanitizer():
 # company, source, description, location, salary_source, h1b_jd_snippet,
 # h1b_verdict, best_cv, cache_error, external_id, content_hash,
 # linkedin_job_id, status, ...) so it applies generically, including to
-# columns added later — `url` is skipped since it already has its own
-# listener above (which also sanitises).
+# columns added later — `url` and `apply_url` are skipped since they have their own
+# listeners above (which also sanitise).
 for _col in Job.__table__.columns:
-    if _col.name == "url":
+    if _col.name in ("url", "apply_url"):
         continue
     if isinstance(_col.type, String):
         event.listen(getattr(Job, _col.name), "set", _make_job_field_sanitizer(), retval=True)
@@ -498,6 +616,11 @@ class Application(AccountScoped, Base):
     last_email_received = Column(DateTime(timezone=True), nullable=True)
     last_email_snippet = Column(Text, nullable=True)
     status_transitions = Column(JSON, default=[])  # [{from, to, at, source}]
+    # What was sent, as it was then (backend/submitted.py); null = not recorded.
+    resume_version_id = Column(UUID(as_uuid=True), ForeignKey("resume_versions.id", ondelete="SET NULL"),
+                               nullable=True)
+    submitted_letter = Column(JSON(none_as_null=True), nullable=True)
+    checklist = Column(JSON(none_as_null=True), nullable=True)   # [{text, done}], the user's own steps
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     job = relationship("Job", back_populates="applications")
@@ -574,6 +697,10 @@ class ScrapeLog(AccountScoped, Base):
     # Per-source outcome for multi-board runs, e.g. {"indeed": {"seen": 9, "new": 0},
     # "zip_recruiter": {"error": "403"}}. Single-source scrapes leave this NULL.
     source_breakdown = Column(JSON, nullable=True)
+    # A multi-term run's own account of itself: totals plus one entry per (term, job type,
+    # board). Kept out of source_breakdown, whose keys are read as board names everywhere
+    # (health, telemetry): a search term must never land there.
+    query_breakdown = Column(JSON, nullable=True)
     duration_seconds = Column(Float, nullable=True)
     ran_at = Column(DateTime(timezone=True), default=utcnow)
     # MT-8: one fetch of a shared target writes one row per subscribing account; they all
@@ -613,6 +740,7 @@ class LlmCallLog(AccountScoped, Base):
         Index("ix_llm_call_log_created_at", "created_at"),
         Index("ix_llm_call_log_purpose", "purpose"),
         Index("ix_llm_call_log_job_id", "job_id"),
+        Index("ix_llm_call_log_run_id", "run_id"),
         Index("ix_llm_call_log_acct_created", "account_id", "created_at"),   # QA F9 / T6-01
     )
 
@@ -622,6 +750,8 @@ class LlmCallLog(AccountScoped, Base):
     purpose = Column(String, nullable=False)  # score_light, score_full, tailor, email, pdf
     provider = Column(String, nullable=False, default="")  # claude_api, claude_code, codex_cli, antigravity_cli, openai, ollama
     job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    # The job_runs row the call was made in; NULL: outside a run, or before this column.
+    run_id = Column(UUID(as_uuid=True), nullable=True)
     model = Column(String, nullable=False, default="")
     input_tokens = Column(Integer, default=0, nullable=False)
     output_tokens = Column(Integer, default=0, nullable=False)
@@ -683,6 +813,26 @@ class Resume(AccountScoped, Base):
     job = relationship("Job", backref="resumes")
 
 
+class ResumeVersion(AccountScoped, Base):
+    """An earlier state of a résumé's content, taken before a step that replaces it (tailoring,
+    a review, an import, a restore), or as it was sent with an application. Capped per résumé;
+    see backend/resume_versions.py."""
+    __tablename__ = "resume_versions"
+    __table_args__ = (Index("ix_resume_versions_resume_created", "resume_id", "created_at"),)
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    account_id = _account_fk()
+    # Null once the résumé is deleted: only for a version an application was sent with.
+    resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id", ondelete="CASCADE"), nullable=True)
+    reason = Column(String(40), nullable=False)
+    template = Column(String, nullable=True)
+    page_format = Column(String, nullable=True)
+    json_data = Column(JSON, default={})
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+    resume = relationship("Resume", backref=backref("versions", cascade="all, delete-orphan"))
+
+
 # ── Cover Letter ──────────────────────────────────────────────────────────────
 # Job-specific (no is_base). Mirrors Resume's storage so the PDF render + tracer-
 # rewrite helpers are reused as-is; json_data holds header/recipient/date/greeting/body_paragraphs/closing/signature.
@@ -733,6 +883,10 @@ class Persona(AccountScoped, Base):
     demographics = Column(JSON, default=dict)
     compensation = Column(JSON, default=dict)
     preferences = Column(JSON, default=dict)
+    # What the user confirms for scoring only (backend/analyzer/scoring_context.py): clearance,
+    # certifications with their status, pay floor, employment types, relocation, objectives.
+    # Its own node: `preferences` goes whole into cover-letter and autofill prompts.
+    scoring_profile = Column(JSON, default=dict)
     resume_content = Column(JSON, default=dict)
     qa_bank = Column(JSON, default=list)
     created_at = Column(DateTime(timezone=True), default=utcnow)
@@ -873,9 +1027,17 @@ install_scoping(AccountScoped)
 from backend.scraper._shared.posting_links import install_posting_links  # noqa: E402
 install_posting_links()
 
+# After the posting links, which give a job its posting key: the facts its link and text state.
+from backend.scraper._shared.job_facts import install_job_facts  # noqa: E402
+install_job_facts()
+
 # After the posting links: a job outside the account's allowed countries is stored as ignored.
 from backend.scraper._shared.country_filter import install_country_filter  # noqa: E402
 install_country_filter()
+
+# Last: the others may fill facts (pay read from a new description) that this one hashes.
+from backend.analyzer.score_meta import install_posting_hash  # noqa: E402
+install_posting_hash()
 
 
 # ── Uncommitted writes (S2-01) ───────────────────────────────────────────────

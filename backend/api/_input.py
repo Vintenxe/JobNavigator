@@ -32,6 +32,16 @@ def str_field(body: dict, key: str, *, required: bool = False, label: str = None
     return value
 
 
+def job_link_field(body: dict, key: str = "url") -> str:
+    """`str_field` for a posting's link: 400 for one that is not a web address
+    (`javascript:`, `file:`…). The model would blank it; whoever typed it should know."""
+    from backend.models.db import is_web_link
+    value = str_field(body, key)
+    if not is_web_link(value):
+        raise HTTPException(status_code=400, detail=f"{key} must be a web address (http or https)")
+    return value
+
+
 def uuid_filter(value, label: str):
     """Parse a query-string uuid *filter*, answering 422 when it is malformed.
 

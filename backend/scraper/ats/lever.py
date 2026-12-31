@@ -1,21 +1,20 @@
-"""Lever ATS handler: GET api.lever.co/v0/postings/{company}; matched on `jobs.lever.co/` (trailing
-slash guards against attacker-controlled paths) with department/team/location/commitment filters
+"""Lever ATS handler: GET api.lever.co/v0/postings/{company}; matched on the host jobs.lever.co, with department/team/location/commitment filters
 forwarded from the original query string."""
 import json
 import logging
 from urllib.parse import parse_qs, quote, urlparse
 
-import httpx
-
 from backend.scraper._shared.filters import _validate_job
 from backend.scraper._shared.errors import raise_if_board_gone
+from backend.scraper._shared.url_safety import public_client
+from backend.scraper._shared.urls import host_matches
 
 logger = logging.getLogger("jobnavigator.scraper.ats.lever")
 
 
 def is_lever(url: str) -> bool:
     """Check if URL is a Lever job board (jobs.lever.co/<company>)."""
-    return "jobs.lever.co/" in url.lower()
+    return host_matches(url, "jobs.lever.co")
 
 
 async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
@@ -40,7 +39,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
     jobs = []
     rejected = []
 
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with public_client(timeout=30) as client:
         resp = await client.get(api_url)
         if resp.status_code != 200:
             logger.warning(f"Lever API returned {resp.status_code} for {company_slug}")

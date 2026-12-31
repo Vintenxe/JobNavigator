@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { GlyphBadge, Spinner, ToastCard } from './ui'
+import { GlyphBadge, kb, Spinner, ToastCard } from './ui'
 import './theme.css'
 
 // Toast taxonomy: progress (spinner), success (green check), error (red !,
@@ -36,7 +36,10 @@ export function useToasts() {
     return id
   }, [dismiss])
 
-  return { toasts, push, dismiss }
+  // The document on screen was replaced: an Undo would put a piece of the old one into the new.
+  const dropUndo = useCallback(() => setToasts((p) => p.filter((t) => t.kind !== 'undo')), [])
+
+  return { toasts, push, dismiss, dropUndo }
 }
 
 function Toast({ t, onClose }) {
@@ -45,6 +48,7 @@ function Toast({ t, onClose }) {
   const vis = shown && !t.leaving
   const k = KINDS[t.kind] || KINDS.progress
   const label = t.action || t.actionLabel
+  const act = () => { t.onAction?.(); onClose() }
   return (
     // show/hide animation is this toast's own mount state; everything else
     // about the box is `ToastCard`'s.
@@ -62,12 +66,12 @@ function Toast({ t, onClose }) {
       )}
       <span style={{ minWidth: 0, fontSize: 12.5, lineHeight: 1.45 }}>{t.msg}</span>
       {label && (
-        <span onClick={() => { t.onAction?.(); onClose() }}
+        <span onClick={act} {...kb(act)} className="v2-tight"
           style={{ flex: '0 0 auto', fontSize: 12, fontWeight: 600, cursor: 'pointer', borderBottom: '1px dotted currentColor', color: t.kind === 'undo' ? 'var(--rail-accent)' : 'inherit' }}>{label}</span>
       )}
       {/* a tint of the ink stands in for a per-kind dimmed ✕ and survives
           dark mode without four more tokens */}
-      <span onClick={onClose} style={{ flex: '0 0 auto', fontSize: 11, cursor: 'pointer', opacity: 0.55 }}>✕</span>
+      <span onClick={onClose} {...kb(onClose)} className="v2-tight" aria-label="Dismiss this message" style={{ flex: '0 0 auto', fontSize: 11, cursor: 'pointer', opacity: 0.55 }}>✕</span>
     </ToastCard>
   )
 }
@@ -75,7 +79,8 @@ function Toast({ t, onClose }) {
 // ui: keep — pure layout, no design keys; z-index 80 puts a toast over an open modal (70) and drawer (30)
 export function ToastStack({ toasts, onClose }) {
   return (
-    <div style={{ position: 'fixed', right: 16, bottom: 16, zIndex: 80, display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
+    // always mounted, so a screen reader hears each toast as it arrives
+    <div role="status" style={{ position: 'fixed', right: 16, bottom: 16, zIndex: 80, display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
       {toasts.map((t) => <Toast key={t.id} t={t} onClose={() => onClose(t.id)} />)}
     </div>
   )

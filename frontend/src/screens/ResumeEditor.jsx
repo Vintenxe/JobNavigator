@@ -10,56 +10,20 @@ import ConfirmDialog from '../ConfirmDialog'
 import { downloadErrorReason, downloadName } from '../download'
 import { useEscape, useSingleOpen, setFlashToast, fetchRunOutcome, runFailed, runFailureReason, useSettled, NBSP } from '../hooks'
 import { useTitle } from '../useTitle'
+import { createSaver } from '../autosave'
+import { applyReview, computeChanges, reviewLabel, reviewSummary } from '../resumeReview'
+import { hasOwnLayout } from '../resumeLayout'
 import { loadDemo } from '../demoHooks'
 // The résumé-content editors are shared with /persona (a Persona's
 // resume_content is the same shape as a Resume's json_data).
-import {
-  EMPTY, resumeSectionNames, sectionCounts, makeMutators,
-  SectionShell, SectionEditor, BandRule,
-} from './ResumeSections'
+import { EMPTY, resumeSectionNames, makeMutators, SectionShell, SectionEditor, BandRule } from './ResumeSections'
+import SectionList from './SectionList'
 import ResumeName from './ResumeName'
-import { Band, Button, Check, ChoiceCard, ChoiceModal, ChoiceRow, FooterRow, Heading, HeaderRow, Helper, IconButton, Input, Label, Menu, MenuHead, MenuItem, ModalPanel, Mono, NavLink, Pill, Rule, ScoreRing, Spinner, Surface, Textarea, ToolbarTrigger } from '../ui'
+import { ReviewModal } from './ResumeReview'
+import VersionsModal from './ResumeVersions'
+import { Band, Button, Check, ChoiceCard, ChoiceModal, ChoiceRow, HeaderRow, Helper, IconButton, Input, Label, Menu, MenuHead, MenuItem, Link, Mono, NavLink, Notice, Pill, Rule, ScoreRing, Spinner, Surface, Textarea, ToolbarTrigger } from '../ui'
 import TailorNotes from './TailorNotes'
 
-// contiguous prefix/suffix word diff → { before, removed, added, after }
-function wordDiff(a = '', b = '') {
-  a = a || ''; b = b || ''
-  if (a === b) return null
-  const aw = a.split(' '), bw = b.split(' ')
-  let p = 0
-  while (p < aw.length && p < bw.length && aw[p] === bw[p]) p++
-  let sa = aw.length, sb = bw.length
-  while (sa > p && sb > p && aw[sa - 1] === bw[sb - 1]) { sa--; sb-- }
-  const before = aw.slice(0, p).join(' ')
-  return {
-    before: before ? before + ' ' : '',
-    removed: aw.slice(p, sa).join(' '),
-    added: bw.slice(p, sb).join(' '),
-    after: sa < aw.length ? ' ' + aw.slice(sa).join(' ') : '',
-  }
-}
-// changes a tailored copy carries vs its base: modified summary/bullets + added (suggested) bullets
-function computeChanges(base, copy) {
-  if (!base || !copy) return []
-  const out = []
-  const sd = wordDiff(base.summary, copy.summary)
-  if (sd) out.push({ key: 'summary', where: 'Summary', kind: 'modified', path: 'summary', baseText: base.summary || '', ...sd })
-  ;(copy.experience || []).forEach((ce, i) => {
-    const be = (base.experience || [])[i] || {}
-    const bb = be.bullets || [], cb = ce.bullets || []
-    cb.forEach((txt, j) => {
-      if (j < bb.length) { const d = wordDiff(bb[j], txt); if (d) out.push({ key: `exp${i}b${j}`, where: `Experience · ${ce.company || 'role'} · bullet ${j + 1}`, kind: 'modified', path: `experience.${i}.bullets.${j}`, baseText: bb[j], ...d }) }
-      else out.push({ key: `exp${i}nb${j}`, where: `Experience · ${ce.company || 'role'} · new bullet`, kind: 'added', before: '', removed: '', added: txt, after: '', text: txt })
-    })
-    ;(ce.suggested_bullets || []).forEach((sb, k) => out.push({ key: `exp${i}sb${k}`, where: `Experience · ${ce.company || 'role'} · suggested bullet`, kind: 'suggested', expIdx: i, sbIdx: k, before: '', removed: '', added: sb, after: '', text: sb }))
-  })
-  const bs = base.skills || {}, cs = copy.skills || {}
-  Object.keys(cs).forEach((cat) => {
-    if (!(cat in bs)) out.push({ key: `sk:${cat}`, where: `Skills · ${cat}`, kind: 'added', path: `skills.${cat}`, before: '', removed: '', added: String(cs[cat] || ''), after: '', text: String(cs[cat] || '') })
-    else { const d = wordDiff(String(bs[cat] || ''), String(cs[cat] || '')); if (d) out.push({ key: `sk:${cat}`, where: `Skills · ${cat}`, kind: 'modified', path: `skills.${cat}`, baseText: String(bs[cat] || ''), ...d }) }
-  })
-  return out
-}
 const timeAgo = (s) => {
   if (!s) return ''
   const m = Math.floor((Date.now() - new Date(s).getTime()) / 60000)
@@ -72,7 +36,12 @@ const timeAgo = (s) => {
 // Tracks tailoring-changes acknowledgement in localStorage (per-user UI state); promote to json_data if it must survive a browser change.
 const REVIEWED_KEY = 'jobnavigator_v2_resume_reviewed'
 const readReviewed = () => { try { const a = JSON.parse(localStorage.getItem(REVIEWED_KEY)); return Array.isArray(a) ? a : [] } catch { return [] } }
+const forgetReviewed = (rid) => { try { localStorage.setItem(REVIEWED_KEY, JSON.stringify(readReviewed().filter((x) => x !== rid))) } catch { /* ignore */ } }
 const markReviewed = (rid) => { try { localStorage.setItem(REVIEWED_KEY, JSON.stringify([...readReviewed().filter((x) => x !== rid), rid].slice(-300))) } catch { /* ignore */ } }
+
+const CHANGED = 'changed by tailoring'
+const NO_CHOICES = { declined: {}, answers: {} }
+const HIDDEN_NOTE = 'Hidden sections are left out of the preview, downloads, scoring and tailoring.'
 
 export default function ResumeEditor() {
   const { id } = useParams()
@@ -84,6 +53,11 @@ export default function ResumeEditor() {
   const [format, setFormat] = useState('letter')
   const [savedAt, setSavedAt] = useState(null)
   const [saving, setSaving] = useState(false)
+  const [unsaved, setUnsaved] = useState(false)     // the last save failed; what it held is still owed
+  const [pages, setPages] = useState(null)          // { count, fill } of the last preview
+  const [versionsOpen, setVersionsOpen] = useState(false)
+  const [choices, setChoices] = useState(NO_CHOICES)   // the review in progress
+  const [applying, setApplying] = useState(false)
   const [pdfUrl, setPdfUrl] = useState(null)
   const [open, setOpen] = useState(() => {
     try { const s = JSON.parse(localStorage.getItem('jobnavigator_v2_resume_sections')); if (Array.isArray(s)) return new Set(s) } catch { /* ignore */ }
@@ -108,7 +82,6 @@ export default function ResumeEditor() {
   const [jobErr, setJobErr] = useState(false)   // the linked job failed to load
   const [parentName, setParentName] = useState(null)   // the base this copy came from
   const [tailorChain, setTailorChain] = useState('light')   // 'light' | 'full' | null
-  const saveTimer = useRef(null)
   const pdfTimer = useRef(null)
   const pendingRef = useRef([])   // [{baseId, jobId, company, since}]
 
@@ -118,7 +91,7 @@ export default function ResumeEditor() {
   // Safe unconditionally: menu items call setHeadMenu(false) before opening a modal, so they never race for one keypress.
   useEscape(() => setHeadMenu(false), headMenu)
 
-  const { toasts, push: pushToast, dismiss: dismissToast } = useToasts()
+  const { toasts, push: pushToast, dismiss: dismissToast, dropUndo } = useToasts()
 
   // Background tailoring: watches the launched run on /monitor/active by scope key
   // `{base}:{job|freeform}` (routes_resumes.py) and reports when it's gone — matched by scope rather than parent_id+job_id, since a persona tailor has parent_id null and a freeform one has no job at all.
@@ -213,13 +186,18 @@ export default function ResumeEditor() {
   // this app's cron preset, or a Feed filter) closes these too, and vice versa.
   useSingleOpen(tplOpen || fmtOpen, () => { setTplOpen(false); setFmtOpen(false) })
 
-  useEffect(() => { setReviewed(readReviewed().includes(id)) }, [id])
+  useEffect(() => { setReviewed(readReviewed().includes(id)); setChoices(NO_CHOICES); setReviewOpen(false); setVersionsOpen(false); setPages(null); setBaseData(null) }, [id])
 
   useEffect(() => {
     let alive = true
+    // Opened again with an edit that is not stored yet: the screen shows the edit, not the older
+    // text, because the edit is still sent with the next change.
+    const before = saver.pending(id)
     api.get(`/resumes/${id}`).then(({ data: d }) => {
       if (!alive) return
-      setDoc(d); setData(d.json_data || EMPTY); setTemplate(d.template || ''); setFormat(d.page_format || 'letter'); setSavedAt(d.updated_at)
+      const now = { ...d, ...before, ...saver.pending(id) }
+      setDoc(d); setData(now.json_data || EMPTY); setTemplate(now.template || ''); setFormat(now.page_format || 'letter'); setSavedAt(d.updated_at)
+      dropUndo()
     }).catch((e) => {
       // A missing/deleted/malformed id lands on the shelf silently otherwise, indistinguishable from pressing "‹ Résumés".
       // This screen unmounts, so the message is handed to the shelf instead of pushed here.
@@ -227,6 +205,7 @@ export default function ResumeEditor() {
       navigate('/resumes')
     })
     return () => { alive = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, navigate])
 
   // The preview toolbar's pickers wait on this list so the Template trigger doesn't paint
@@ -249,11 +228,12 @@ export default function ResumeEditor() {
   const docIdRef = useRef(null)
   docIdRef.current = doc ? String(doc.id) : null
 
-  const changes = useMemo(() => (isCopy && baseData && data ? computeChanges(baseData, data) : []), [isCopy, baseData, data])
+  // A copy tailored from the Persona has no base to compare with, and still has questions to answer.
+  const changes = useMemo(() => (isCopy && data ? computeChanges(baseData, data) : []), [isCopy, baseData, data])
   const changedSections = useMemo(() => {
-    const s = new Set()
-    changes.forEach((c) => { if (c.key === 'summary') s.add('Summary'); else if (c.key.startsWith('exp')) s.add('Experience'); else if (c.key.startsWith('sk:')) s.add('Skills') })
-    return s
+    const said = {}
+    for (const c of changes) if (c.section && said[c.section] !== CHANGED) said[c.section] = c.kind === 'suggested' ? 'questions to answer' : CHANGED
+    return said
   }, [changes])
 
   // copy job context: score/delta, tracers, cover-letter existence
@@ -399,37 +379,39 @@ export default function ResumeEditor() {
   // something to score against; a copy with neither a job nor a saved description skips straight to the cover letter.
   const stage = useMemo(() => {
     if (!isCopy) return null
-    if (changes.length && !reviewed) return { label: `Review ${changes.length} change${changes.length === 1 ? '' : 's'}`, act: () => setReviewOpen(true) }
+    if (changes.length && !reviewed) return { label: reviewLabel(changes), act: () => setReviewOpen(true) }
     const scoreable = !!doc.job_id || !!freeformJd
     if (scoreable && scores.tailored == null) return { label: scoring ? 'Scoring…' : 'Score the result', act: () => runScore('full') }
     if (!coverExists) return { label: '✉ Write cover letter', act: goCover }
     if (!doc.job_id) return { label: 'Ready ✓', act: null, done: true }
     if (jobData?.status !== 'applied') return { label: 'Mark applied', act: markApplied }
     return { label: 'Applied ✓', act: null, done: true }
-  }, [isCopy, doc, freeformJd, changes.length, reviewed, scores.tailored, scoring, coverExists, jobData, runScore, markApplied]) // eslint-disable-line
+  }, [isCopy, doc, freeformJd, changes, reviewed, scores.tailored, scoring, coverExists, jobData, runScore, markApplied]) // eslint-disable-line
 
-  // debounced persist
-  // QA F7 / R6-01: the patch the timer still owes, so a switch can send it first
-  const pendingSave = useRef(null)
-  const sendSave = useCallback(async (patch) => {
-    try { await api.patch(`/resumes/${id}`, patch); setSavedAt(new Date().toISOString()) }
-    catch (e) { console.error(e); setSavedAt(null); pushToast({ kind: 'error', msg: `Save failed — your last edit is not stored. ${e.response?.data?.detail || e.message || ''}`.trim() }) }
-    setSaving(false)
-  }, [id])  // eslint-disable-line react-hooks/exhaustive-deps
+  // ── saving ──────────────────────────────────────────────────────────────────
+  // Edits are saved half a second after the last one (autosave.js). The row is the open document's,
+  // not the route's: while another résumé is loading, the one on screen is still the old one.
+  const failed = useRef(null)
+  failed.current = (e) => pushToast({ kind: 'error', msg: `Save failed — your last edit is not stored. ${e.response?.data?.detail || e.message || ''}`.trim(), action: 'Try again', onAction: () => { setSaving(true); saver.flush() } })
+  const [saver] = useState(() => createSaver({
+    send: (rid, patch) => api.patch(`/resumes/${rid}`, patch),
+    onChange: (ok) => { setSaving(false); setUnsaved(!ok); if (ok) setSavedAt(new Date().toISOString()) },
+    onError: (e) => { console.error(e); failed.current(e) },
+  }))
   const persist = useCallback((patch) => {
+    if (!docIdRef.current) return
     setSaving(true)
-    clearTimeout(saveTimer.current)
-    pendingSave.current = patch
-    saveTimer.current = setTimeout(() => { pendingSave.current = null; sendSave(patch) }, 500)
-  }, [sendSave])
-  // Sends the patch the timer still owes now (a switch, a download); undefined when none.
-  const flushSave = useCallback(() => {
-    const patch = pendingSave.current
-    if (!patch) return undefined
-    clearTimeout(saveTimer.current); pendingSave.current = null
-    return sendSave(patch)
-  }, [sendSave])
+    saver.save(docIdRef.current, patch)
+  }, [saver])
+  const flushSave = saver.flush
   useFlushBeforeSwitch(flushSave)
+  useEffect(() => {
+    // Closing the tab hands the edit to the browser. One too large for that needs the page: the
+    // browser then asks whether to leave, and staying lets the save finish.
+    const onLeave = (e) => { if (!saver.unload((rid) => `/resumes/${rid}`)) { saver.flush(); e.preventDefault(); e.returnValue = '' } }
+    window.addEventListener('beforeunload', onLeave)
+    return () => { window.removeEventListener('beforeunload', onLeave); saver.flush() }
+  }, [saver])
   const onData = useCallback((next) => { setData(next); persist({ json_data: next }) }, [persist])
   const pickTemplate = (t) => { setTemplate(t); setTplOpen(false); persist({ template: t }) }
   const pickFormat = (f) => { setFormat(f); setFmtOpen(false); persist({ page_format: f }) }
@@ -438,9 +420,13 @@ export default function ResumeEditor() {
   // next so overlapping edits don't hammer /pdf or race the tracer-link writer)
   const pdfAbort = useRef(null)
   useEffect(() => {
-    if (!doc) return
+    if (!doc) return undefined
+    let stale = false
     clearTimeout(pdfTimer.current)
     pdfTimer.current = setTimeout(async () => {
+      // the PDF is made from the stored résumé, so the edit has to be there first
+      await saver.settle()
+      if (stale) return   // edited again meanwhile: that edit draws its own preview
       if (pdfAbort.current) pdfAbort.current.abort()
       const ac = new AbortController(); pdfAbort.current = ac
       try {
@@ -448,42 +434,45 @@ export default function ResumeEditor() {
         const url = URL.createObjectURL(new Blob([r.data], { type: __DEMO__ ? 'text/html' : 'application/pdf' }))
         setPdfUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return url })
         setPdfErr(false)
+        const count = parseInt(r.headers?.['x-page-count'], 10), fill = parseInt(r.headers?.['x-last-page-fill'], 10)
+        setPages(count > 0 ? { count, fill: Number.isFinite(fill) ? fill : null } : null)
       } catch (e) {
         if (e.code === 'ERR_CANCELED' || e.name === 'CanceledError') return
         // Clears the preview on failure instead of leaving a stale PDF that looks current.
         console.error('pdf', e)
         setPdfUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return null })
-        setPdfErr(true)
+        setPdfErr(true); setPages(null)
       }
     }, 800)
-    return () => clearTimeout(pdfTimer.current)
+    return () => { stale = true; clearTimeout(pdfTimer.current) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, template, format, doc, id, pdfNonce])
   useEffect(() => () => { if (pdfUrl) URL.revokeObjectURL(pdfUrl) }, [pdfUrl])
 
-  // apply the decline-based review: declined modified/added → revert to base; kept
-  // suggested bullets → append; then clear all suggested_bullets. One save.
-  const applyReview = useCallback((declined) => {
-    const d = JSON.parse(JSON.stringify(data || EMPTY))
-    changes.forEach((c) => {
-      const off = !!declined[c.key]
-      if (c.kind === 'modified' && off) {
-        const keys = c.path.split('.'); let o = d
-        for (let i = 0; i < keys.length - 1; i++) o = o?.[keys[i]]
-        if (o) o[keys[keys.length - 1]] = c.baseText
-      } else if (c.kind === 'added' && off) {
-        // remove the added copy bullet (match by text within its experience)
-        d.experience?.forEach((e) => { if (e.bullets) e.bullets = e.bullets.filter((b) => b !== c.text) })
-      } else if (c.kind === 'suggested' && !off) {
-        const e = d.experience?.[c.expIdx]; if (e) { e.bullets = e.bullets || []; e.bullets.push(c.text) }
-      }
-    })
-    ;(d.experience || []).forEach((e) => { delete e.suggested_bullets })
-    onData(d)
-    setReviewOpen(false)
-    markReviewed(id); setReviewed(true)   // the diff survives; the acknowledgement is what advances the stage
-    pushToast({ kind: 'success', msg: 'Review applied — declined changes restored to base.' })
-  }, [changes, data, id, onData, pushToast])
+  // Ends the review with one save, which also keeps the copy as it was under Earlier versions.
+  const finishReview = useCallback(async () => {
+    const rid = docIdRef.current
+    setApplying(true)
+    await flushSave()   // the version kept is the stored text, so the last edit has to be stored first
+    if (docIdRef.current !== rid) { setApplying(false); return }
+    const next = applyReview(baseData, data || EMPTY, choices)
+    setData(next); dropUndo()
+    saver.save(rid, { json_data: next, snapshot: true, reason: 'review' })
+    const ok = await flushSave()
+    setApplying(false)
+    if (docIdRef.current !== rid) return
+    setReviewOpen(false); setChoices(NO_CHOICES)
+    markReviewed(rid); setReviewed(true)   // the diff survives; the acknowledgement is what advances the stage
+    if (ok) pushToast({ kind: 'success', msg: 'Review finished. The copy as it was is under Earlier versions.' })
+  }, [baseData, data, choices, saver, flushSave, pushToast, dropUndo])
+  const beforeVersions = () => { dropUndo(); return flushSave() }
+  const restored = (r) => {
+    saver.forget(String(r.id)); setUnsaved(false)   // what was put back replaces any edit not sent yet
+    setDoc(r); setData(r.json_data || EMPTY); setTemplate(r.template || ''); setFormat(r.page_format || 'letter'); setSavedAt(r.updated_at)
+    forgetReviewed(String(r.id)); setReviewed(false); setChoices(NO_CHOICES)
+    setVersionsOpen(false)
+    pushToast({ kind: 'success', msg: 'The earlier version is back. The one it replaced is under Earlier versions.' })
+  }
 
   // ── json_data mutation (mirrors v1 ResumeContentEditor) ────────────────────
   useTitle(doc?.name)
@@ -510,9 +499,10 @@ export default function ResumeEditor() {
     )
   }
 
-  const counts = sectionCounts(data)
-  const sectionNames = resumeSectionNames(doc)
-  const tplLabel = templates.find((t) => t.id === template)?.name || template || 'Template'
+  const settings = resumeSectionNames(doc).includes('Settings')
+  const picked = templates.find((t) => t.id === template)
+  const tplLabel = picked?.name || template || 'Template'
+  const fixedOrder = picked?.supports_sections === false && hasOwnLayout(data)
 
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
@@ -523,7 +513,10 @@ export default function ResumeEditor() {
         {/* ui: keep — Tag-role uppercase badge (bg + r99, not a Label); case/tracking read --label-case/--label-tracking-scale so an alt skin can turn both off */}
         <span style={{ fontSize: 9.5, letterSpacing: 'calc(.08em * var(--label-tracking-scale))', textTransform: 'var(--label-case)', padding: '2px 7px', borderRadius: 'var(--radius-control)', background: isCopy ? 'var(--ai-soft)' : 'var(--surface-2)', color: isCopy ? 'var(--ai)' : 'var(--muted)' }}>{isCopy ? 'tailored' : 'base'}</span>
         <ResumeName name={doc.name} editing={renaming} onEdit={() => setRenaming(true)} onDone={rename} />
-        <Helper style={{ marginLeft: 'auto' }}>{saving ? 'Saving…' : savedAt ? `saved ${timeAgo(savedAt)} · autosaves` : 'autosaves'}</Helper>
+        <Helper style={{ marginLeft: 'auto', whiteSpace: 'nowrap', ...(unsaved && !saving ? { color: 'var(--bad)' } : null) }}>
+          {saving ? 'Saving…' : unsaved ? <>Last edit not saved · <Link className="v2-tight" onClick={() => { setSaving(true); saver.flush() }}>Try again</Link></>
+            : savedAt ? `saved ${timeAgo(savedAt)} · autosaves` : 'autosaves'}
+        </Helper>
       </HeaderRow>
 
       {/* sub-band: base vs copy */}
@@ -563,7 +556,7 @@ export default function ResumeEditor() {
               {!ctxReady ? NBSP : <>
               {jobErr ? 'Couldn’t load the linked job.'
                 : jobless && !freeformJd ? 'No job or description linked, so this copy can’t be scored.'
-                  : (changes.length && !reviewed ? `${changes.length} reviewable change${changes.length === 1 ? '' : 's'}` : scores.tailored == null ? 'not scored yet' : 'ready')}
+                  : (changes.length && !reviewed ? `to review: ${reviewSummary(changes)}` : scores.tailored == null ? 'not scored yet' : 'ready')}
               {tracers.length > 0 && <> · tracked links: {tracers.map((t) => `${t.source_label} ${t.clicks}`).join(' · ')}</>}
               </>}
             </Helper>
@@ -585,7 +578,8 @@ export default function ResumeEditor() {
                   <MenuItem icon="✦" hint="adds a copy" onClick={() => { setHeadMenu(false); setTailorOpen(true) }}>Re-tailor…</MenuItem>
                   <MenuItem icon="◎" hint="score only" onClick={() => runScore('light')}>Score again · light</MenuItem>
                   <MenuItem icon="◎" hint="with report" onClick={() => runScore('full')}>Score again · full</MenuItem>
-                  {changes.length > 0 && <MenuItem icon="≋" hint={`${changes.length} to review`} onClick={() => { setHeadMenu(false); setReviewOpen(true) }}>Review changes</MenuItem>}
+                  {changes.length > 0 && <MenuItem icon="≋" hint={`${changes.length}`} onClick={() => { setHeadMenu(false); setReviewOpen(true) }}>Review changes</MenuItem>}
+                  <MenuItem icon="↺" onClick={() => { setHeadMenu(false); setVersionsOpen(true) }}>Earlier versions…</MenuItem>
                   <MenuItem icon="✎" onClick={startRename}>Rename</MenuItem>
                   <Rule style={{ margin: '4px 8px' }} />
                   <MenuHead>Job</MenuHead>
@@ -621,6 +615,7 @@ export default function ResumeEditor() {
                 <Menu ariaLabel="Résumé actions" style={{ position: 'absolute', top: '100%', right: 0, marginTop: 5, zIndex: 45, width: 244 }}>
                   <MenuHead>This base</MenuHead>
                   <MenuItem icon="✦" hint="adds a copy" onClick={() => { setHeadMenu(false); setTailorOpen(true) }}>Tailor for a job…</MenuItem>
+                  <MenuItem icon="↺" onClick={() => { setHeadMenu(false); setVersionsOpen(true) }}>Earlier versions…</MenuItem>
                   <MenuItem icon="✎" onClick={startRename}>Rename</MenuItem>
                   <MenuItem danger icon="✕" onClick={deleteResume}>Delete résumé</MenuItem>
                 </Menu>
@@ -634,13 +629,18 @@ export default function ResumeEditor() {
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
         {/* left: sections */}
         <section className="v2-scroll" style={{ flex: '0 0 47%', borderRight: '1px solid var(--line)', overflow: 'auto', padding: '14px 20px 24px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {sectionNames.map((name) => (
-            <SectionShell key={name} name={name} count={counts[name]} open={open.has(name)} onToggle={() => toggle(name)}
-              meta={changedSections.has(name) ? <span title="Contains unreviewed tailoring changes" style={{ marginLeft: 'auto', fontSize: 10, color: 'var(--warn)' }}>● changed by tailoring</span> : null}>
-              <SectionEditor name={name} data={data} setField={setField} mutate={mutate} baseData={baseData} onError={(msg) => pushToast({ kind: 'error', msg })}
-                onRemoved={(msg, undo) => pushToast({ kind: 'undo', msg, action: 'Undo', onAction: undo })} />
-            </SectionShell>
-          ))}
+          <SectionList data={data} mutate={mutate} setField={setField} baseData={baseData} open={open} onToggle={toggle}
+            changed={changedSections} hiddenNote={HIDDEN_NOTE} askConfirm={setConfirm}
+            onError={(msg) => pushToast({ kind: 'error', msg })}
+            onRemoved={(msg, undo) => pushToast({ kind: 'undo', msg, action: 'Undo', onAction: undo })}>
+            {settings && (
+              <div style={{ marginTop: 10 }}>
+                <SectionShell name="Settings" open={open.has('Settings')} onToggle={() => toggle('Settings')}>
+                  <SectionEditor name="Settings" data={data} setField={setField} />
+                </SectionShell>
+              </div>
+            )}
+          </SectionList>
         </section>
 
         {/* right: PDF preview */}
@@ -670,8 +670,18 @@ export default function ResumeEditor() {
                   </Menu>
               )}
             </div>}
+            {/* always there, so that the count is announced when it changes */}
+            <span role="status" style={{ minWidth: 0 }}>
+              {pages && <Helper style={pages.count > 1 ? { color: 'var(--warn)' } : undefined}>{pageNote(pages)}</Helper>}
+            </span>
             <DownloadMenu id={id} template={template} format={format} beforeDownload={flushSave} onError={(msg) => pushToast({ kind: 'error', msg })} />
           </HeaderRow>
+          {(fixedOrder || unsaved) && (
+            <Notice style={{ margin: '10px 20px' }}>
+              {unsaved && <Helper>The preview does not show your last edit, because it is not saved.</Helper>}
+              {fixedOrder && <Helper>{tplLabel} prints its own sections in its own order. Your order, section names and added sections do not print with it. Hidden sections are still left out. Pick another template to print them.</Helper>}
+            </Notice>
+          )}
           <Surface radius="none" style={{ flex: 1, minHeight: 0, position: 'relative' }}>
             {pdfUrl && <iframe title="pdf" src={`${pdfUrl}#view=FitH`} style={{ width: '100%', height: '100%', border: 'none' }} />}
             {pdfErr && !pdfUrl && (
@@ -687,7 +697,8 @@ export default function ResumeEditor() {
       {tailorOpen && (isCopy
         ? <RetailorModal doc={doc} job={jobData} chain={tailorChain} onClose={() => setTailorOpen(false)} onRun={runRetailor} pushToast={pushToast} />
         : <TailorModal doc={doc} chain={tailorChain} onClose={() => setTailorOpen(false)} onRun={runTailor} pushToast={pushToast} />)}
-      {reviewOpen && <ReviewModal changes={changes} onClose={() => setReviewOpen(false)} onApply={applyReview} />}
+      {reviewOpen && <ReviewModal changes={changes} choices={choices} onChoices={setChoices} busy={applying} onClose={() => setReviewOpen(false)} onApply={finishReview} />}
+      {versionsOpen && <VersionsModal id={id} templates={templates} beforeAction={beforeVersions} onRestored={restored} onClose={() => setVersionsOpen(false)} />}
       {confirm && <ConfirmDialog {...confirm} onCancel={() => setConfirm(null)} />}
 
       <ToastStack toasts={toasts} onClose={dismissToast} />
@@ -695,7 +706,12 @@ export default function ResumeEditor() {
   )
 }
 
-// ── Download (PDF / Word) ────────────────────────────────────────────────────
+// "1 page", "Runs onto page 2 (18% of it)", "3 pages, the last 40% full".
+const pageNote = ({ count, fill }) => (count === 1 ? '1 page'
+  : count === 2 ? `Runs onto page 2${fill == null ? '' : ` (${fill}% of it)`}`
+    : `${count} pages${fill == null ? '' : `, the last ${fill}% full`}`)
+
+// ── Download (PDF / Word / JSON) ────────────────────────────────────────────────────
 // The preview toolbar's Download button and its menu; the Word export is based on work by
 // @mrAlishah. Each choice goes through axios and saves the blob, like the cover-letter
 // download, so the X-API-Key header travels and a failed export is an error toast rather
@@ -709,9 +725,12 @@ export function DownloadMenu({ id, template, format, onError, beforeDownload }) 
   const download = async (kind) => {
     setOpen(false); setBusy(true)
     try {
-      await beforeDownload?.()
-      const r = await api.get(`/resumes/${id}/${kind}`, { responseType: 'blob', params: { template, format } })
-      track('resume_exported', { format: kind, template })
+      if ((await beforeDownload?.()) === false) { onError?.('Nothing was downloaded, because your last edit is not saved yet.'); return }
+      const backup = kind === 'json'
+      const r = backup
+        ? await api.get('/resumes/export', { responseType: 'blob', params: { ids: id, versions: true } })
+        : await api.get(`/resumes/${id}/${kind}`, { responseType: 'blob', params: { template, format } })
+      if (!backup) track('resume_exported', { format: kind, template })
       if (__DEMO__ && kind === 'pdf') {   // the demo prints the rendered template through the browser
         const { printHtml, blobText } = await loadDemo('pdf.js')
         await printHtml(await blobText(r.data)); return
@@ -724,7 +743,7 @@ export function DownloadMenu({ id, template, format, onError, beforeDownload }) 
     } catch (e) {
       console.error(e)
       const reason = await downloadErrorReason(e)
-      onError?.((kind === 'docx' ? 'Could not download the Word document' : 'Could not download the PDF') + (reason ? ` — ${reason}` : '.'))
+      onError?.(({ docx: 'Could not download the Word document', json: 'Could not download the backup' }[kind] || 'Could not download the PDF') + (reason ? ` — ${reason}` : '.'))
     } finally { setBusy(false) }
   }
   // Overrides keep the toolbar's own 29px height and 12px label.
@@ -734,9 +753,10 @@ export function DownloadMenu({ id, template, format, onError, beforeDownload }) 
         style={{ minWidth: 0, height: 29, gap: 6, fontSize: 12 }}>↓ Download</Button>
       {open && (
         <Menu ariaLabel="Download résumé" onDismiss={() => setOpen(false)}
-          style={{ position: 'absolute', top: '100%', right: 0, marginTop: 5, zIndex: 45, width: 168 }}>
+          style={{ position: 'absolute', top: '100%', right: 0, marginTop: 5, zIndex: 45, width: 178 }}>
           <MenuItem hint=".pdf" hintMono onClick={() => download('pdf')}>PDF</MenuItem>
           <MenuItem hint=".docx" hintMono onClick={() => download('docx')}>Word</MenuItem>
+          <MenuItem hint=".json" hintMono title="Everything in this résumé with its earlier versions. Résumés › New résumé reads it back." onClick={() => download('json')}>JSON backup</MenuItem>
         </Menu>
       )}
     </div>
@@ -804,6 +824,7 @@ function RetailorModal({ doc, job, chain, onClose, onRun, pushToast }) {
         ))}
         {options.length === 0 && <Band interactive={false} style={{ padding: 12 }}><Helper>No base résumés yet.</Helper></Band>}
       </div>
+      {mode === 'tailor' && <PromptWarning persona={String(baseId) === 'persona'} />}
       {mode === 'tailor' && <TailorNotes value={notes} onChange={setNotes} />}
     </ChoiceModal>
   )
@@ -814,6 +835,23 @@ function RetailorModal({ doc, job, chain, onClose, onRun, pushToast }) {
 const chainNote = (chain) => (chain
   ? `Also scores the copy afterwards at ${chain} depth · 1 more LLM call · change under Settings › AI`
   : 'Scoring after tailoring is off')
+
+// A tailoring prompt the user wrote, or one kept from an older release, may still ask for made-up
+// facts. It is theirs, so it is not changed; what is said here is what to expect and where to fix it.
+function PromptWarning({ persona }) {
+  const [prompts, setPrompts] = useState([])
+  useEffect(() => {
+    api.get('/resumes/tailor-prompt-status').then(({ data }) => setPrompts(data?.prompts || [])).catch(() => { /* silent: a hint only */ })
+  }, [])
+  if (!prompts.find((p) => p.key === (persona ? 'persona_tailor_prompt' : 'cv_tailor_prompt'))?.invites_invention) return null
+  return (
+    <Notice>
+      <Helper style={{ textWrap: 'pretty' }}>
+        Your tailoring prompt still asks the AI to make up facts. Numbers and skills your résumé does not show are left out, but read the changes closely. To stop it, reset the prompt in Settings.
+      </Helper>
+    </Notice>
+  )
+}
 
 // ── tailor modal (job picker + freeform + persona) ───────────────────────────
 function TailorModal({ doc, chain, onClose, onRun, pushToast }) {
@@ -887,71 +925,8 @@ function TailorModal({ doc, chain, onClose, onRun, pushToast }) {
           placeholder="Paste a job description. The copy will not be linked to a job in the Feed." ariaLabel="Freeform job description"
           style={{ borderStyle: 'dashed' }} />
       </div>
+      <PromptWarning persona={personaBase} />
       <TailorNotes value={notes} onChange={setNotes} />
     </ChoiceModal>
-  )
-}
-
-// ── review modal (decline-based) ─────────────────────────────────────────────
-function ReviewModal({ changes, onClose, onApply }) {
-  const [declined, setDeclined] = useState({})
-  const n = Object.values(declined).filter(Boolean).length
-  // A modified summary/bullet is already in json_data (and the PDF) once the tailor finishes;
-  // a *suggested* bullet lives in experience[].suggested_bullets and only reaches json_data when this modal is confirmed (applyReview).
-  const nSuggested = changes.filter((c) => c.kind === 'suggested').length
-  const nApplied = changes.length - nSuggested
-  const liveApplied = changes.filter((c) => c.kind !== 'suggested' && !declined[c.key]).length
-  const liveSuggested = changes.filter((c) => c.kind === 'suggested' && !declined[c.key]).length
-  return (
-    <ModalPanel width="min(920px, 94vw)" title={nSuggested ? 'Tailoring changes' : 'Tailoring changes — already applied'} onClose={onClose} zIndex={60} style={{ height: 'min(760px, 90vh)', overflow: 'hidden' }}>
-        <HeaderRow align="center" style={{ gap: 10 }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <Heading className="v2-dialogtitle">{nSuggested ? 'Tailoring changes' : 'Tailoring changes — already applied'}</Heading>
-            <Helper>
-              {nSuggested
-                ? `${nApplied ? 'Applied changes are already in the document — decline any and the base text comes back. ' : ''}Suggested bullets are not in it yet: they are added when you finish reviewing.`
-                : "These changes were applied automatically. Decline any you don't want to restore the base text."}
-            </Helper>
-          </div>
-          <IconButton onClick={onClose} title="Close" style={{ marginLeft: 'auto' }}>✕</IconButton>
-        </HeaderRow>
-        <div className="v2-scroll" style={{ flex: 1, overflow: 'auto', padding: '15px 22px', display: 'flex', flexDirection: 'column', gap: 11, minHeight: 0 }}>
-          {changes.length === 0 && <div style={{ padding: 20, fontSize: 12.5, color: 'var(--muted)' }}>No tailoring changes to review.</div>}
-          {changes.map((c) => {
-            const off = !!declined[c.key]
-            const pending = c.kind === 'suggested'   // not in json_data yet
-            const live = !off
-            const added = c.kind === 'modified' ? (off ? c.removed : c.added) : c.added
-            const removed = c.kind === 'modified' ? (off ? c.added : c.removed) : ''
-            return (
-              <div key={c.key} style={{ border: `1px solid ${!live ? 'var(--line)' : pending ? 'var(--warn-line)' : 'var(--change-soft)'}`, borderRadius: 'var(--radius-card)', padding: '11px 13px', display: 'flex', flexDirection: 'column', gap: 7, background: !live ? 'var(--bg)' : pending ? 'var(--warn-soft)' : 'var(--change-bg)', boxShadow: live && !pending ? 'var(--change-edge)' : undefined }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <Label>{c.where}</Label>
-                  {/* ui: keep — state badge; dashed --warn-line edge marks a suggestion, not a dashed add-line */}
-                  <span title={pending ? 'Suggested — not in the document or the PDF yet; added when you finish reviewing' : off ? 'Declined — the base text is restored' : 'Already in the document and in the PDF'}
-                    style={{ fontSize: 10, lineHeight: '16px', letterSpacing: '.08em', textTransform: 'uppercase', padding: '1px 7px', borderRadius: 'var(--radius-control)', background: !live ? 'var(--surface-2)' : pending ? 'var(--surface)' : 'var(--accent-soft)', border: `1px ${live && pending ? 'dashed var(--warn-line)' : 'solid transparent'}`, color: !live ? 'var(--muted)' : pending ? 'var(--warn)' : 'var(--accent)', cursor: 'help' }}>{!live ? (pending ? 'dropped' : 'declined') : pending ? 'suggested' : 'applied'}</span>
-                  {live && pending && <Helper size="xs">added when you finish reviewing</Helper>}
-                  {/* ui: keep — border+ink swing --accent/--warn with the change's state; Pill has no tinted variant */}
-                  <div onClick={() => setDeclined((p) => ({ ...p, [c.key]: !p[c.key] }))} style={{ marginLeft: 'auto', height: 24, padding: '0 12px', borderRadius: 'var(--radius-control)', border: `1px solid ${off ? 'var(--accent)' : 'var(--warn)'}`, color: off ? 'var(--accent)' : 'var(--warn)', fontSize: 11, fontWeight: 500, display: 'flex', alignItems: 'center', cursor: 'pointer' }}>{pending ? (off ? 'Keep it' : 'Drop ↩') : (off ? 'Restore change' : 'Decline ↩')}</div>
-                </div>
-                <span style={{ fontSize: 12.5, lineHeight: '20px', color: 'var(--text-2)' }}>
-                  {c.before}
-                  {removed && <span style={{ background: 'var(--bad-soft)', textDecoration: 'line-through', opacity: 0.75, borderRadius: 'var(--radius-mark)', padding: '0 3px' }}>{removed}</span>}
-                  {/* ui: keep — inline diff highlight on a run of text (r3), not a band */}
-                  {added && <span style={{ background: !live ? 'var(--surface-2)' : pending ? 'var(--surface)' : 'var(--change-soft)', border: `1px ${live && pending ? 'dashed var(--warn-line)' : 'solid transparent'}`, borderRadius: 'var(--radius-mark)', padding: '0 3px' }}>{added}</span>}
-                  {c.after}
-                </span>
-              </div>
-            )
-          })}
-        </div>
-        <FooterRow bg="recessed">
-          {/* the count line separates what is already in the document from what's only proposed */}
-          <Helper>{nSuggested
-            ? `${liveApplied} applied · ${liveSuggested} suggested — added on Done reviewing${nApplied - liveApplied ? ` · ${nApplied - liveApplied} declined` : ''}`
-            : n ? `${n} declined and restored to the base text · the other changes are kept` : `All ${changes.length} change${changes.length === 1 ? '' : 's'} applied · decline one to restore its base text`}</Helper>
-          <Button size="sm" onClick={() => onApply(declined)} style={{ marginLeft: 'auto' }}>Done reviewing</Button>
-        </FooterRow>
-    </ModalPanel>
   )
 }

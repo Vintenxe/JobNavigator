@@ -130,4 +130,4 @@ def test_mark_booted_then_second_boot_takes_no_backup(engine):
     assert decide(state, "3.0").backup is False
     ub.mark_booted(engine, "3.1")      # update, not a second row
     with engine.connect() as c:
-        assert c.execute(text("SELECT count(*), max(value) FROM app_meta")).one() == (1, "3.1")
+        assert c.execute(text("SELECT count(*), max(value) FROM app_meta WHERE key = 'app_version'")).one() == (1, "3.1")

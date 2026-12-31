@@ -216,7 +216,7 @@ def make_content_hash(company: str, title: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def mark_ignored(job) -> None:
+def mark_ignored(job, reason: str | None = None) -> None:
     """Turn a Job about to be stored into an "ignored" row: one the filters dropped, kept only
     so its external_id stays in the dedup set and its page is not read again.
 
@@ -225,4 +225,6 @@ def mark_ignored(job) -> None:
     ignored row would refuse the user's own save of the same company + title from another URL
     because one search's filters dropped it once. Scrapers dedup on external_id only."""
     job.status = "ignored"
+    # filter | body | copy | country (Job.ignored_reason); only "filter" may be undone (sightings.py)
+    job.ignored_reason = reason
     job.content_hash = None

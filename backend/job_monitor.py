@@ -5,13 +5,14 @@ import logging
 import re
 import uuid
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 
 from backend.accounts.context import current_account, owner_account_id, owner_context, owner_unlocked
 from backend.models.db import SessionLocal, JobRun
 from backend.accounts.settings import get_setting
+from backend.redact import scrub
 
 logger = logging.getLogger("jobnavigator.monitor")
 
@@ -174,6 +175,10 @@ class RunningJob:
     # created (`note_run_created`). The JobRun row carries the same.
     error: Optional[str] = None
     created: Optional[dict] = None
+    # The automatic scoring passes of this run under `scoring_max_jobs_per_pass`, per (account,
+    # job status): how many jobs they scored, and the ids of the jobs left for the next pass.
+    auto_scored: dict = field(default_factory=dict)
+    scoring_waiting: dict = field(default_factory=dict)
 
 
 # Keyed by dedup key (e.g. "scrape_all" or "company_scrape:<uuid>"); a member's runs
@@ -300,11 +305,12 @@ _DRIVER_PREFIX_RE = re.compile(r"^\((?:\w+\.)+(\w+)\)\s*")
 
 
 def sanitize_run_error(error: Optional[str]) -> Optional[str]:
-    """Return the message of a run error without the SQL, the parameters or the driver module path."""
+    """Return the message of a run error without the SQL, the parameters, the driver module path
+    or any credential in it (a login in an address, a key a provider repeats)."""
     if error is None:
         return None
     text = str(error).split(_SQL_BLOCK, 1)[0].strip()
-    text = _DRIVER_PREFIX_RE.sub(r"\1: ", text)
+    text = scrub(_DRIVER_PREFIX_RE.sub(r"\1: ", text))
     if len(text) > MAX_RUN_ERROR_CHARS:
         text = text[:MAX_RUN_ERROR_CHARS].rstrip() + "..."
     return text or None
@@ -350,9 +356,29 @@ _current_run: contextvars.ContextVar[Optional["RunningJob"]] = contextvars.Conte
 )
 
 
+def current_run() -> Optional["RunningJob"]:
+    return _current_run.get()
+
+
 def current_run_id() -> Optional[str]:
     run = _current_run.get()
     return str(run.run_id) if run else None
+
+
+def _waiting_counts(run: "RunningJob") -> Optional[dict]:
+    """{account id: jobs the scoring limit left for the next pass}, or None when it left none."""
+    left: dict = {}
+    for (account, _status), ids in run.scoring_waiting.items():
+        left.setdefault(str(account), set()).update(ids)
+    return {account: len(ids) for account, ids in left.items() if ids} or None
+
+
+def with_waiting(summary: Optional[str], n: int) -> Optional[str]:
+    """A run's summary line with how many jobs wait for the next scoring pass."""
+    if not n:
+        return summary
+    waits = f"{n} job{'' if n == 1 else 's'} wait{'s' if n == 1 else ''} for the next scoring pass"
+    return f"{summary} - {waits}" if summary else waits
 
 
 def save_run_meta(meta: dict) -> None:
@@ -612,7 +638,7 @@ async def _gated(limiter: Optional["TaskLimiter"], running_job: "RunningJob"):
 
 
 def _finish_job_run(run_id: uuid.UUID, status: str, result_summary: Optional[str], error: Optional[str],
-                    created: Optional[dict] = None) -> None:
+                    created: Optional[dict] = None, waiting: Optional[dict] = None) -> None:
     db = SessionLocal()
     try:
         # By its own (random, unique) id: an install-wide run belongs to the owner even
@@ -626,10 +652,12 @@ def _finish_job_run(run_id: uuid.UUID, status: str, result_summary: Optional[str
             # SQLite (tests) hands back naive datetimes; treat them as UTC
             started = run.started_at if run.started_at.tzinfo else run.started_at.replace(tzinfo=timezone.utc)
             run.duration_seconds = round((now - started).total_seconds(), 1)
-            run.result_summary = result_summary
+            run.result_summary = scrub(with_waiting(result_summary, sum((waiting or {}).values())))
             run.error = sanitize_run_error(error)
             if created:
                 run.meta = {**(run.meta or {}), "created": created}
+            if waiting:      # per account: a member's view of a scheduled run names its own only
+                run.meta = {**(run.meta or {}), "scoring_waiting": waiting}
             db.commit()
     finally:
         db.close()
@@ -712,6 +740,7 @@ async def _tracked_run(job_type, trigger, scope_key, meta, target_job_id, compan
     # The scheduled scrape takes the scrape gate too, so it waits for a manual scrape
     # instead of running beside it; other scheduler jobs are not gated here.
     limiter = limiter_for_job_type(job_type) if job_type in SCRAPE_JOB_TYPES else None
+    outer = _current_run.get()
 
     try:
         _run_failure.set(None)
@@ -721,12 +750,13 @@ async def _tracked_run(job_type, trigger, scope_key, meta, target_job_id, compan
             yield running_job
         reason = _take_run_failure()
         _finish_job_run(run_id, "failed" if reason else "completed",
-                        running_job.summary, reason, _take_run_created())
+                        running_job.summary, reason, _take_run_created(), _waiting_counts(running_job))
     except Exception as e:
         _finish_job_run(run_id, "failed", None, str(e))
         raise
     finally:
         _running.pop(key, None)
+        _current_run.set(outer)      # what the task does next is not part of this run
 
 
 # ── Background launcher for manual triggers ────────────────────────────────
@@ -797,9 +827,9 @@ def launch_background(
             running_job.error = sanitize_run_error(reason)
             running_job.created = _take_run_created()
             _finish_job_run(run_id, "failed" if reason else "completed", summary, reason,
-                            running_job.created)
+                            running_job.created, _waiting_counts(running_job))
         except Exception as e:
-            logger.error(f"Background job {job_type} failed: {e}")
+            logger.error(f"Background job {job_type} failed: {scrub(e)}")
             running_job.error = sanitize_run_error(str(e)) or "The run failed"
             _finish_job_run(run_id, "failed", None, str(e))
         finally:

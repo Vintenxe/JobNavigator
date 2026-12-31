@@ -78,6 +78,18 @@ You can have several base résumés (say, one for data roles, one for management
 
 **Persona** is the single profile behind autofill, cover letters and tailoring: contact details, work authorization, compensation, preferences, the résumé text and a Q&A bank of stock answers ("Why do you want to work here?", "Salary expectations"). Open **Persona**, use the import at the top to fill it from the base résumé you just made, then complete work authorization and the Q&A bank by hand. It autosaves.
 
+### Sections of a résumé
+
+In the résumé editor, drag a section or use its ▲▼ buttons to change the order, **Hide** it, rename it, or **Add section** for certifications, clearances or anything else (text, bullet lists, or entries with a date and a place). Every built-in template, the PDF and the Word file follow the order; a template of your own needs a small change first, and the editor says so. A hidden section is left out of the preview, downloads, scoring, tailoring, letters and autofill. **Reset order** keeps the content.
+
+Tailoring works on a copy. Company, title, dates, education and credentials do not change, and a number, credential or skill that your résumé does not support is put back and listed in the review. Suggested bullets are questions: answering one adds *your* text, and nothing is added on its own. If Settings shows that your tailoring prompt still invites made-up bullets (an old default), you can review and reset it there.
+
+**Download › JSON backup** saves a résumé with its order, added sections and versions; **New résumé › Import a backup** shows what a file holds before it adds anything. **⋯ › Earlier versions** puts an earlier state back.
+
+### Scoring profile
+
+**Persona › Scoring profile** holds what a résumé does not say: clearance and its status, certifications you have earned or are working on, the lowest pay you would take, employment types, relocation, goals. It is empty until you fill it in, and "Not said" is not read as "no". It is sent to your AI provider with the résumé when a job is scored; clearance and work authorization only when the posting asks about them. Contact details, demographics and saved answers are never sent for scoring. Settings › Scoring turns it off.
+
 ## 3. Companies: career pages
 
 **Companies** is your target list. Nothing creates companies for you; you add them (or apply to a job, which creates its company).
@@ -95,16 +107,22 @@ Turn the company on and press its run button once. The result shows on the row (
 
 **Searches** discovers jobs outside your dedicated company list. **New search**, choose a mode:
 
-- **Keyword (JobSpy)**: LinkedIn, Indeed, ZipRecruiter and Google in one go. Search term, location, hours old, results wanted, remote, job type. Results are not deduplicated across boards as tightly as the ATS scrapers, so start with a modest results count.
+- **Keyword (JobSpy)**: LinkedIn, Indeed, ZipRecruiter and Google in one go. Location, hours old, results per term, remote, job types, and one search term or several:
+  - Type a term and press Enter or comma, or paste a list. Each term is searched on its own; `"network engineer, senior"` in double quotes keeps its comma. A term can be switched off without deleting it. A search saved before this release keeps its text as one term, commas and all, until you press **Split into N terms**.
+  - Every term is asked on every board, once per job type where the board can filter by type, so terms multiply requests. The editor shows the number of requests before you save. **New jobs per run** limits how many new jobs one run adds; what is over the limit comes with the next run.
+  - LinkedIn does not filter by job type and Google only reads it as words, so the type of their results is unverified. A contract filter does not say whether a job is W-2, how many hours it is or whether it has benefits.
+  - A board that answers "too many requests" or refuses is left alone for a while (an hour, then longer; six hours after a 403), for every search of the install. The card says until when. The other boards are still searched.
+  - A posting that several terms or boards return is one job, scored once; **Found by** in its details names them all. The editor's **Last run by term** shows what each term and board gave.
 - **Levels.fyi**, **Jobright.ai**, **freehire.me**, **CaribbeanJobs.com**: paste a URL from the site with your filters applied. CaribbeanJobs.com answers many networks with a Cloudflare challenge that the scraper does not pass; from such a network its runs and Tests fail and say so. Read the terms note in its editor and `LEGAL_DISCLAIMER.md` first.
 - **TrulyRemoteWork.com**: reads the board's full corpus of worldwide-remote roles. Every listing is remote with no location restriction, so it needs no term or URL — narrow it with the title filters and Company include / exclude. **New jobs per run** caps how many new jobs' pages one run opens; the first runs work through the board in steps of that size. The board asks that its content not be used for training; see `LEGAL_DISCLAIMER.md`.
 - **Creative boards**: illustration, design, art direction, animation and game-art jobs from Behance, Dribbble, ArtStation, Wana Create, Hollylist and Work With Indies, read from each site's own API or feed (no login, no Apify key). Tick the boards, enter one search term per search ("illustrator", "motion designer") and narrow with the title filters. Remote applies on every board. Location is one city name (Behance ignores it); on Remote searches, Country drops the Behance jobs that are not open to that country. Read the terms note in its editor and `LEGAL_DISCLAIMER.md` first.
 - **Himalayas**: remote jobs from every field through the public API of himalayas.app. Enter a search term; Country keeps the jobs open to that country, worldwide ones included. Himalayas asks that applicants use its job link, which is the link a job keeps.
 - **Eluta**: Canadian jobs from employer career sites. Location is a city with a 50 km radius; empty means all of Canada. Eluta allows 10 RSS checks a day from one address, so give each search a run interval of 1440 minutes. Read the terms note in its editor and `LEGAL_DISCLAIMER.md` first.
+- **USAJOBS**: federal announcements through the official API, with your own free key (Settings › USAJOBS). Keyword, occupational series such as 2210, hiring path, clearance, agency. It has not been tried with a real key yet: read [vintenxe/USAJOBS.md](vintenxe/USAJOBS.md) and start with **Test**.
 - **LinkedIn Personal**: your own LinkedIn session through Playwright. Read the notice in Settings › Integrations › LinkedIn first.
 - **Apify**: paid scrapers from the Apify Store for Indeed, LinkedIn, Glassdoor, Behance and Hollylist (fallbacks for the creative boards), and keyword search across every company on Greenhouse, Lever, Ashby and Workday. Put your Apify API token in Settings › Apify and press **Check key**. Apify bills your account for each result, so keep Results wanted low (at most 200 per board) and the run interval long. A new Apify search starts paused; resume it on its card once the boards look right. Every run carries a spend cap and stops after 15 minutes, and Test asks before it runs, with the estimated cost. With several accounts each account uses its own token; the owner can let a member inherit the owner's token (and pay for that member's runs). **The Apify Creator plan does not work:** it cannot run Store actors, and every board fails with `403 public-actor-disabled`. Use the Free plan or a paid plan.
 
-Each search has its own auto-scoring depth, title include/exclude, company include/exclude, minimum score, and a run interval. "Skip my active companies" leaves out companies you already scrape directly. Run it once by hand; afterwards the scheduler runs it on its interval.
+A new search excludes no titles; a link in the form adds intern, junior and associate when you want that. Each search has its own résumés to score against, auto-scoring depth, title include/exclude, company include/exclude, minimum score, and a run interval, and an optional category and order for the list. **Select** pauses or resumes several at once, and **Stop** ends a run. "Skip my active companies" leaves out companies you already scrape directly. Run it once by hand; afterwards the scheduler runs it on its interval.
 
 Two searches are always present and cannot be run or deleted: **Extension** and **Extension LI**. They are the inboxes for jobs the Chrome extension sends.
 
@@ -119,13 +137,17 @@ From a row you can:
 - **Cover letter**: generated from the paired résumé, your Persona and a voice preset.
 - **Save** moves the job into Applications; **Skip** hides it.
 
-One posting is one job, however many sites list it: a copy (the same posting under another link, the same role in another city, or a repost) is listed on the original's row under **Also listed** and kept out of the feed; Settings › Copies of a posting can send any kind to New instead. **Open** and the preview use the employer's own posting whenever one is known; the **Link** filter (Direct, Board link; Easy Apply counts as Direct) shows which jobs have one, and a mock LinkedIn account (step 8) finds it for LinkedIn listings. A job's posting is checked when you open it: a closed one gets a red dot on its card and **Closed posting** in its panel, and the **Posting** filter (Open / Closed) appears once one is found.
+The details of a job list what the posting states: pay in its own currency and period, employment type, posting and closing dates, clearance and benefits with the sentence that says so, and the requisition number. What it does not state reads "Not stated". An estimate from H-1B filings is always marked as an estimate. **More** filters by these; a line above the list says when a filter hides jobs only because they do not say. **Views** saves a set of filters under a name.
+
+A score says where it came from: depth, model, time. It is marked **Out of date**, with the reason, when the résumé, your scoring profile, the posting or the rubric changed since; nothing is scored again until you ask. New jobs are scored when their search or company says so, and a **saved** job without a score gets a Full score at the next scheduled scrape, as before. In a Full report each requirement is met, partly met, not met or not verified: "not verified" means nobody has said, and is not a gap.
+
+One posting is one job, however many sites list it: a copy (the same posting under another link, the same role in another city, or a repost) is listed on the original's row under **Also listed** and kept out of the feed; Settings › Copies of a posting can send any kind to New instead. Two listings that name different requisition numbers are two openings: both stay in the feed, marked **May repeat**. **Open** and the preview use the employer's own posting whenever one is known; the **Link** filter (Direct, Board link; Easy Apply counts as Direct) shows which jobs have one, and a mock LinkedIn account (step 8) finds it for LinkedIn listings. A job's posting is checked when you open it: a closed one gets a red dot on its card and **Closed posting** in its panel, and the **Posting** filter (Open / Closed) appears once one is found.
 
 The posting preview is an iframe. Sites that refuse framing stay blank unless the extension is installed (see below); **Open** always works.
 
 ## 6. Applications
 
-Saved jobs appear in **Applications** with stages (applied, screening, interview, offer, …). Move them along the stepper, add notes and interviews, and read the status history. Stats builds the funnel and Sankey from these transitions. Every stage change has an undo.
+Saved jobs appear in **Applications** with stages (applied, interview, offer, rejected). Move them along the stepper, add notes and interviews, a next action with its date, and a checklist, and read the status history. When you mark a job applied and it has a tailored résumé, that version and the letter are kept as sent, whatever you edit later. Without a tailored copy, pick the résumé you sent under **What you sent**; the app does not guess. **Export** gives a CSV or JSON file. Stats builds the funnel and Sankey from these transitions. Every stage change has an undo.
 
 ## 7. The Chrome extension ("The Navigator")
 
@@ -145,6 +167,8 @@ It gives you:
 - **Autofill**: on ATS application forms it fills fields from your Persona and drafts answers to free-text questions with the LLM (toggle in the popup).
 
 If you change the extension's files later, remove and re-add it; a plain reload does not pick up new URL patterns.
+
+Without the extension (a browser it does not support, or a locked-down machine), nothing else is lost: open **Applications › + Log application**, paste the posting's link and choose whether it goes to the feed or straight to your applications, and copy answers from your Persona by hand. The extension is written for Chrome and other Chromium browsers. Firefox and browsers built on it, such as Zen, are not supported: the manifest declares its background part as a service worker only. This was read from the code, not tried.
 
 ## 8. Optional integrations
 
@@ -172,6 +196,8 @@ One install can hold up to five accounts, for a household or a couple of friends
 
 ## 9. Scheduling, backups, upkeep
 
+**Settings › Configuration** shows every search and the main settings on one page you can print, and saves them to a file without keys, tokens, contact details, or server and email addresses. A search's own web link and location are in it. Importing a file shows the differences first; searches arrive paused and nothing is overwritten unless you tick it.
+
 Settings › Pipeline › Scheduler holds every interval and cron: scraping, email polling, backups, cleanup of old unsaved jobs, auto-reject of stale applications. Each cron field explains itself and offers presets. The scrape interval counts from the last scheduled scrape, so restarts do not reset it; one that is overdue runs two minutes after the backend starts. Crons (backups, cleanup) run only while the machine is on.
 
 **Telemetry.** After the first sign-in the owner is asked once whether the install may send anonymous scraper/AI health (**Essentials**) and app usage (**Yes**) to help the project see what needs maintaining first; Settings › Telemetry changes it and lists what is sent. Nothing is sent before that choice, and `JN_TELEMETRY=off` in `.env` turns it off for good.
@@ -190,6 +216,6 @@ docker compose exec -T db sh -c 'pg_restore -U $POSTGRES_USER -d $POSTGRES_DB --
 
 To try a copy of your data elsewhere without it scraping, mailing or backing up as the real install, set `JN_SCHEDULER_DISABLED=1` in that copy's `.env`; the scheduler then does not start (manual runs still work).
 
-Update: `git pull && docker compose pull && docker compose up -d` (or `--build` if you build from source). Tables and settings migrate on startup; nothing to run by hand. `git pull` alone is not enough — the images must be pulled or rebuilt; an image older than the code is reported in the backend log, on `/health` (`image_outdated`) and in the dashboard's health line.
+Update: `git pull && docker compose pull && docker compose up -d` (or `--build` if you build from source). **On a fork, always build** (`git pull && docker compose up --build -d`): `docker-compose.yml` names the images of the original project, so `pull` would put its dashboard in front of the fork's backend. Tables and settings migrate on startup; nothing to run by hand. `git pull` alone is not enough — the images must be pulled or rebuilt; an image older than the code is reported in the backend log, on `/health` (`image_outdated`) and in the dashboard's health line.
 
 Update check: off by default. In Settings › Updates, pick New releases or New commits on `main` to be told when one is available; it never updates by itself. The commit mode reads the clone's commit from `.git`, which Compose mounts read-only into the backend; an install without a git clone gets "running commit unknown". Commits on `main` have no prebuilt images, so after `git pull` run `docker compose up --build -d` instead of `pull`. While it is Off, no request goes to GitHub.

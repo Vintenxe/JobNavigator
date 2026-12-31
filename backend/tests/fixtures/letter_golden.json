@@ -1,0 +1,85 @@
+{
+ "about": "Cover letters as release 3.1 rendered them, before their text was escaped (SHA-256 of the HTML by template/document/paper). Plain text must still render exactly this.",
+ "documents": {
+  "full": {
+   "header": {
+    "name": "Dana Ortiz",
+    "contact_items": [
+     {
+      "text": "dana@example.com",
+      "url": "mailto:dana@example.com"
+     },
+     {
+      "text": "example.com/dana",
+      "url": "example.com/dana"
+     },
+     {
+      "text": "Oslo"
+     }
+    ]
+   },
+   "recipient": {
+    "company": "Acme",
+    "manager": "Sam Lee",
+    "address": "1 Main St"
+   },
+   "date": "January 5, 2027",
+   "greeting": "Dear Sam,",
+   "body_paragraphs": [
+    "I built **three** services.",
+    "It's a \"good\" fit — résumé attached.",
+    "a < b & c > d"
+   ],
+   "closing": "Sincerely,",
+   "signature": "Dana Ortiz"
+  },
+  "sparse": {
+   "greeting": "Hello"
+  },
+  "empty": {}
+ },
+ "sha256": {
+  "garamond_alt/full/letter": "a05b78c90266790af7ab7f73e8c099ca3dd1bb3501902f1e0adf3c222ea59000",
+  "garamond_alt/full/a4": "2bf2331245aea8e9a84a4a44b82744f15295b5b31bdbfc1ebbb0233b944482aa",
+  "garamond_alt/sparse/letter": "2a5110d6f283ad6ef2e86d156f3fc0da649ad5793338410f40182b5bb2f9f62f",
+  "garamond_alt/sparse/a4": "daae833cb83d96baa793b30f612e8bf1517fca09b4024609932f049192d575e2",
+  "garamond_alt/empty/letter": "1ca7fee4ad65ebc5a06acd7ce564d733ddea7f27e6f8c094d1865edeee0665df",
+  "garamond_alt/empty/a4": "1e6c1999c5a39190473e4a7c483930dc13671b5a0d8884918ece6bd64d60e4a3",
+  "helvetica/full/letter": "b7a27cdc1f1e56bb41dc251df3a08d3a216dd95e053df55e23add1f12a019108",
+  "helvetica/full/a4": "dac5fd546989058e691163c9d4b2583c0c871b29c95ac5ae101c49e80b85a428",
+  "helvetica/sparse/letter": "223da4b8e0d4af4d5cf906bb88cd10db4d61599b319a8ffd2c8880c66eb85ca8",
+  "helvetica/sparse/a4": "657d3e7b3b35ac70e08ee8211c379dc43c75c106e4f08a3bd99ec8f4ea09aa41",
+  "helvetica/empty/letter": "f65fe2d31b3fba1c0c0e045dcf88f469d7523b9fbd03b59c3902d016dc19749b",
+  "helvetica/empty/a4": "77c94ac9418158b06745811881400660f2c7beaa4b00f782d5c1b87facfff08b",
+  "inter/full/letter": "696728eb81a552d040f52409dde7bc268dae75cb5c34179063fef933353d7fa4",
+  "inter/full/a4": "186467cea386ca2346661d0f3389c216deccdd1b8dd15d0eeb11b6e59bee4b48",
+  "inter/sparse/letter": "d6e7a5c77a1dc83d10676ccc27a2f1fab666d365095c181d34efc019e6c577cc",
+  "inter/sparse/a4": "e4b4ea51351a808bc8c164be775d7546d7b2d3bc3e288859bddb778ab6b657f5",
+  "inter/empty/letter": "73f1e6c9738e573f555bcb43c53adcd4e6529f54925703394a1b4d4ca1ec284a",
+  "inter/empty/a4": "38dd2fa95f2aa2a51ca9cba0fa6f4920b22a4549889ac7e77f3c37737c1b9af7",
+  "montserrat/full/letter": "24c6283daf5dca95bbc36737125faca0821c3075c035ac20e3ac2aad7c175884",
+  "montserrat/full/a4": "a8c0bfb5b7a707528c55f7f678bc70d30e6f75bcca2defb3ed865df82707b299",
+  "montserrat/sparse/letter": "ac3710e5aaa279ca2a4eb0cd5ade63649f62ac619bd3e2bea1f566d7528da96b",
+  "montserrat/sparse/a4": "105b3ab1d5617bc3af56d84c8b063496d04ab007d015183f77fc54a033f71f16",
+  "montserrat/empty/letter": "62ce7a1957c7fcd660ab3db67d4757442363a0b629e00a3e494c0f246dbf9afb",
+  "montserrat/empty/a4": "cf8be64f0ba6dbbcc7532f09b2724145451b4f41be49632b49f9fa2037a0edd2",
+  "palatino/full/letter": "7f98127e2e1ba98f03deac1b39be0613f1b8a42d383a3fa38320dbcd44d9726e",
+  "palatino/full/a4": "1f086fd3fc66980e6a764ead0dc0e6f2024ed92b5fe3515303dfa9279b3abb3b",
+  "palatino/sparse/letter": "54d54737708580103e5564ee5d2e5a78f1560c21e7dd28e6e043736bddfe78c0",
+  "palatino/sparse/a4": "5ab849a27c7e3bfd05af41361c4d711294d5fb589bf49bb685e0c472fbd765b7",
+  "palatino/empty/letter": "54c83df6c549e5343141320abe93a0ef1845cd7bcadb327888b5674fce85104e",
+  "palatino/empty/a4": "d5c0da8e1857d5ed8e7888323decd076769fe14e256808fd8ad9a9293c126f96",
+  "raleway/full/letter": "10d6eca9af4678e7bdef8da2f57c5fd3316544c670f35f1305e0fe26b62532c9",
+  "raleway/full/a4": "33b554380c2dcc1e7da0eda68f333ae5185b16575c1cfe8021fa2817a485363c",
+  "raleway/sparse/letter": "0c7275cff1b87f8dcb8c91d1eb8e46a40891f6a4052c70bc0664bb4af48591d1",
+  "raleway/sparse/a4": "8a45b02955baf1fbaf8c9b74900e4653a71efba31704020c69e5ba18af83e78a",
+  "raleway/empty/letter": "657a552d92af6314f7c2f21ffff6b3083393ffc8e8c35b694825123126970fbc",
+  "raleway/empty/a4": "e568c86582e727860d400352b27eea21ab5ed4f29510361e30f2a1e5d790342d",
+  "traditional/full/letter": "6d4e1f53be2d0198ebebe9564bb978eae8fb445f5e4eb1190890d44b875d6c63",
+  "traditional/full/a4": "037dab3f6e97493b7a37b80ca773d2dafeab02776968862e4c1a3fe982e25d00",
+  "traditional/sparse/letter": "2ddcc4615e0fba6302491efe4d803dd5d71586cf2b71b966decc3e33c3ee8f09",
+  "traditional/sparse/a4": "0a34351d2727344e6ea844186adffd1fabed16be5ab976571bec8d4ebaa6f1d1",
+  "traditional/empty/letter": "04bd93028709a5b01eb442ba6926667e020d6c7db6b0f1d3e3acb03b1865264b",
+  "traditional/empty/a4": "fefa54def18fd93dca111f092c5270ad2ed3f2c38db9b60a37262b082a79d2b7"
+ }
+}

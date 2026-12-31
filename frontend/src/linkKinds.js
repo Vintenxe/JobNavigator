@@ -23,5 +23,13 @@ export const closedTag = (job) => (job?.open_state === 'closed'
   ? { text: 'Closed posting', title: `Looks closed: ${job.open_reason || 'the posting is gone'} · checked ${ago(job.open_checked_at)} · click to check again` }
   : null)
 
+// A stored link, only when it is a web address: an href or frame made from "javascript:…" would run
+// in this page, and a job saved before the server refused such links may still hold one.
+export const webLink = (url) => {
+  const u = typeof url === 'string' ? url.trim() : ''
+  if (!/^https?:\/\//i.test(u)) return ''
+  try { return new URL(u).hostname ? u : '' } catch { return '' }
+}
+
 // The employer's link when the job has one (`link`), else its own link.
-export const openLink = (job) => (job && (job.link || job.url)) || ''
+export const openLink = (job) => (job && (webLink(job.link) || webLink(job.url))) || ''

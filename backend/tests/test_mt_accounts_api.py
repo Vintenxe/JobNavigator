@@ -221,6 +221,7 @@ def _owner_world(db, owner_id):
         p = db.query(Persona).first() or Persona(account_id=owner_id)
         p.contact = {"name": "Jordan", "email": "v@example.com"}
         p.preferences = {"tone": "plain"}
+        p.scoring_profile = {"objectives": "Lead a team"}
         p.qa_bank = [{"question": "Visa?", "answer": "No"}, {"question": "Start?", "answer": "Now"}]
         db.add(p)
         b1 = Resume(name="Base PM", is_base=True, json_data={"summary": "pm"})
@@ -274,6 +275,7 @@ def test_copy_everything_from_the_owner_remaps_ids(client, test_db, owner, owner
 
     p = _rows(test_db, Persona, new_id)[0]
     assert p.contact == {"name": "Jordan", "email": "v@example.com"} and p.preferences == {"tone": "plain"}
+    assert p.scoring_profile == {"objectives": "Lead a team"}
     assert [q["question"] for q in p.qa_bank] == ["Visa?", "Start?"]
 
     resumes = {r.name: r for r in _rows(test_db, Resume, new_id)}
@@ -331,7 +333,7 @@ def test_copy_qa_only_and_companies_without_resumes(client, test_db, owner, owne
     _owner_world(test_db, owner.id)
     new_id, copied = _create(client, "QA", owner.id, ["qa", "companies"])
     p = _rows(test_db, Persona, new_id)[0]
-    assert len(p.qa_bank) == 2 and p.contact == {}
+    assert len(p.qa_bank) == 2 and p.contact == {} and p.scoring_profile == {}
     assert "persona" not in copied and copied["qa"] == 2
     (co,) = _rows(test_db, Company, new_id)
     assert co.selected_resume_ids == ["persona"]                      # no résumé was copied
@@ -672,3 +674,16 @@ def test_adding_the_second_account_pins_the_owners_browser(client, test_db, owne
     me = client.get("/api/auth/me")
     assert me.status_code == 200 and me.json()["account"]["id"] == str(owner.id)
     assert me.json()["accounts_count"] == 2
+
+
+def test_every_account_owned_table_is_deleted_and_exported():
+    """A new account-owned model must join both lists in accounts/admin.py, or a removed
+    account leaves rows behind and an export silently misses a table."""
+    import inspect as _inspect
+
+    from backend.accounts import admin
+    from backend.models.db import AccountScoped, Base
+    owned = {mp.class_ for mp in Base.registry.mappers if issubclass(mp.class_, AccountScoped)}
+    assert owned <= {model for _, model in admin._delete_plan()}
+    source = _inspect.getsource(admin.build_export)
+    assert not [c.__name__ for c in owned if f"m.{c.__name__})" not in source]

@@ -5,9 +5,8 @@ import logging
 import re
 from urllib.parse import urlparse
 
-import httpx
-
 from backend.scraper._shared.filters import _validate_job
+from backend.scraper._shared.url_safety import loggable_url, public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.phenom")
 
@@ -102,8 +101,9 @@ async def scrape(raw_url: str, debug: bool = False) -> list[dict] | tuple:
     ddo_key = base_payload.get("ddoKey", "refineSearch")
     base_payload.setdefault("ddoKey", ddo_key)
 
-    logger.info(f"Phenom API: endpoint={endpoint} ddoKey={ddo_key}")
-    logger.info(f"Phenom API: selected_fields={base_payload.get('selected_fields', 'NONE')}")
+    selected = base_payload.get("selected_fields")
+    logger.info(f"Phenom API: endpoint={loggable_url(endpoint)} ddoKey={ddo_key}")
+    logger.info(f"Phenom API: selected_fields={sorted(selected) if isinstance(selected, dict) else 'none'}")
 
     jobs = []
     rejected = []
@@ -114,10 +114,15 @@ async def scrape(raw_url: str, debug: bool = False) -> list[dict] | tuple:
         "Referer": f"{origin}/",
     }
 
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with public_client(timeout=30) as client:
         while True:
             base_payload["from"] = offset
             resp = await client.post(endpoint, json=base_payload, headers=headers)
+            if resp.status_code != 200:
+                if offset == 0:
+                    raise RuntimeError(f"Phenom answered HTTP {resp.status_code}")
+                logger.warning(f"Phenom answered HTTP {resp.status_code} at offset {offset}; keeping {len(jobs)} jobs")
+                break
             data = json.loads(resp.text)
 
             rs = data.get(ddo_key, {})
@@ -150,7 +155,7 @@ async def scrape(raw_url: str, debug: bool = False) -> list[dict] | tuple:
             if offset >= total:
                 break
 
-    logger.info(f"Phenom API: fetched {len(jobs)} jobs from {endpoint}")
+    logger.info(f"Phenom API: fetched {len(jobs)} jobs from {loggable_url(endpoint)}")
     if debug:
         return jobs, rejected
     return jobs

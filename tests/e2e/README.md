@@ -46,6 +46,7 @@ E2E: 13 cases · 11 passed · 0 failed · 2 skipped · 118s
 | `flows-monitor` | the `/monitor/active`, `/monitor/history` and `/monitor/in-flight` shapes the spinners poll on | read-only |
 | `flows-pause-pill` | the status pill's Pause/Resume contract, with the `PATCH` route-mocked so nothing is written; afterwards every other search's `active` flag is re-read to prove none moved | creates + deletes its own row |
 | `flows-confirm-delete` | the ⋯ menu → `ConfirmDialog` (not `window.confirm`) → Escape cancels → confirming deletes → the rail badge agrees with the API again (`jn:counts-changed`) | creates + deletes its own row |
+| `resume-sections` | the résumé editor's sections moved by keyboard and by drag, one hidden and one added, all still there after a reload; opening an old résumé stores nothing | creates + deletes its own row |
 | `flows-undo-toast` | removing a résumé section raises an undo toast, and Undo restores it both on screen and in the autosaved `json_data` | creates + deletes its own row |
 | `flows-company-crud` | **JN_E2E_LIVE only** — company create/read/patch/delete | creates + deletes its own row |
 | `flows-live-run` | **JN_E2E_LIVE only** — a real test scrape and a real search run, tracked through `/monitor/active` by scope key | creates + deletes its own row |

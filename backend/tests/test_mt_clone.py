@@ -84,6 +84,7 @@ def test_sources_list_other_accounts_only_and_no_personal_fields(client, test_db
 
     r = client.get("/api/searches/clone-sources").json()["accounts"]
     assert [i["name"] for i in r[0]["items"]] == ["Their search"]   # not "My search", no built-ins
+    assert r[0]["items"][0]["term_count"] is None                    # one literal term, no list
 
 
 def test_search_sources_skip_builtin_extension_searches(client, test_db, owner):
@@ -94,6 +95,15 @@ def test_search_sources_skip_builtin_extension_searches(client, test_db, owner):
     _search(test_db, m.id, "Real one")
     items = client.get("/api/searches/clone-sources").json()["accounts"][0]["items"]
     assert [i["name"] for i in items] == ["Real one"]
+
+
+def test_search_sources_say_how_many_terms_a_search_has(client, test_db, owner):
+    m = _member(test_db)
+    group = _search(test_db, m.id, "Group")
+    group.search_term, group.search_terms = "a", [{"term": t, "enabled": t != "c"} for t in "abc"]
+    test_db.commit()
+    item = client.get("/api/searches/clone-sources").json()["accounts"][0]["items"][0]
+    assert (item["search_term"], item["term_count"]) == ("a", 3)
 
 
 def test_sources_flag_names_the_caller_already_has(client, test_db, owner):

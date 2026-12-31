@@ -65,6 +65,23 @@ def test_export_writes_valid_json(test_db, tmp_path):
     assert "jane@x.com" not in blob and "Jane Doe" not in blob
 
 
+def test_what_the_owner_searched_for_and_evidence_texts_stay_out(test_db, tmp_path):
+    from backend.models.db import Search
+    from backend.scraper._shared.sightings import Seen, note_sightings
+    search = Search(name="Private search name")
+    test_db.add(search)
+    job = _job(0, description=DESC + " Active Secret clearance required. Benefits: medical, dental and 401k.")
+    test_db.add(job)
+    test_db.commit()
+    assert job.clearance == "secret" and job.benefits_evidence
+    note_sightings(test_db, [Seen(job.external_id, "jobspy_indeed", "private words")], search)
+    test_db.commit()
+    row = de._posting(job, True)
+    assert row["matched_by"] == [] and row["clearance"] is None and row["benefits_evidence"] is None
+    blob = json.dumps(row)
+    assert row["score_state"] == "unscored" and "private words" not in blob and "Private search name" not in blob and str(search.id) not in blob
+
+
 def test_inline_snapshot_is_offline_and_clean():
     from backend.scripts import demo_snapshot as ds
     html = ('<html><head><link rel="stylesheet" href="/a.css"><script>evil()</script>'

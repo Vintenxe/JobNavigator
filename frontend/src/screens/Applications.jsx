@@ -6,9 +6,14 @@ import { useFlushBeforeSwitch } from '../accounts'
 import { useToasts, ToastStack } from '../Toast'
 import ConfirmDialog from '../ConfirmDialog'
 import { useEscape, useSettled, NBSP, DASH } from '../hooks'
-import { Button, Card, Check, CopyGlyph, DashedAdd, Dot, FooterRow, GlyphBadge, Heading, HeaderRow, Helper, IconButton, Input, Label, Link, Menu, MenuItem, ModalPanel, Mono, PageTitle, Pill, Row, SectionHead, Segmented, Spinner, Textarea } from '../ui'
+import { Button, Card, Check, CopyGlyph, DashedAdd, Dot, FooterRow, GlyphBadge, Heading, HeaderRow, Helper, IconButton, Input, Label, Link, Menu, MenuItem, ModalPanel, Mono, PageTitle, Pill, Row, SectionHead, Segmented, Spinner, Textarea, kb } from '../ui'
 import { PICK_KEY, clickMods, clickSelection, pruneSelection } from './rowSelect'
 import { useApifyBoards, apifySourceLabel } from '../apifyBoards'
+import { downloadErrorReason, saveBlob } from '../download'
+import { NextStep, Preparation, SentFiles } from './ApplicationTracking'
+import { DUE_FILTERS, dueOf, dueFilter, isOverdue } from './applicationDue'
+import { payLabel } from '../jobFacts'
+import { webLink } from '../linkKinds'
 import '../theme.css'
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -38,18 +43,12 @@ const fmtWhen = (iso) => {
   if (isNaN(dt)) return ''
   return dt.toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 }
-const fmtSalary = (lo, hi) => {
-  const k = (v) => `$${Math.round(v / 1000)}K`
-  if (lo && hi && lo !== hi) return `${k(lo)}–${k(hi)}`
-  return lo || hi ? k(lo || hi) : ''
-}
-
 // `boards` (useApifyBoards) names the `apify_<board>` sources.
 const srcLabel = (v, boards = []) => apifySourceLabel(boards, v, ' via Apify') || ({
   direct: 'a company scrape', manual: 'the Log application form', jobright: 'Jobright.ai', levels_fyi: 'Levels.fyi',
   linkedin_personal: 'LinkedIn Personal', linkedin_extension: 'the LinkedIn extension',
   extension: 'the extension', freehire: 'freehire.me', caribbeanjobs: 'caribbeanjobs.com', trulyremote: 'trulyremotework.com',
-  behance: 'Behance', hollylist: 'hollylist.com', wanacreate: 'wanacreate.art', himalayas: 'himalayas.app', eluta: 'eluta.ca', hiring_cafe: 'hiring.cafe', remote_rocketship: 'remoterocketship.com', dribbble: 'Dribbble', artstation: 'ArtStation', workwithindies: 'workwithindies.com',
+  behance: 'Behance', hollylist: 'hollylist.com', wanacreate: 'wanacreate.art', himalayas: 'himalayas.app', eluta: 'eluta.ca', hiring_cafe: 'hiring.cafe', remote_rocketship: 'remoterocketship.com', usajobs: 'USAJOBS', dribbble: 'Dribbble', artstation: 'ArtStation', workwithindies: 'workwithindies.com',
 }[v] || (v ? v.replace(/^jobspy_/, '').replace(/_/g, ' ') : 'the Job Feed'))
 
 // Dots read the shared --stage-* tokens (theme.css), not generic --warn/--good/--bad,
@@ -72,7 +71,7 @@ const LOG_STATUSES = [
   { id: 'saved', label: 'Saved', hint: 'Feed only — shortlisted' },
   ...STAGES.filter((s) => s.id !== 'rejected'),
 ]
-const SORTS = [['recent', 'Recent activity'], ['oldest', 'Waiting longest'], ['company', 'Company name']]
+const SORTS = [['recent', 'Recent activity'], ['oldest', 'Waiting longest'], ['due', 'Due date'], ['company', 'Company name']]
 const isStale = (a) => daysSince(a.updated_at) > 7 && ['applied', 'interview'].includes(a.status)
 
 // where a popover sits; how it looks is `Menu`'s.
@@ -105,7 +104,9 @@ export default function Applications() {
   const [query, setQuery] = useState('')
   const [companies, setCompanies] = useState([])
   const [sortBy, setSortBy] = useState('recent')
-  const [openFlt, setOpenFlt] = useState(null)     // null | 'company' | 'sort'
+  const [due, setDue] = useState('')               // a DUE_FILTERS id, '' = any
+  const [openFlt, setOpenFlt] = useState(null)     // null | 'company' | 'due' | 'sort' | 'export'
+  const [withNotes, setWithNotes] = useState(false)   // the export leaves notes out unless ticked
   const [closed, setClosed] = useState({ rejected: true })
   const [menuOpen, setMenuOpen] = useState(false)
   const [intForm, setIntForm] = useState(false)
@@ -198,11 +199,13 @@ export default function Applications() {
   const nInterview = apps.filter((a) => a.status === 'interview').length
   const nOffer = apps.filter((a) => a.status === 'offer').length
   const nStale = apps.filter(isStale).length
+  const nOverdue = apps.filter((a) => isOverdue(a)).length
   const shown = total ?? apps.length
   // Three states, never "0" by accident: NBSP holds the line's box while the one
   // request is in flight, an em dash says the load failed, numbers mean numbers.
   const countLine = !loaded ? NBSP : loadErr ? DASH
     : `${shown} application${shown === 1 ? '' : 's'} · ${nInterview} interviewing · ${nOffer} offer${nOffer === 1 ? '' : 's'}`
+      + (nOverdue ? ` · ${nOverdue} overdue` : '')
       + (nStale ? ` · ${nStale} with no reply for 7+ days` : '')
       + (total > apps.length ? ` · showing ${apps.length}` : '')
 
@@ -228,6 +231,7 @@ export default function Applications() {
     const q = query.trim().toLowerCase()
     let out = apps.filter((a) => {
       if (companies.length && !companies.includes(companyOf(a))) return false
+      if (due && !dueFilter(due)(a)) return false
       if (!q) return true
       return `${a.title || ''} ${companyOf(a)}`.toLowerCase().includes(q)
     })
@@ -235,10 +239,12 @@ export default function Applications() {
     const cmp = {
       recent: (x, y) => ts(y.updated_at) - ts(x.updated_at) || byName(x, y),   // whole-day buckets tied every row touched today
       oldest: (x, y) => ts(x.updated_at) - ts(y.updated_at) || byName(x, y),
+      // nearest date first; one without a date comes last
+      due: (x, y) => (x.next_action_date || '9999').localeCompare(y.next_action_date || '9999') || byName(x, y),
       company: (x, y) => companyOf(x).localeCompare(companyOf(y)) || byName(x, y),
     }[sortBy]
     return [...out].sort(cmp)
-  }, [apps, query, companies, sortBy])
+  }, [apps, query, companies, due, sortBy])
 
   const d = apps.find((a) => a.id === sel) || null
 
@@ -264,9 +270,33 @@ export default function Applications() {
       if (patchSeq.current[id] !== seq) return   // a newer PATCH on this row is already in flight or has landed
       setApps((p) => p.map((a) => (a.id === id ? { ...a, ...data } : a)))   // merge the server's canonical row (status_transitions, updated_at, …)
     } catch (e) {
-      if (patchSeq.current[id] !== seq) return
-      console.error(e); pushToast({ kind: 'error', msg: 'Could not save that change' + errSuffix(e) }); load()
+      console.error(e); pushToast({ kind: 'error', msg: 'Could not save that change' + errSuffix(e) })
+      if (patchSeq.current[id] === seq) load()   // a newer PATCH brings the stored row itself
+      return false
     }
+  }
+  const exportApps = async (format) => {
+    setOpenFlt(null)
+    try {
+      saveBlob(await api.get('/applications/export', { params: { format, include_notes: withNotes }, responseType: 'blob' }), `applications.${format}`)
+      pushToast({ kind: 'success', msg: 'Applications downloaded' })
+    } catch (e) {
+      console.error(e)
+      const reason = await downloadErrorReason(e)
+      pushToast({ kind: 'error', msg: 'Could not download your applications. Try again.' + (reason ? ` ${reason}` : '') })
+    }
+  }
+  // What was sent with an application, kept as it is now; replacing an earlier record asks first.
+  const recordSent = async (app, resumeId) => {
+    if (app.submitted_resume && !(await new Promise((resolve) => setConfirm({
+      title: 'Replace what was recorded?', body: `The copy of “${app.submitted_resume.name}” kept for this application is replaced by the résumé you picked, as it is now.`,
+      label: 'Replace', danger: true, onConfirm: () => { setConfirm(null); resolve(true) }, onCancel: () => { setConfirm(null); resolve(false) } })))) return false
+    try {
+      const { data } = await api.post(`/applications/${app.id}/submitted`, { resume_id: resumeId })
+      setApps((p) => p.map((a) => (a.id === app.id ? { ...a, ...data } : a)))
+      pushToast({ kind: 'success', msg: 'Recorded what you sent' })
+      return true
+    } catch (e) { console.error(e); pushToast({ kind: 'error', msg: 'Could not record what you sent' + errSuffix(e) }); return false }
   }
   // autosave: debounce while typing, flush immediately on blur
   const saveNotes = useCallback((id, value, now) => {
@@ -451,7 +481,7 @@ export default function Applications() {
       dot: STAGE[t.to]?.dot || 'var(--line-strong)',
     }))
     if (d.last_email_received) h.push({ what: 'Reply detected in Gmail', at: d.last_email_received, dot: 'var(--line-strong)' })
-    if (d.applied_at) h.push({ what: `Applied with ${d.tailored_resume_name || d.cv_version_used || d.best_cv || 'unknown résumé'}`, at: d.applied_at, dot: 'var(--line-strong)' })
+    if (d.applied_at) h.push({ what: `Applied with ${d.submitted_resume?.name || d.tailored_resume_name || d.cv_version_used || 'a résumé that was not recorded'}`, at: d.applied_at, dot: 'var(--line-strong)' })
     if (d.discovered_at) h.push({ what: `Discovered via ${srcLabel(d.source, apifyBoards)}`, at: d.discovered_at, dot: 'var(--line-strong)' })
     return h.sort((a, b) => new Date(b.at) - new Date(a.at))
   }, [d])
@@ -468,6 +498,17 @@ export default function Applications() {
           <span style={{ fontSize: 13, lineHeight: '20px', color: 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{countLine}</span>
         </div>
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span style={{ position: 'relative', display: 'flex' }} onClick={(e) => e.stopPropagation()}>
+            <Button variant="secondary" disabled={!apps.length} ariaHaspopup="menu" ariaExpanded={openFlt === 'export'}
+              onClick={() => setOpenFlt(openFlt === 'export' ? null : 'export')}>↓ Export</Button>
+            {openFlt === 'export' && (
+              <Menu ariaLabel="Export applications" onDismiss={() => setOpenFlt(null)} style={{ ...POPOVER, right: 0, marginTop: 6, width: 230 }}>
+                <MenuItem onClick={() => exportApps('csv')}>Spreadsheet (CSV)</MenuItem>
+                <MenuItem onClick={() => exportApps('json')}>Data file (JSON)</MenuItem>
+                <MenuItem divider ariaLabel={`Include my notes: ${withNotes ? 'yes' : 'no'}`} icon={<Check checked={withNotes} />} onClick={() => setWithNotes((v) => !v)}>Include my notes</MenuItem>
+              </Menu>
+            )}
+          </span>
           <Button onClick={() => { closeAll(); setLogOpen(true) }}>+ Log application</Button>
         </div>
       </HeaderRow>
@@ -506,6 +547,21 @@ export default function Applications() {
           )}
         </span>
 
+        <span style={{ position: 'relative', flex: '0 0 auto', display: 'flex' }} onClick={(e) => e.stopPropagation()}>
+          <Pill on={openFlt === 'due' || !!due} ariaExpanded={openFlt === 'due'} ariaHaspopup="menu"
+            onClick={() => setOpenFlt(openFlt === 'due' ? null : 'due')}>
+            {due ? DUE_FILTERS.find((f) => f[0] === due)[1] : 'Next action'}<span aria-hidden="true" style={{ fontSize: 10, opacity: 0.6 }}>▾</span>
+          </Pill>
+          {openFlt === 'due' && (
+            <Menu ariaLabel="Filter by next action" onDismiss={() => setOpenFlt(null)} style={{ ...POPOVER, left: 0, marginTop: 5, width: 200 }}>
+              {[['', 'Any'], ...DUE_FILTERS].map(([id, label]) => (
+                <MenuItem key={id} selected={due === id} hint={due === id ? '✓' : id ? apps.filter(dueFilter(id)).length : null} hintMono
+                  onClick={() => { setDue(id); setOpenFlt(null) }}>{label}</MenuItem>
+              ))}
+            </Menu>
+          )}
+        </span>
+
         {/* the Feed's head-row hint, over the list column: this list has no head row
             of its own, so it rides along with the filters */}
         <span style={{ flex: '0 0 auto', fontFamily: 'var(--mono)', fontSize: 10, letterSpacing: '.02em', color: 'var(--muted)', whiteSpace: 'nowrap' }}>⇧ range · {PICK_KEY} pick</span>
@@ -514,7 +570,8 @@ export default function Applications() {
           {visible.length !== apps.length && <Helper style={{ whiteSpace: 'nowrap' }}>{visible.length} of {apps.length} shown</Helper>}
           <span style={{ position: 'relative', display: 'flex' }} onClick={(e) => e.stopPropagation()}>
             {/* ui: keep — a menu disclosure trigger (muted 12.5 + value + caret), not a link: opens the Sort menu, carries the trigger's own hover */}
-            <div onClick={() => setOpenFlt(openFlt === 'sort' ? null : 'sort')} className="v2-hover-accent-text" style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: 'var(--muted)', cursor: 'pointer' }}>
+            <div onClick={() => setOpenFlt(openFlt === 'sort' ? null : 'sort')} {...kb(() => setOpenFlt(openFlt === 'sort' ? null : 'sort'))}
+              aria-haspopup="menu" aria-expanded={openFlt === 'sort'} className="v2-hover-accent-text" style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: 'var(--muted)', cursor: 'pointer' }}>
               Sort<span style={{ color: 'var(--text-2)', fontWeight: 500 }}>{SORTS.find((s) => s[0] === sortBy)?.[1]}</span><span style={{ fontSize: 10 }}>▾</span>
             </div>
             {openFlt === 'sort' && (
@@ -592,7 +649,10 @@ export default function Applications() {
                               glyph box was 12px under Public Sans and 11px under Inter */}
                           <span title="Reply detected in Gmail" className={(a.last_email_received || a.last_email_snippet) ? 'v2-rowink' : undefined} style={{ flex: '0 0 auto', fontSize: 10, lineHeight: 1, color: (a.last_email_received || a.last_email_snippet) ? 'var(--accent)' : 'transparent' }}>✉</span>
                         </div>
-                        <Helper title={companyOf(a)} className="v2-rowink" style={{ color: companyOf(a) === 'Unknown Company' ? 'var(--edge)' : 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{companyOf(a)}</Helper>
+                        <div style={{ display: 'flex', gap: 5, minWidth: 0 }}>
+                        <Helper title={companyOf(a)} className="v2-rowink" style={{ flex: '0 1 auto', minWidth: 0, color: companyOf(a) === 'Unknown Company' ? 'var(--edge)' : 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{companyOf(a)}</Helper>
+                        {dueOf(a) && <Helper className="v2-rowink" title={a.next_action || 'Next action'} style={{ flex: '0 0 auto', whiteSpace: 'nowrap', color: dueOf(a).ink, fontWeight: dueOf(a).late ? 600 : 400 }}>· {dueOf(a).text}</Helper>}
+                        </div>
                       </div>
                       <Helper size="xs" mono className="v2-rowink" title={stale ? `No movement for ${daysSince(a.updated_at)} days` : `Last activity ${daysSince(a.updated_at)}d ago`}
                         style={{ flex: '0 0 30px', textAlign: 'right', color: stale ? 'var(--warn)' : 'var(--muted)' }}>{daysSince(a.updated_at)}d</Helper>
@@ -618,6 +678,7 @@ export default function Applications() {
 
         {/* detail */}
         {d ? <Detail d={d} history={history} menuOpen={menuOpen} setMenuOpen={setMenuOpen}
+          onPatch={(body) => patch(d.id, body)} onRecordSent={(rid) => recordSent(d, rid)} pushToast={pushToast}
           onStage={(s) => stageWithUndo(d, s)} onNotes={(v, now) => saveNotes(d.id, v, now)}
           onDelete={() => remove(d)} navigate={navigate}
           intForm={intForm} setIntForm={setIntForm} intWhat={intWhat} setIntWhat={setIntWhat}
@@ -669,22 +730,22 @@ export default function Applications() {
         // a feed job has no row on this screen — hand it to the Feed, where its status lives
         onJobSaved={(jobId, existing) => { dropLog(); pushToast({ kind: 'progress', msg: existing ? 'Already in the Job Feed — opened it.' : 'Added to the Job Feed.' }); window.dispatchEvent(new CustomEvent('jn:counts-changed')); navigate(`/feed?job=${jobId}`) }}
         pushToast={pushToast} />}
-      {confirm && <ConfirmDialog {...confirm} onCancel={() => setConfirm(null)} />}
+      {confirm && <ConfirmDialog onCancel={() => setConfirm(null)} {...confirm} />}
       <ToastStack toasts={toasts} onClose={dismissToast} />
     </div>
   )
 }
 
 // ── detail pane ──────────────────────────────────────────────────────────────
-function Detail({ d, history, menuOpen, setMenuOpen, onStage, onNotes, onDelete, navigate,
+function Detail({ d, history, menuOpen, setMenuOpen, onPatch, onRecordSent, pushToast, onStage, onNotes, onDelete, navigate,
                   intForm, setIntForm, intWhat, setIntWhat, intWhen, setIntWhen,
                   intWhere, setIntWhere, intPrep, setIntPrep, intBusy,
                   // interview editor state lives in the parent (its Escape handler clears it); Detail is a
                   // separate closure, so each of these arrives as a prop, like canAddInterview.
                   editIv, setEditIv, ivDraft, setIvDraft, openIvEdit, saveInterview,
                   addInterview, canAddInterview, delInterview, toggleInterview, openPrep }) {
-  const meta = [fmtSalary(d.salary_min, d.salary_max), d.location].filter(Boolean).join(' · ') || 'No posting details captured'
-  const cv = d.tailored_resume_name || d.cv_version_used || d.best_cv || 'unknown résumé'
+  const meta = [payLabel(d, { sep: '–' }).text, d.location].filter(Boolean).join(' · ')
+  const cv = d.submitted_resume?.name || d.tailored_resume_name || d.cv_version_used || 'a résumé that was not recorded'
   const ivs = d.interviews || []
 
   return (
@@ -720,7 +781,7 @@ function Detail({ d, history, menuOpen, setMenuOpen, onStage, onNotes, onDelete,
             {d.has_cached_page && <Button variant="secondary" size="sm"
               {...(__DEMO__ ? { onClick: () => openDemoSnapshot(d.job_id) } : { href: `/api/jobs/${d.job_id}/cached-page`, target: '_blank' })}
               title="Snapshot of the posting from application day" style={{ height: 30 }}>Cached</Button>}
-            {d.url && <Button variant="secondary" size="sm" href={d.url} target="_blank"
+            {webLink(d.url) && <Button variant="secondary" size="sm" href={webLink(d.url)} target="_blank"
               title="Open the live posting" style={{ height: 30 }}>Live ↗</Button>}
             <IconButton size={25} on={menuOpen} hover="v2-bd" title="More actions"
               onClick={() => setMenuOpen((v) => !v)} style={{ width: 30, height: 30 }}>⋯</IconButton>
@@ -744,6 +805,7 @@ function Detail({ d, history, menuOpen, setMenuOpen, onStage, onNotes, onDelete,
       {/* body */}
       <div className="v2-scroll" style={{ flex: 1, overflow: 'auto', padding: '18px 26px', display: 'flex', flexWrap: 'wrap', gap: 24, minHeight: 0 }}>
         <div style={{ flex: '1.2 1 320px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 15 }}>
+          <NextStep key={`next-${d.id}`} app={d} onPatch={onPatch} pushToast={pushToast} />
 
           {(d.last_email_received || d.last_email_snippet) && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
@@ -846,6 +908,8 @@ function Detail({ d, history, menuOpen, setMenuOpen, onStage, onNotes, onDelete,
               onBlur={(e) => onNotes(e.target.value, true)} placeholder="Notes…" ariaLabel="Notes"
               rows={2} style={{ minHeight: 64 }} />
           </div>
+          <Preparation key={`prep-${d.id}`} app={d} onPatch={onPatch} />
+          <SentFiles key={`sent-${d.id}`} app={d} onRecord={onRecordSent} pushToast={pushToast} />
         </div>
 
         {/* history rail */}
@@ -948,7 +1012,7 @@ function LogModal({ onClose, onSaved, onJobSaved, pushToast, onDirty }) {
 
   // Writes the row and reports {jobId, done}: `done` is what the screen does with it —
   // select the new application, or open the feed at the new job.
-  const persist = async (attached) => {
+  const persist = async (attached, tailoring) => {
     const body = { url: url.trim(), title: title.trim(), company: company.trim() }
     if (!isApp) {
       const { data } = await api.post('/jobs/manual', { ...body, status })
@@ -956,7 +1020,10 @@ function LogModal({ onClose, onSaved, onJobSaved, pushToast, onDirty }) {
     }
     const { data } = await api.post('/applications', {
       ...body,
-      cv_version_used: attached || null, notes: notes.trim() || null,
+      cv_version_used: attached || null,
+      // the picked résumé is kept as it was sent; a copy still to be tailored is not known yet
+      ...(tailoring ? { resume_id: null } : cv ? { resume_id: cv } : null),
+      notes: notes.trim() || null,
       status, applied_at: when ? new Date(when + 'T12:00:00').toISOString() : null,   // local noon, never the previous UTC day
     })
     return { jobId: data.job_id, done: () => onSaved(data.id) }
@@ -972,7 +1039,7 @@ function LogModal({ onClose, onSaved, onJobSaved, pushToast, onDirty }) {
     }
     setBusy(true)
     try {
-      const { jobId, done } = await persist(tailorFrom?.name || cvName)
+      const { jobId, done } = await persist(tailorFrom?.name || cvName, !!tailorFrom)
       if (tailorFrom && jobId) {
         // A failed tailor must not lose the row that is already saved — report it and go on.
         try {

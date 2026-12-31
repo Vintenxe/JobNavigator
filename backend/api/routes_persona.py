@@ -23,6 +23,7 @@ _NODES = {
     "demographics",
     "compensation",
     "preferences",
+    "scoring_profile",
     "resume_content",
     "qa_bank",
 }
@@ -36,6 +37,8 @@ def _to_dict(p: Persona) -> dict:
         "demographics": p.demographics or {},
         "compensation": p.compensation or {},
         "preferences": p.preferences or {},
+        # Read by scoring only (analyzer/scoring_context.py); never by autofill or letters.
+        "scoring_profile": p.scoring_profile or {},
         "resume_content": p.resume_content or {},
         "qa_bank": p.qa_bank or [],
         "created_at": p.created_at.isoformat() if p.created_at else None,
@@ -51,10 +54,23 @@ def get_persona(db: Session = Depends(get_db)):
 
 @router.patch("")
 def update_persona(updates: dict, db: Session = Depends(get_db)):
-    """Replace one or more node values atomically; callers must send the complete intended value of each node they update. Unknown top-level keys → 400."""
+    """Replace one or more node values atomically; callers must send the complete intended value of each node they update. Unknown top-level keys → 400; a scoring_profile value that cannot be used → 422 naming its field."""
     unknown = set(updates.keys()) - _NODES
     if unknown:
         raise HTTPException(status_code=400, detail=f"Unknown persona node(s): {sorted(unknown)}")
+
+    if "scoring_profile" in updates:
+        from backend.analyzer.scoring_context import validate_scoring_profile
+        clean, errors = validate_scoring_profile(updates["scoring_profile"])
+        if errors:
+            raise HTTPException(status_code=422, detail="; ".join(errors))
+        updates = {**updates, "scoring_profile": clean}
+    if "resume_content" in updates:
+        from backend.api.routes_resumes import check_section_layout
+        from backend.resume_document import with_ids
+        if isinstance(updates["resume_content"], dict):
+            updates = {**updates, "resume_content": with_ids(updates["resume_content"])}
+        check_section_layout(updates["resume_content"])
 
     p = _account_persona(db)
 
@@ -170,6 +186,8 @@ def _resume_content_from(json_data: dict) -> dict:
            for k, default in _CONTENT_DEFAULTS}
     if not isinstance(out["header"], dict):
         out["header"] = copy.deepcopy(_CONTENT_DEFAULTS[0][1])
+    # Order, hidden sections and custom sections: only when the résumé has them (absent = as before).
+    out.update({k: copy.deepcopy(src[k]) for k in ("section_layout", "custom_sections") if src.get(k)})
     return out
 
 

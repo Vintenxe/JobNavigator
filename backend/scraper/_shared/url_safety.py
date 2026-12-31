@@ -7,23 +7,50 @@ the TLS SNI/certificate name. Nothing re-resolves between the check and the conn
 so a DNS record that flips to 127.0.0.1 after validation (classic rebinding) can no
 longer be reached, and the URL the HTTP client is given is built from resolver output
 rather than from the user's string.
+
+What to use:
+- `check_fetch_url_syntax`: no DNS, for a URL a user saves (company and search addresses);
+- `safe_get`: one page, with the redirects followed by hand;
+- `public_client`: an httpx.AsyncClient (GET and POST) for the ATS handlers and the job boards;
+- `curl_session.public_session`: the same rules for the sites that refuse Python's TLS fingerprint;
+- `size_cap`: only the size limit, for a client that asks one fixed API host and follows no redirect;
+- `browser.guarded_goto`: a page opened in Chromium, whose own connections go through egress.py.
+
+The rule is "a public host", not a list of vendors: a company's own career domain is a normal
+address. The owner's local LLM addresses and `proxy_url` are owner-only settings, are meant to
+be private, and never come here.
 """
 import asyncio
 import ipaddress
+import json
 import logging
+import re
 import socket
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 import httpx
 
 logger = logging.getLogger("jobnavigator.url_safety")
 
 MAX_REDIRECTS = 3
+MAX_CLIENT_REDIRECTS = 10   # of one request of public_client or public_session
+# The largest body read into memory, after decompression. A whole Ashby or Greenhouse board with
+# its descriptions is several MB; a single page is far below this.
+MAX_RESPONSE_BYTES = 50 * 1024 * 1024
 
 
 class UnsafeURLError(ValueError):
     """Raised when a URL fails SSRF validation."""
+
+
+class NameNotResolvedError(UnsafeURLError):
+    """The name could not be looked up here, so nothing is known about where it leads."""
+
+
+class ResponseTooLargeError(httpx.HTTPError):
+    """The site sent more than the size cap; reading stopped there."""
 
 
 # RFC 6598 carrier-grade NAT: Python's ipaddress does NOT flag this as private,
@@ -189,6 +216,11 @@ def _pin(scheme: str, ips: list, port, host: str, path: str, query: str, logical
     )
 
 
+def _lookup(host: str) -> list:
+    """The one DNS lookup of this module (tests replace it)."""
+    return socket.getaddrinfo(host, None)
+
+
 def resolve_public_http_url(url: str) -> ResolvedURL:
     """Validate `url` and pin it to one resolved public IP; raise UnsafeURLError otherwise.
 
@@ -197,7 +229,14 @@ def resolve_public_http_url(url: str) -> ResolvedURL:
     """
     if not url:
         raise UnsafeURLError("Empty URL")
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError as e:  # http://[broken/
+        raise UnsafeURLError(f"Malformed URL: {e}") from e
+    # A browser reads a backslash as "/", urlsplit does not: http://10.0.0.1\@example.com/ is
+    # example.com here and 10.0.0.1 in Chromium.
+    if "\\" in parsed.netloc:
+        raise UnsafeURLError("Malformed authority in URL: backslash")
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise UnsafeURLError(f"Scheme must be http or https, got {parsed.scheme!r}")
@@ -216,9 +255,9 @@ def resolve_public_http_url(url: str) -> ResolvedURL:
         return _pin(scheme, [str(literal)], port, host, parsed.path, parsed.query, url)
 
     try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror as e:
-        raise UnsafeURLError(f"DNS resolution failed for {host!r}: {e}") from e
+        infos = _lookup(host)
+    except (OSError, UnicodeError) as e:   # gaierror, or a label the idna codec refuses
+        raise NameNotResolvedError(f"DNS resolution failed for {host!r}: {e}") from e
 
     if not infos:
         raise UnsafeURLError(f"No DNS records for {host!r}")
@@ -262,8 +301,9 @@ async def safe_get(
     *,
     timeout: float = 15.0,
     headers: dict | None = None,
+    max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> httpx.Response:
-    """httpx.get with SSRF protection.
+    """httpx.get with SSRF protection and a size cap (ResponseTooLargeError).
 
     Each hop is resolved once and fetched from the resolved IP (Host header + TLS SNI keep
     the site working), so nothing can rebind between check and connect. Up to
@@ -271,7 +311,8 @@ async def safe_get(
     chain raises UnsafeURLError.
     """
     logical = url
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False,
+                                 event_hooks=size_cap(max_bytes)) as client:
         for _ in range(MAX_REDIRECTS + 1):
             target = await _resolve_public_http_url_async(logical)
             request_headers = dict(headers or {})
@@ -311,3 +352,157 @@ def _relabel(resp, logical: str) -> None:
         resp.request.url = httpx.URL(logical)
     except Exception:  # a mock, or a response without a request attached
         pass
+
+
+def size_cap(max_bytes: int = MAX_RESPONSE_BYTES) -> dict:
+    """httpx event hooks that read each body here, counting decompressed bytes, and stop at
+    `max_bytes`: `client.get` would otherwise buffer whatever the site sends."""
+    async def read(response):
+        size, chunks = 0, []
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if size > max_bytes:
+                raise ResponseTooLargeError(f"The response is larger than {max_bytes // (1024 * 1024)} MB")
+            chunks.append(chunk)
+        response._content = b"".join(chunks)   # what aread() stores; it returns this as it is
+    return {"response": [read]}
+
+
+# ── The HTTP client of the ATS handlers ──────────────────────────────────────
+
+def environment_proxy(url: str) -> str | None:
+    """The operator's own HTTP(S)_PROXY for `url`, or None (NO_PROXY honoured). httpx and
+    Chromium both use it by themselves; code that replaces their connection handling must
+    keep doing so, or an install that only reaches the internet that way stops working."""
+    parts = urlsplit(url)
+    proxies = getproxies()
+    proxy = proxies.get(parts.scheme) or proxies.get("all")
+    return proxy if proxy and not proxy_bypass(parts.hostname or "") else None
+
+
+async def resolve_unless_proxied(url: str, proxy: str | None):
+    """The checked address of `url`. None when the operator's proxy opens the connection and this
+    server cannot look the name up, as on a network where only the proxy can: the proxy then
+    decides where it may go. A private address or a local name written out is refused all the same."""
+    try:
+        return await _resolve_public_http_url_async(url)
+    except NameNotResolvedError:
+        if not proxy:
+            raise
+        check_fetch_url_syntax(url)
+        return None
+
+
+class _PublicTransport(httpx.AsyncBaseTransport):
+    """Checks and pins every request of one client, so the redirects httpx follows by itself are
+    checked too. Each host is resolved once per client and has its own connection pool: two names
+    on one IP must not share a TLS connection made for the other.
+
+    Behind the operator's own proxy the address is checked, but the proxy opens the connection
+    by name, so nothing is pinned there."""
+
+    def __init__(self):
+        self._hosts: dict = {}
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        key = (request.url.scheme, request.url.host, request.url.port)
+        if key not in self._hosts:
+            proxy = environment_proxy(url)
+            target = await resolve_unless_proxied(url, proxy)
+            self._hosts[key] = (None if proxy else target, httpx.AsyncHTTPTransport(proxy=proxy))
+        target, transport = self._hosts[key]
+        if target is None:
+            return await transport.handle_async_request(request)
+        error = None
+        for ip in target.ips:
+            pinned = httpx.Request(request.method, request.url.copy_with(host=ip), headers=request.headers,
+                                   stream=request.stream,
+                                   extensions={**request.extensions, "sni_hostname": target.sni_hostname})
+            try:
+                return await transport.handle_async_request(pinned)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                error = e   # try the next validated address (v4 → v6)
+        raise error
+
+    async def aclose(self) -> None:
+        for _target, transport in self._hosts.values():
+            await transport.aclose()
+
+
+def public_client(timeout: float = 30, max_bytes: int = MAX_RESPONSE_BYTES, *, follow_redirects: bool = True,
+                  headers: dict | None = None, mounts: dict | None = None) -> httpx.AsyncClient:
+    """An httpx.AsyncClient that reaches public http(s) hosts only, on every hop of a redirect,
+    and reads at most `max_bytes` a response. For any request whose host, or whose first link,
+    comes from a user or a posting. Raises UnsafeURLError / ResponseTooLargeError.
+
+    `mounts` replaces the checked transport for the hosts it names, so name only a board's own
+    fixed https host there; a redirect away from it is checked again."""
+    return httpx.AsyncClient(timeout=timeout, follow_redirects=follow_redirects, max_redirects=MAX_CLIENT_REDIRECTS,
+                             headers=headers, mounts=mounts,
+                             transport=_PublicTransport(), event_hooks=size_cap(max_bytes))
+
+
+# ── Saved addresses: the check without DNS ───────────────────────────────────
+
+# Names that never leave a private network (RFC 6761/6762/8375 and common router defaults).
+_LOCAL_SUFFIXES = ("localhost", "local", "localdomain", "internal", "intranet", "lan", "home", "corp",
+                   "home.arpa")
+_CONTROL_OR_SPACE = re.compile(r"[\x00-\x20\x7f]")
+
+
+def check_fetch_url_syntax(url: str) -> None:
+    """Raise UnsafeURLError, with a message for the user, when a saved address can never be
+    fetched safely: not http(s), no host, a private address or a local name. Pure: no DNS, so a
+    public-looking name that resolves inward passes here and is refused at fetch time.
+
+    Reads a Phenom entry (`POST|https://host/widgets|{json}`) by its endpoint and its JSON."""
+    text = (url or "").strip()
+    if text.upper().startswith("POST|"):
+        _kind, endpoint, *payload = text.split("|", 2)
+        try:
+            body = json.loads(re.sub(r"\s+", " ", payload[0].strip())) if payload else {}
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise UnsafeURLError("The part after the second | must be a JSON object")
+        text = endpoint.strip()
+    try:
+        parsed = urlsplit(text)
+        host, _port = (parsed.hostname or "").rstrip("."), parsed.port
+    except ValueError:
+        raise UnsafeURLError("This is not a valid web address") from None
+    if parsed.scheme not in ("http", "https"):
+        raise UnsafeURLError("The address must start with http:// or https://")
+    if not host or "\\" in parsed.netloc or _CONTROL_OR_SPACE.search(parsed.netloc):
+        raise UnsafeURLError("This is not a valid web address")
+    literal = _literal_ip(host)
+    if literal is not None:
+        if not _is_public_ip(str(literal)):
+            raise UnsafeURLError("The address points to a private or local network")
+    elif "." not in host or any(host == s or host.endswith("." + s) for s in _LOCAL_SUFFIXES):
+        raise UnsafeURLError("The address points to a private or local network")
+
+
+def check_search_url_syntax(url: str) -> None:
+    """check_fetch_url_syntax for a search's `direct_url`, which may be empty or typed without
+    its scheme (several sources read only its query string)."""
+    text = (url or "").strip()
+    if text:
+        check_fetch_url_syntax(text if re.match(r"[a-zA-Z][a-zA-Z0-9+.\-]*:", text) else "https://" + text)
+
+
+def without_credentials(url: str) -> str:
+    """`url` without a `user:pass@`, for a message or a log line."""
+    # no open-ended run in front of "://": on a long hyphenated text it is scanned again and again
+    return re.sub(r"(://)[^\s/@?#]*@", r"\1", url or "")
+
+
+def loggable_url(url: str) -> str:
+    """A company or search address for a log line: without a login, query string or fragment, which
+    hold search terms, filters and tokens. A Phenom entry (`POST|https://host/widgets|{json}`) is
+    named by its endpoint."""
+    text = (url or "").strip()
+    if text.upper().startswith("POST|"):
+        text = text.split("|", 2)[1].strip()
+    return re.split(r"[?#]", without_credentials(text), maxsplit=1)[0][:200]

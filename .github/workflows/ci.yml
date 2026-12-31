@@ -49,6 +49,62 @@ jobs:
         run: |
           pytest backend/tests/ --tb=short
 
+  test-postgres:
+    # Migrations, constraints and JSON queries on the real database: SQLite skips all of it.
+    name: Run pytest (PostgreSQL)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust   # a throwaway database on the runner's loopback
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install backend deps
+        run: pip install -r backend/requirements.txt
+      - name: Run pytest
+        env:
+          DATABASE_URL: "sqlite:///:memory:"
+          JN_TEST_PG_URL: "postgresql://postgres@127.0.0.1:5432/postgres"
+        run: |
+          pytest backend/tests/test_pg_*.py backend/tests/test_demonstration.py --tb=short
+
+  test-browser:
+    # The tests that render a real PDF or drive a real Chromium: the other jobs install no browser
+    # and skip them.
+    name: Run pytest (Chromium)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install backend deps
+        run: pip install -r backend/requirements.txt
+      - name: Install Chromium
+        # The build that belongs to the playwright version pinned in requirements.txt.
+        run: python -m playwright install --with-deps chromium
+      - name: Run pytest
+        env:
+          DATABASE_URL: "sqlite:///:memory:"
+        run: |
+          set -o pipefail
+          pytest backend/tests/test_resume_sections_render.py backend/tests/test_browser_egress.py \
+            backend/tests/test_pdf_render_sandbox.py backend/tests/test_generic_card_links.py \
+            -rs --tb=short | tee browser-tests.txt
+          # A skip here means that the browser did not start.
+          ! grep SKIPPED browser-tests.txt
+
   test-frontend:
     # R30 I-07: the Vitest specs and the style lint ran only on a developer's machine.
     name: Frontend tests and style lint

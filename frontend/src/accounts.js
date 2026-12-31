@@ -82,6 +82,7 @@ export function listenForSwitches() {
 //   jobnavigator_v2_railcache   rail badge counts + scrape-health snapshot
 //   jobnavigator_v2_warm:*      useWarm's last-good screen numbers (feed, searches, …)
 //   v2_feed_filters             Feed filters (companies, searches, statuses of that account)
+//   v2_feed_views               the Feed's saved views: the same filters, by name (savedViews.js)
 //   company_query               Companies search box
 //   company_filter_tiers        Companies tier filter
 //   session: jobnavigator_v2_searchtest   a search test preview still in flight
@@ -92,7 +93,7 @@ export function listenForSwitches() {
 // what's-new marks, posting zoom, sort orders, open/closed panels and sections,
 // the Settings tab, `v2_feed_frameable` (a per-host fact about framing) and
 // `jobnavigator_v2_resume_reviewed` (résumé ids, unique across accounts).
-export const SWITCH_CLEARS_LOCAL = ['jobnavigator_v2_railcache', 'v2_feed_filters', 'company_query', 'company_filter_tiers']
+export const SWITCH_CLEARS_LOCAL = ['jobnavigator_v2_railcache', 'v2_feed_filters', 'v2_feed_views', 'company_query', 'company_filter_tiers']
 export const SWITCH_CLEARS_LOCAL_PREFIX = ['jobnavigator_v2_warm:']
 export const SWITCH_CLEARS_SESSION = ['jobnavigator_v2_searchtest', 'jobnavigator_v2_flash', 'jn:health_dismissed']
 const SWITCHED_KEY = 'jn:switched'   // sessionStorage: the toast the next page load shows

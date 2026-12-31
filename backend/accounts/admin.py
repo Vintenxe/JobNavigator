@@ -38,7 +38,7 @@ VOICE_KEYS = ("cover_letter_voice_presets", "cover_letter_default_voice")
 EXCLUDE_KEYS = ("body_exclusion_phrases", "title_exclude_global", "company_exclude_global")
 
 # Never copied from one person to another: credentials, sessions, mailboxes, chats.
-_PERSONAL_SECTIONS = {"gmail", "jobright", "linkedin"}
+_PERSONAL_SECTIONS = {"gmail", "jobright", "linkedin", "usajobs"}
 _PERSONAL_KEYS = {"telegram_chat_id"}
 
 
@@ -93,14 +93,23 @@ def _company_copy(c, model, account_id, selected_resume_ids, **overrides):
                   selected_resume_ids=selected_resume_ids, last_scraped_at=None, **overrides)
 
 
-def _search_copy(s, model, account_id, **overrides):
+def _copied_picks(picks, resume_map: dict) -> list:
+    """`selected_resume_ids` for a copy in another account: "persona" stays (each account has its
+    own), a copied résumé becomes the copy, any other id is dropped."""
+    out = ["persona" if str(p) == "persona" else resume_map.get(str(p)) for p in picks or []]
+    return [p for p in out if p]
+
+
+def _search_copy(s, model, account_id, resume_map=None, **overrides):
     """One search row for `account_id`, due at once (last_run_at cleared). An Apify search
     is copied paused: it bills the new account's Apify token (or the owner's, on inherit),
-    so its owner resumes it on purpose, the same rule as a new Apify search."""
+    so its owner resumes it on purpose, the same rule as a new Apify search. So is a source
+    that asks with the account's own key, which the new account may not have."""
     from backend.scraper.search_modes import get_mode
     mode = get_mode(s.search_mode)
-    if mode is not None and mode.paid:
+    if mode is not None and mode.starts_paused:
         overrides.setdefault("active", False)
+    overrides["selected_resume_ids"] = _copied_picks(s.selected_resume_ids, resume_map or {}) or None
     return _clone(s, model, account_id, skip=("created_at", "warning_acknowledged_at"),
                   last_run_at=None, **overrides)
 
@@ -170,7 +179,8 @@ def search_clone_sources(db) -> dict:
             out.append({"id": str(acc["id"]), "name": acc["name"], "color": acc["color"],
                         "role": acc["role"],
                         "items": [{"id": str(s.id), "name": s.name, "search_mode": s.search_mode,
-                                   "search_term": s.search_term, "direct_url": s.direct_url,
+                                   "search_term": s.search_term, "term_count": len(s.search_terms or []) or None,
+                                   "direct_url": s.direct_url,
                                    "location": s.location, "country": s.country,
                                    "active": bool(s.active)} for s in rows]})
     return {"accounts": out}
@@ -211,7 +221,8 @@ def clone_company(db, source_id):
 
 
 def clone_search(db, source_id):
-    """Copy one search of another account into the caller's (due now). Name clash ->
+    """Copy one search of another account into the caller's (due now); the other account's résumés
+    are not picked in the copy. Name clash ->
     " (copy)", " (copy 2)", ... (search names are free labels, so renaming beats refusing).
     Built-in extension searches -> 409 `builtin_search`. Adds + commits; returns the new id."""
     from backend.models.db import Search
@@ -310,7 +321,7 @@ def copy_from(db, source_id, new_id, items: Iterable[str], owner_id) -> dict:
             dst = db.query(Persona).filter(Persona.account_id == new_id).first()
             if src is not None and dst is not None:
                 nodes = (["contact", "work_auth", "demographics", "compensation", "preferences",
-                          "resume_content", "qa_bank"] if "persona" in items else ["qa_bank"])
+                          "scoring_profile", "resume_content", "qa_bank"] if "persona" in items else ["qa_bank"])
                 for node in nodes:
                     setattr(dst, node, copy.deepcopy(getattr(src, node)))
                 if "persona" in items:
@@ -331,13 +342,7 @@ def copy_from(db, source_id, new_id, items: Iterable[str], owner_id) -> dict:
         if "companies" in items:
             n = 0
             for c in db.query(Company).filter(Company.account_id == source_id).order_by(Company.name).all():
-                selected = []
-                for rid in (c.selected_resume_ids or []):
-                    if str(rid) == "persona":
-                        selected.append("persona")
-                    elif str(rid) in resume_map:
-                        selected.append(resume_map[str(rid)])
-                db.add(_company_copy(c, Company, new_id, selected))
+                db.add(_company_copy(c, Company, new_id, _copied_picks(c.selected_resume_ids, resume_map)))
                 n += 1
             done["companies"] = n
 
@@ -346,7 +351,7 @@ def copy_from(db, source_id, new_id, items: Iterable[str], owner_id) -> dict:
             for s in (db.query(Search).filter(Search.account_id == source_id,
                                               Search.search_mode.notin_(EXTENSION_SEARCH_MODES))
                       .order_by(Search.created_at).all()):
-                db.add(_search_copy(s, Search, new_id))   # due at once, like the companies above
+                db.add(_search_copy(s, Search, new_id, resume_map))   # due at once, like the companies above
                 n += 1
             done["searches"] = n
 
@@ -408,8 +413,8 @@ def _delete_plan():
     return [
         ("tracer_clicks", m.TracerClickEvent), ("tracer_links", m.TracerLink),
         ("interviews", m.Interview), ("applications", m.Application),
-        ("cover_letters", m.CoverLetter), ("resumes", m.Resume),
-        ("job_locations", m.JobLocation), ("llm_calls", m.LlmCallLog),
+        ("cover_letters", m.CoverLetter), ("resume_versions", m.ResumeVersion), ("resumes", m.Resume),
+        ("job_sightings", m.JobSighting), ("job_locations", m.JobLocation), ("llm_calls", m.LlmCallLog),
         ("job_runs", m.JobRun), ("scrape_log", m.ScrapeLog), ("activity_log", m.ActivityLog),
         ("jobs", m.Job), ("searches", m.Search), ("companies", m.Company),
         ("persona", m.Persona), ("settings", m.Setting), ("section_policies", m.SectionPolicy),
@@ -520,7 +525,7 @@ def _write_json_array(zf, name, rows) -> int:
 def _export_settings(db, account_id, owner_id) -> list:
     """The account's own settings rows (the owner's are the install values), secrets
     redacted as GET /api/settings does, server-only keys left out."""
-    from backend.api.routes_settings import _HIDDEN_KEYS, _is_secret
+    from backend.api.routes_settings import _HIDDEN_KEYS, _MASKED_URL_KEYS, _is_secret, mask_url_credentials
     from backend.models.db import Setting
     q = (db.query(Setting).filter(Setting.account_id.is_(None)) if account_id == owner_id
          else db.query(Setting).filter(Setting.account_id == account_id))
@@ -529,6 +534,8 @@ def _export_settings(db, account_id, owner_id) -> list:
         if r.key in _HIDDEN_KEYS:
             continue
         value = ("" if not r.value else "•" * 6) if _is_secret(r.key) else r.value
+        if r.key in _MASKED_URL_KEYS:   # user:password@ inside a proxy or local model address
+            value = mask_url_credentials(value)
         out.append({"key": r.key, "value": value, "section": acct_settings.section_of(r.key)})
     return out
 
@@ -543,9 +550,11 @@ def build_export(db, account_id, owner_id) -> "tempfile.SpooledTemporaryFile":
     if acc is None:
         raise LookupError("account not found")
     tables = [
-        ("persona", m.Persona), ("resumes", m.Resume), ("cover_letters", m.CoverLetter),
+        ("persona", m.Persona), ("resumes", m.Resume), ("resume_versions", m.ResumeVersion),
+        ("cover_letters", m.CoverLetter),
         ("searches", m.Search), ("companies", m.Company), ("jobs", m.Job),
-        ("job_locations", m.JobLocation), ("applications", m.Application),
+        ("job_locations", m.JobLocation), ("job_sightings", m.JobSighting),
+        ("applications", m.Application),
         ("interviews", m.Interview), ("tracer_links", m.TracerLink),
         ("tracer_click_events", m.TracerClickEvent), ("activity_log", m.ActivityLog),
         ("llm_call_log", m.LlmCallLog), ("job_runs", m.JobRun), ("scrape_log", m.ScrapeLog),
@@ -580,7 +589,8 @@ def build_export(db, account_id, owner_id) -> "tempfile.SpooledTemporaryFile":
                 "Résumés and cover letters are included as JSON (json_data) only: their PDFs are "
                 "rendered on demand and never stored, so there are no PDF files to include.",
                 "Secret settings (API keys, passwords, tokens) are redacted as in the Settings "
-                "screen; the owner's settings are the install values.",
+                "screen, and so is a login inside the proxy address; the owner's settings are the "
+                "install values.",
                 "CLI logins (Codex and Antigravity homes) are not included; the Claude Code "
                 "token is a secret setting and is redacted.",
             ],

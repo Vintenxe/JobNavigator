@@ -4,12 +4,11 @@ import json
 import logging
 from urllib.parse import urlparse, parse_qs
 
-import httpx
-
 from backend.analyzer.location import COUNTRY_NAMES, SAFE_COUNTRY_CODES, fold, parse
 from backend.scraper._shared.urls import host_matches, path_contains
 from backend.scraper._shared.filters import _validate_job
 from backend.scraper._shared.errors import raise_if_board_gone
+from backend.scraper._shared.url_safety import public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.rippling")
 
@@ -100,12 +99,12 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
     filter_dept = filters.get("department", "").lower()
     filter_loc = filters.get("workLocation", "").lower()
 
-    logger.info(f"Rippling API: {api_url} dept_filter='{filter_dept}' loc_filter='{filter_loc}'")
+    logger.info(f"Rippling API: {api_url} filters={sorted(filters) or 'none'}")
 
     jobs = []
     rejected = []
 
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with public_client(timeout=30) as client:
         # Fetch all jobs — don't pass filter params (API ignores them)
         resp = await client.get(api_url)
         if resp.status_code != 200:

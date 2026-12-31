@@ -12,7 +12,7 @@ from backend.models.db import create_tables, SessionLocal, JobRun
 from backend.accounts.settings import get_install_setting, install_row, put_setting
 from backend.seed import run_seeds
 from backend.config import INITIAL_API_KEY, TELEGRAM_BOT_TOKEN
-from backend.job_monitor import launch_background, JobAlreadyRunningError, get_all_running, is_running, _get_running_by_job_type, cleanup_stale_runs, sanitize_run_error
+from backend.job_monitor import launch_background, JobAlreadyRunningError, get_all_running, is_running, _get_running_by_job_type, cleanup_stale_runs, sanitize_run_error, with_waiting
 
 from backend.api.routes_settings import router as settings_router
 from backend.api.routes_jobs import router as jobs_router
@@ -30,6 +30,7 @@ from backend.api.routes_llm import router as llm_router
 from backend.api.routes_accounts import router as accounts_router
 from backend.api.routes_gmail import router as gmail_router
 from backend.api.routes_generate_batch import router as generate_batch_router
+from backend.api.routes_config import router as config_router
 from backend.scraper._shared.link_kinds import job_link
 
 logging.basicConfig(level=logging.INFO)
@@ -40,6 +41,21 @@ logger = logging.getLogger("jobnavigator")
 # (R4-T5-03). The app logs its own outcomes for every outbound call it cares about.
 for _noisy in ("httpx", "httpcore"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
+
+
+class _DropQueryString(logging.Filter):
+    """uvicorn's access line prints the whole request target. Its query string can carry a signed
+    link token (`?link=`), Google's OAuth code and state, a tracer token or a search text."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # args: (client address, method, target, HTTP version, status)
+        if isinstance(record.args, tuple) and len(record.args) == 5 and isinstance(record.args[2], str):
+            client, method, target, *rest = record.args
+            record.args = (client, method, target.partition("?")[0], *rest)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_DropQueryString())
 
 
 @asynccontextmanager
@@ -723,6 +739,7 @@ app.include_router(llm_router, prefix="/api")
 app.include_router(accounts_router, prefix="/api")
 app.include_router(gmail_router, prefix="/api")
 app.include_router(generate_batch_router, prefix="/api")
+app.include_router(config_router, prefix="/api")
 
 # MCP server (read tools) for MCP clients; behind the same auth middleware as the API.
 try:
@@ -769,9 +786,15 @@ def health_check():
     it. Computed once per process (image_check.py).
     """
     from backend.image_check import image_status
+    from backend.seed import migration_failures
+    from backend.version import SCHEMA_REVISION
     status = image_status()
     return {
         "status": "ok", "service": "JobNavigator", "version": APP_VERSION,
+        # "degraded": a migration statement failed at startup (an index, say; a missing column
+        # stops startup instead). A count only: the statements are in the log.
+        "schema": {"revision": SCHEMA_REVISION, "status": "degraded" if migration_failures else "ok",
+                   "failed_statements": len(migration_failures)},
         "image_outdated": status["image_outdated"],
         "image_message": status["image_message"],
         "image_details": status["image_details"],
@@ -908,6 +931,9 @@ async def trigger_all_scrapes():
             if len(skipped) > 4:
                 shown += f", +{len(skipped) - 4} more"
             summary += f" - {len(skipped)} skipped: {shown}"
+        busy = outcome.get("already_running") or []
+        if busy:
+            summary += f" - {len(busy)} left out, already running: {', '.join(busy[:4])}"
         return summary
 
     try:
@@ -974,6 +1000,8 @@ async def trigger_h1b_refresh():
 async def trigger_analysis(job_id: str, depth: str = "full", body: dict = None):
     """Re-run resume scoring for a specific job. depth: 'light' or 'full' (default)."""
     import uuid as _uuid
+    # Anything but "full" has always scored as light; the run now says so too.
+    depth = "full" if depth.strip().lower() == "full" else "light"
     # uuid.UUID(job_id) used to be evaluated inside the launch_background(...)
     # call, so a malformed id raised ValueError instead of answering the way
     # every other id route does (R4-T1-23).
@@ -1040,7 +1068,9 @@ async def trigger_job_cleanup():
             if archive_days <= 0:
                 return "Disabled (job_archive_after_days = 0)"
             cutoff = dt.now(tz.utc) - timedelta(days=archive_days)
-            old_skipped = db.query(Job).filter(Job.status == "skip", Job.discovered_at < cutoff).all()
+            # A job someone applied to stays: the application needs its row.
+            old_skipped = db.query(Job).filter(Job.status == "skip", Job.discovered_at < cutoff,
+                                               ~Job.applications.any()).all()
             count = len(old_skipped)
             for job in old_skipped:
                 db.delete(job)
@@ -1231,8 +1261,8 @@ async def trigger_company_scrape(company_id: str, auto_score: bool = None):
                 import uuid as _uuid
                 should_score = auto_score if auto_score is not None else (c.auto_scoring_depth in ("light", "full"))
                 record_company_scrape_log(c.id, c.name, result or {}, db=db2, run_id=_uuid.uuid4())
-                if should_score and result and result.get("new_jobs", 0) > 0:
-                    from backend.analyzer.cv_scorer import analyze_unscored_jobs
+                from backend.analyzer.cv_scorer import analyze_unscored_jobs, pass_due
+                if should_score and result and pass_due(result.get("new_jobs", 0)):
                     await analyze_unscored_jobs(status="new")
                 if result:
                     return f"{company_name} - {result.get('jobs_found', 0)} seen, +{result.get('new_jobs', 0)} new"
@@ -1660,7 +1690,10 @@ def get_run_history(limit: Annotated[int, Query(ge=0, le=1000)] = 30, offset: in
                     job_type: str = None, status: str = None):
     """Return recent job run history, newest first.
 
-    `offset` skips that many rows so the dashboard can page ("Load more").
+    `offset` skips that many rows so the dashboard can page ("Load more"). `llm` is
+    {calls, cost_usd}: the calls of this account in the run and their estimated cost in US
+    dollars (0 for a subscription, a local model or a model without a known price); null when
+    the run made none, or ran before calls were recorded per run.
     """
     db = SessionLocal()
     try:
@@ -1673,7 +1706,8 @@ def get_run_history(limit: Annotated[int, Query(ge=0, le=1000)] = 30, offset: in
         member = _member_viewer(db)
         if member is None or (job_type and job_type != "scrape_all"):
             runs = q.offset(max(0, offset)).limit(limit).all()
-            return [_run_dict(r) for r in runs]
+            costs = _run_costs(db, runs)
+            return [_run_dict(r, costs) for r in runs]
         # QA V-03: a member also sees the install-level scheduled scrape_all runs (the
         # owner's rows), which ingest into every account — merged by start time.
         upto = max(0, offset) + limit
@@ -1682,13 +1716,27 @@ def get_run_history(limit: Annotated[int, Query(ge=0, le=1000)] = 30, offset: in
         runs = sorted(own + shared, key=lambda r: _utc_ts(r.started_at), reverse=True)
         runs = runs[max(0, offset):upto]
         shared_ids = {r.id for r in shared}
-        views = _member_views(db, [r for r in runs if r.id in shared_ids])
-        return [views.get(r.id) or _run_dict(r) for r in runs]
+        costs = _run_costs(db, runs)
+        views = _member_views(db, [r for r in runs if r.id in shared_ids], member, costs)
+        return [views.get(r.id) or _run_dict(r, costs) for r in runs]
     finally:
         db.close()
 
 
-def _run_dict(r) -> dict:
+def _run_costs(db, runs) -> dict:
+    """{run id: {"calls", "cost_usd"}} of the current account's model calls. A scheduled scrape
+    works for every account under one run, so the scoping keeps each one's cost its own."""
+    from sqlalchemy import func
+    from backend.models.db import LlmCallLog
+    ids = [r.id for r in runs]
+    if not ids:
+        return {}
+    rows = (db.query(LlmCallLog.run_id, func.count(LlmCallLog.id), func.sum(LlmCallLog.cost_usd))
+            .filter(LlmCallLog.run_id.in_(ids)).group_by(LlmCallLog.run_id).all())
+    return {rid: {"calls": int(calls), "cost_usd": round(float(cost or 0), 6)} for rid, calls, cost in rows}
+
+
+def _run_dict(r, costs: dict) -> dict:
     return {
         "id": str(r.id),
         "job_type": r.job_type,
@@ -1700,6 +1748,7 @@ def _run_dict(r) -> dict:
         "result_summary": r.result_summary,
         "error": sanitize_run_error(r.error),
         "meta": r.meta,
+        "llm": costs.get(r.id),
     }
 
 
@@ -1750,7 +1799,7 @@ def _install_scrape_runs(db, member, status=None, limit=30, run_id=None) -> list
     return runs
 
 
-def _member_views(db, runs) -> dict:
+def _member_views(db, runs, member, costs: dict) -> dict:
     """id → the member's view of install-level scheduled runs: timing and status kept,
     the summary rebuilt from the member's OWN ScrapeLog rows in the run's window, the
     error replaced by a generic line, meta dropped. Nothing of another account."""
@@ -1764,8 +1813,9 @@ def _member_views(db, runs) -> dict:
         lines = ["Summary unavailable"] * len(runs)
     out = {}
     for r, line in zip(runs, lines):
-        d = _run_dict(r)
-        d["result_summary"] = None if r.status == "running" else line
+        d = _run_dict(r, costs)
+        waiting = ((r.meta or {}).get("scoring_waiting") or {}).get(str(member)) or 0
+        d["result_summary"] = None if r.status == "running" else with_waiting(line, waiting)
         d["error"] = INSTALL_RUN_FAILED if (r.status == "failed" or r.error) else None
         d["meta"] = {"install_run": True}
         out[r.id] = d
@@ -1779,13 +1829,13 @@ def get_run_detail(run_id: str):
     try:
         r = db.query(JobRun).filter(JobRun.id == run_id).first()
         if r:
-            return _run_dict(r)
+            return _run_dict(r, _run_costs(db, [r]))
         member = _member_viewer(db)
         if member is not None:
             # QA V-03: a member may open an install-level scheduled run (its own part).
             shared = _install_scrape_runs(db, member, limit=1, run_id=run_id)
             if shared:
-                return _member_views(db, shared)[shared[0].id]
+                return _member_views(db, shared, member, _run_costs(db, shared))[shared[0].id]
         raise HTTPException(status_code=404, detail="Run not found")
     finally:
         db.close()
@@ -1831,6 +1881,7 @@ def get_scrape_log(
 ):
     """Raw scrape run history with per-search/company details, including per-board `source_breakdown`; optionally filtered to errored or 0-result (warning) runs."""
     from backend.models.db import ScrapeLog
+    from backend.redact import scrub
     db = SessionLocal()
     try:
         q = db.query(ScrapeLog)
@@ -1847,7 +1898,8 @@ def get_scrape_log(
                 "source": log.source,
                 "jobs_found": log.jobs_found,
                 "new_jobs": log.new_jobs,
-                "error": log.error,
+                "error": scrub(log.error),   # rows from before errors were scrubbed when written
+                "stopped": bool((log.query_breakdown or {}).get("stopped")),
                 "is_warning": log.is_warning,
                 "duration_seconds": log.duration_seconds,
                 # Per-board {seen, new, error?} — without it a run whose ZipRecruiter
@@ -1907,10 +1959,22 @@ def get_failing_entities(window: Annotated[int, Query(ge=1, le=100)] = 3):
     (R4-T1-10).
     """
     from backend.models.db import ScrapeLog, Company, Search, is_acknowledged
-    from backend.scraper.orchestrator import empty_sources, source_errors, source_label
+    from backend.redact import scrub
+    from backend.scraper._shared import cooldown
+    from backend.scraper.orchestrator import (cooldown_sources, empty_sources, only_waited, source_errors,
+                                              source_label)
     db = SessionLocal()
     try:
-        def _reason(entity_col, entity_id, acknowledged_at=None):
+        waiting = cooldown.waiting(None)
+
+        def _keeps_refusing(search):
+            """Its source refused `window` times in a row, whoever asked. A search that only waits
+            has one row for the whole wait, too few to say so."""
+            entry = next((waiting[k] for k in cooldown_sources(search)
+                          if k in waiting and waiting[k]["hits"] >= window), None)
+            return f"Its source keeps refusing: {cooldown.cooldown_text(entry)}" if entry else None
+
+        def _reason(entity_col, entity_id, acknowledged_at=None, search=None):
             recent = (db.query(ScrapeLog).filter(entity_col == entity_id)
                       .order_by(ScrapeLog.ran_at.desc()).limit(window).all())
             # Acknowledging reads healthy until something *newer* than the
@@ -1925,9 +1989,11 @@ def get_failing_entities(window: Annotated[int, Query(ge=1, le=100)] = 3):
                     return " · ".join(
                         f"{source_label(k)} failed ({e})" for k, e in failed
                     ) + " on the last run"
+                if search is not None and only_waited(recent[0]) and (refusing := _keeps_refusing(search)):
+                    return refusing
             if len(recent) < window or not all(r.error or r.is_warning for r in recent):
                 return None
-            err = next((r.error for r in recent if r.error), None)
+            err = scrub(next((r.error for r in recent if r.error), None))
             if err:
                 return err[:160]
             # is_warning also covers "one board returned nothing while the others
@@ -1953,7 +2019,7 @@ def get_failing_entities(window: Annotated[int, Query(ge=1, le=100)] = 3):
 
         searches = []
         for s in db.query(Search).filter(Search.active == True).all():
-            reason = _reason(ScrapeLog.search_id, s.id, s.warning_acknowledged_at)
+            reason = _reason(ScrapeLog.search_id, s.id, s.warning_acknowledged_at, s)
             if reason:
                 searches.append({"id": str(s.id), "name": s.name, "reason": reason})
 

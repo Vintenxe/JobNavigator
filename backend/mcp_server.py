@@ -101,6 +101,16 @@ async def list_jobs(
     open_state: Optional[Literal["open", "closed"]] = None,
     apply_ats: Optional[str] = None,
     needs_account: Optional[bool] = None,
+    min_salary: Optional[int] = None,
+    max_salary: Optional[int] = None,
+    include_unknown_salary: Optional[bool] = None,
+    salary_state: Optional[str] = None,
+    employment_type: Optional[str] = None,
+    clearance: Optional[str] = None,
+    posted_within: Optional[str] = None,
+    score_state: Optional[str] = None,
+    matched_search: Optional[str] = None,
+    possible_copy: Optional[bool] = None,
     sort_by: Literal["date", "score", "salary", "company"] = "date",
     fields: Optional[str] = None,
     limit: int = 20,
@@ -121,6 +131,17 @@ async def list_jobs(
     `needs_account=false` keeps forms that usually need no account. A row also has
     `needs_linkedin_session`.
 
+    Facts of the posting; each list is comma-separated and has `unknown` for the jobs that do not
+    say. `min_salary` / `max_salary` are US dollars a year and leave out jobs without such a
+    figure unless `include_unknown_salary=true`. `salary_state`: `posted`, `estimated` (from H-1B
+    filings, not the posting), `unknown`; a row's `pay` is the stated pay in its own currency and
+    period. `employment_type`: `fulltime`, `parttime`, `contract`, `temporary`, `internship`,
+    `perdiem`. `clearance`: `none_required`, `public_trust`, `confidential`, `secret`, `top_secret`,
+    `ts_sci`, `unspecified`, or `any`; `get_job` has the sentence behind it. `posted_within`: days,
+    for example `7` or `7,unknown`. `score_state`: `unscored`, `scoring`, `failed`, `scored`,
+    `stale`, `skipped`. `matched_search`: ids of searches that found the job, also the later ones
+    (`none` = no search). `possible_copy=true` keeps the jobs that may repeat another one.
+
     A full row is about 1.2 KB. For more than 20 rows, give `fields`: a comma-separated
     list of the row keys to keep, for example
     `id,company,title,best_score,status,link,apply_ats,needs_account,open_state,discovered_at`.
@@ -129,19 +150,33 @@ async def list_jobs(
                       min_score=min_score, max_score=max_score, search_id=search_id,
                       source=source, saved=saved, remote=remote, location=location,
                       title_search=title_search, open_state=open_state, apply_ats=apply_ats,
-                      needs_account=needs_account, sort_by=sort_by, fields=fields,
+                      needs_account=needs_account, min_salary=min_salary, max_salary=max_salary,
+                      include_unknown_salary=include_unknown_salary, salary_state=salary_state,
+                      employment_type=employment_type, clearance=clearance, posted_within=posted_within,
+                      score_state=score_state, matched_search=matched_search,
+                      possible_copy=possible_copy, sort_by=sort_by, fields=fields,
                       limit=limit, offset=offset)
 
 
 @_read_tool
 async def get_job(ctx: Context, job_id: str) -> str:
-    """One job with all fields: description, scores, scoring report, H-1B data."""
+    """One job with all fields: description, scores, scoring report, H-1B data.
+
+    `score_meta` says for each resume what its score was made with: `depth`, `scored_at`,
+    `model`, whether the stored report belongs to that score (`report_current`) and, in
+    `stale`, what changed since (resume, candidate context, posting or rubric). A stale
+    score stays until `score_job` runs again.
+    """
     return await _get(ctx, f"/api/jobs/{job_id}")
 
 
 @_read_tool
 async def list_searches(ctx: Context, brief: bool = True) -> str:
     """All job-board searches with their configuration and the result of the last run.
+
+    `query_plan` says how many queries a run makes. `last_query_breakdown` is the last run per
+    term and board (null when it made one query and left nothing out). `cooldowns` are the boards that are left
+    alone for a while after they refused a request.
 
     `brief=false` adds the title and company filter lists of each search; they are long
     and often the same on each search.
@@ -265,7 +300,13 @@ async def list_cover_letters(ctx: Context, job_id: Optional[str] = None) -> str:
 
 @_read_tool
 async def get_resume(ctx: Context, resume_id: str) -> str:
-    """One resume with its content (`json_data`: header, summary, experience, skills)."""
+    """One resume with its content (`json_data`: header, summary, experience, skills,
+    education, projects, publications, and `custom_sections` when it has some).
+
+    `section_layout`, when present, gives the order of the sections and marks a hidden one
+    with `"hidden": true`: a hidden section is not printed, scored or tailored, so do not
+    use its content. `suggested_bullets` are questions to the user, not facts.
+    `_tailor_review` lists claims of the last tailor that nothing in the resume shows."""
     return await _get(ctx, f"/api/resumes/{resume_id}")
 
 
@@ -277,7 +318,12 @@ async def get_cover_letter(ctx: Context, cover_letter_id: str) -> str:
 
 @_read_tool
 async def get_persona(ctx: Context) -> str:
-    """The Persona of the account: contact data and career facts for application forms."""
+    """The Persona of the account: contact data and career facts for application forms, and
+    `scoring_profile`, the facts and preferences that only job scoring reads.
+
+    In `resume_content`, a section that `section_layout` marks with `"hidden": true` is kept
+    for editing only: do not use its content in a form, a letter or an answer.
+    `suggested_bullets` are questions to the user, not facts."""
     return await _get(ctx, "/api/persona")
 
 
@@ -318,17 +364,20 @@ async def _signed_link(ctx: Context, path: str, **body) -> str:
 
 @_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
 async def update_jobs(ctx: Context, job_ids: list[str], status: Optional[str] = None,
-                      saved: Optional[bool] = None, seen: Optional[bool] = None) -> str:
+                      saved: Optional[bool] = None, seen: Optional[bool] = None,
+                      ignored_reason: Optional[str] = None) -> str:
     """Set `status`, `saved` or `seen` on many jobs in one call.
 
     Usual `status` values: `new`, `saved`, `applied`, `skip`. The reply has `updated`
     (a count), `not_found` (ids) and `previous` ({job_id: the values before this call}).
-    Keep `previous` to undo the change. For an application that was sent, use
+    Keep `previous` to undo the change: send the old values back, `ignored_reason` too when it
+    is there (it is used only together with the status `ignored`). For an application that was sent, use
     `mark_job_applied`: this tool sets the status only and creates no application.
     """
     updates = _present({"status": status, "saved": saved, "seen": seen})
     if not updates:
         raise ToolError("Give at least one of status, saved, seen")
+    updates.update(_present({"ignored_reason": ignored_reason}))
     return await _post(ctx, "/api/jobs/bulk-update", job_ids=job_ids, updates=updates)
 
 
@@ -492,6 +541,12 @@ async def create_base_resume(ctx: Context, name: str, json_data: dict,
     """Create a base resume from structured content (`json_data`, the shape that
     `get_resume` shows: header, summary, experience, skills). To start from a PDF, use
     `get_upload_link` with target `resume` instead.
+
+    Optional: `custom_sections`, a list of `{"title": "Certifications", "items": [...]}`,
+    where an item is `{"type": "text", "text": "..."}`, `{"type": "bullets", "bullets":
+    ["..."]}` or `{"type": "entry", "title", "subtitle", "date", "location",
+    "description", "bullets"}`; and `section_layout`, a list of `{"id": "skills",
+    "hidden": true, "label": "..."}` in print order.
     """
     return await _post(ctx, "/api/resumes", name=name, json_data=json_data, template=template,
                        is_base=True)
@@ -532,6 +587,15 @@ async def update_persona(ctx: Context, updates: dict) -> str:
     Each part in `updates` is replaced as a whole: read it with `get_persona`, change it,
     and send all of that part. A part that is not in `updates` stays. An unknown key
     gives a 400.
+
+    `scoring_profile` holds what the user confirms for scoring, every key optional:
+    `clearance` {level, status, detail, confirmed_on}, `certifications` [{name, status: earned,
+    in_progress or planned, date}], `employment_types`, `min_compensation` with
+    `compensation_currency` and `compensation_period` (year or hour),
+    `hourly_annualization_hours`, `benefits_required`, `benefits_notes`, `relocation`
+    (nationwide, listed or no), `relocation_places`, `work_arrangements`, `availability`,
+    `objectives`. Send only what the user has said, never a guess; a missing key means
+    unknown. A value that cannot be used gives a 422 that names the field.
     """
     if not updates:
         raise ToolError("Give at least one part in updates")
@@ -571,12 +635,28 @@ async def create_search(ctx: Context, search: dict) -> str:
     """Create a job-board search. `search` has the fields of a `list_searches` row.
 
     `name` is required. Usual fields: `search_mode` (`keyword` by default; for example
-    `creative`, `himalayas`, `eluta`, `hiring_cafe`, `remote_rocketship`, `linkedin_personal`), `search_term`, `direct_url`,
+    `creative`, `himalayas`, `eluta`, `hiring_cafe`, `remote_rocketship`, `usajobs`, `linkedin_personal`), `search_term`, `direct_url`,
     `location`, `country`, `is_remote`, `sources`, `title_include_keywords`,
-    `title_exclude_keywords` (default `intern`, `junior`, `associate`), `hours_old`,
+    `title_exclude_keywords` (empty by default), `hours_old`,
     `results_wanted`, `run_interval_minutes`, `auto_scoring_depth`, `active`. A field
-    that is not given gets its default; a paid mode (`apify`) starts paused. The API
-    refuses an unknown mode, board or country with a 400.
+    that is not given gets its default; a paid mode (`apify`) and one that needs the
+    account's own key (`usajobs`) start paused. The API refuses an unknown mode, board or
+    country with a 400.
+
+    A `usajobs` search takes `source_options`: `series` (["2210"]), `hiring_paths` (`public`,
+    `vet`, `nguard`, `disability`, `native`), `clearances` (codes "0" to "8"), `agencies`,
+    `pay_min`, `pay_max` (US dollars a year) and `posted_within_days` (1-60).
+
+    `search_term` is one literal query, commas and OR included. A `keyword` search can ask
+    several: `search_terms` is a list of `{"term", "enabled"}` (at most 25 terms of 200
+    characters), `job_types` a list of `fulltime`, `contract`, `parttime`, `internship`.
+    Each term is asked once per employment type, on each board, for up to `results_wanted`
+    results; `group_budget` limits the new jobs of one run (500 when empty). A job that
+    several terms find is stored and scored once. `category` (text) and `priority`
+    (0-999, lower first) order the list. Bad values give a 422 that says why.
+
+    `selected_resume_ids` (ids of your base résumés, or "persona") says which résumés the
+    jobs of this search are scored against, unless the company has its own; empty = the default.
     """
     return await _request(ctx, "POST", "/api/searches", body=search)
 
@@ -585,8 +665,10 @@ async def create_search(ctx: Context, search: dict) -> str:
 async def update_search(ctx: Context, search_id: str, updates: dict) -> str:
     """Change the fields in `updates` on one search (the same fields as `create_search`).
 
-    A list field such as `title_include_keywords` is replaced, not merged. `active=false`
-    pauses the search. The reply is the search after the change.
+    A list field such as `title_include_keywords` or `search_terms` is replaced, not merged.
+    `search_terms: null` goes back to the one `search_term`; a new `search_term` alone also
+    replaces the list. `active=false` pauses the search. The reply is the search after the
+    change.
     """
     if not updates:
         raise ToolError("Give at least one field in updates")
@@ -598,7 +680,9 @@ async def run_search(ctx: Context, search_id: str) -> str:
     """Start one search now in the background. The reply has `run_id`; wait with `get_run`.
 
     A paid mode (`apify`) costs money on each run. A search whose run is in progress,
-    or a scheduled scrape in progress, gives a 409.
+    or a scheduled scrape in progress, gives a 409. A search with several terms asks each
+    board once per term. A board that refused an earlier request (429, 403) is left out
+    until its wait is over.
     """
     return await _request(ctx, "POST", f"/api/searches/{search_id}/run")
 
@@ -674,7 +758,8 @@ async def get_batch(ctx: Context, batch_id: str, state: str = "none") -> str:
 
     `state` chooses the jobs in the reply: `none` (the default: counts only), `done`,
     `failed`, `cancelled`, `skipped`, `queued`, `tailoring`, `scoring`, `cover_letter`.
-    A `done` or `skipped` job has `resume_id` and `cover_letter_id`; a `failed` job has
+    A `done` or `skipped` job has `resume_id` and `cover_letter_id`, and `claims_to_check` when the
+    letter says things the resume does not show (`_claims` of the letter); a `failed` job has
     `step` and `error`; a started job has `started_at`, and each job in a final state
     has `finished_at`. A job with `letter_only` had its resume (`only_missing`) and got
     the letter only. When `status` is not `running`, a job that is not `done` or
@@ -773,8 +858,10 @@ async def score_job(ctx: Context, job_id: str, depth: Literal["light", "full"] =
     """Start a background LLM run that scores the base resumes against one job again.
 
     The reply has `run_id`; wait with `get_run`, then read the scores with `get_job`.
-    The new scores replace the old ones. A scoring run of the same job in progress gives
-    a 409.
+    The new scores replace the old ones of the same resumes. `light` gives numbers only and
+    leaves an earlier report, marked as not current; `full` also writes the report of the
+    best resume. When a run fails, the earlier scores stay. A scoring run of the same job in
+    progress gives a 409.
     """
     return await _request(ctx, "POST", f"/api/analyze/{job_id}", params={"depth": depth})
 

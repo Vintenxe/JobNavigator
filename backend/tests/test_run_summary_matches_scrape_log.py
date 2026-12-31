@@ -1,20 +1,15 @@
 """The run summary must agree with the ScrapeLog row and with the rows the run actually stored: `_run_sync` counts title-filtered postings (still stored as `ignored`) into `ignored_jobs` and a per-board `filtered` entry, and the summary is built by reading the log row back so it cannot drift from the audit trail."""
-import sys
-import types
-
 import pytest
 
 from backend.models.db import Job, ScrapeLog, Search
 
 
-def _fake_jobspy(rows):
-    """Stand-in `jobspy` module whose scrape_jobs returns `rows`."""
+def _fake_jobspy(monkeypatch, rows):
+    """jobspy.scrape_jobs returns `rows`. The real package stays loaded (compose_location() reads
+    jobspy.model) and pytest puts its scrape_jobs back."""
+    import jobspy
     import pandas as pd
-
-    mod = types.ModuleType("jobspy")
-    mod.scrape_jobs = lambda **kwargs: pd.DataFrame(rows)
-    sys.modules["jobspy"] = mod
-    return mod
+    monkeypatch.setattr(jobspy, "scrape_jobs", lambda **kwargs: pd.DataFrame(rows))
 
 
 def _row(site, title, company, url):
@@ -37,11 +32,11 @@ def _search(db, sources, exclude=None):
 
 # ── the counters ────────────────────────────────────────────────────────────
 
-def test_every_stored_row_is_accounted_for(test_db):
+def test_every_stored_row_is_accounted_for(test_db, monkeypatch):
     """new_jobs + ignored_jobs == the rows the run actually inserted; two of the five postings are rejected by the title filter and stored `ignored`."""
     from backend.scraper.sources.jobspy import _run_sync
 
-    _fake_jobspy([
+    _fake_jobspy(monkeypatch, [
         _row("indeed", "Program Manager", "Acme", "https://indeed.test/a"),
         _row("indeed", "Delivery Manager", "Acme", "https://indeed.test/b"),
         _row("indeed", "Senior Program Manager", "Beta", "https://indeed.test/c"),
@@ -63,11 +58,11 @@ def test_every_stored_row_is_accounted_for(test_db):
     assert result["new_jobs"] + result["ignored_jobs"] == len(stored) == 5
 
 
-def test_filtered_rows_ride_into_the_per_board_breakdown(test_db):
+def test_filtered_rows_ride_into_the_per_board_breakdown(test_db, monkeypatch):
     from backend.scraper.sources.jobspy import _run_sync
     from backend.scraper.orchestrator import filtered_count
 
-    _fake_jobspy([
+    _fake_jobspy(monkeypatch, [
         _row("indeed", "Program Manager", "Acme", "https://indeed.test/a"),
         _row("indeed", "Sales Intern", "Gamma", "https://indeed.test/e"),
         _row("linkedin", "Product Intern", "Delta", "https://linkedin.test/f"),
@@ -83,11 +78,11 @@ def test_filtered_rows_ride_into_the_per_board_breakdown(test_db):
     assert filtered_count(bd) == result["ignored_jobs"] == 2
 
 
-def test_no_filtered_key_when_nothing_was_rejected(test_db):
+def test_no_filtered_key_when_nothing_was_rejected(test_db, monkeypatch):
     from backend.scraper.sources.jobspy import _run_sync
     from backend.scraper.orchestrator import filtered_count
 
-    _fake_jobspy([_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")])
+    _fake_jobspy(monkeypatch, [_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")])
     search = _search(test_db, ["indeed"])
 
     result = _run_sync(search)
@@ -114,7 +109,7 @@ async def _run_and_summarize(test_db, monkeypatch, search):
 
 @pytest.mark.asyncio
 async def test_summary_counts_equal_the_scrape_log_counts(test_db, monkeypatch):
-    _fake_jobspy([
+    _fake_jobspy(monkeypatch, [
         _row("indeed", "Program Manager", "Acme", "https://indeed.test/a"),
         _row("indeed", "Delivery Manager", "Acme", "https://indeed.test/b"),
         _row("indeed", "Senior Program Manager", "Beta", "https://indeed.test/c"),
@@ -137,7 +132,7 @@ async def test_summary_counts_equal_the_scrape_log_counts(test_db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_summary_says_nothing_about_filtering_when_there_was_none(test_db, monkeypatch):
-    _fake_jobspy([
+    _fake_jobspy(monkeypatch, [
         _row("indeed", "Program Manager", "Acme", "https://indeed.test/a"),
         _row("indeed", "Delivery Manager", "Acme", "https://indeed.test/b"),
     ])

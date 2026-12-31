@@ -43,6 +43,7 @@ class SearchMode:
     extension: bool = False           # a seeded browser-extension search: jobs arrive by push
     shareable: bool = False           # one fetch may feed several accounts (targets.py)
     takes_proxy: bool = False         # run(search, proxy_url=...)
+    stops_itself: bool = False        # run() reads run_control; the others are cancelled on a stop
     background_test: bool = False     # Test runs as a task and returns a run_id to poll
     uses_country: bool = False        # location + country go to the board and must agree
     boards: Optional[str] = None      # what `sources` holds: "jobspy" | "apify" | "collections" | "creative" | None
@@ -50,9 +51,21 @@ class SearchMode:
     needs_query: bool = False         # cannot run without a search term or direct_url
     needs_term: bool = False          # cannot run without a search term
     paid: bool = False                # bills per run: new, switched and copied searches start paused
+    needs_key: bool = False           # asks with a key each account sets in Settings: they start paused too
+    own_login: bool = False           # a refusal (429 / 403) concerns the account that asked, not the others
     # Shared fetch (targets.search_fetch_params): the fields a shared fetch takes at the largest
     # value among its subscribers, each account trimming its own copy; (field, default) pairs.
     fetch_params: tuple = ()
+
+    @property
+    def asks_boards(self) -> bool:
+        """`sources` names boards that are asked, and refuse, one by one."""
+        return self.boards in ("jobspy", "creative")
+
+    @property
+    def starts_paused(self) -> bool:
+        """A new, switched or copied search waits until the user resumes it."""
+        return self.paid or self.needs_key
 
     @property
     def runnable(self) -> bool:
@@ -65,15 +78,15 @@ class SearchMode:
 
 SEARCH_MODES: dict[str, SearchMode] = {m.key: m for m in (
     SearchMode("keyword", "Keyword (JobSpy)", "jobspy", log_source="jobspy", shareable=True,
-               takes_proxy=True, uses_country=True, boards="jobspy",
+               takes_proxy=True, uses_country=True, boards="jobspy", stops_itself=True,
                fetch_params=(("results_wanted", 50), ("hours_old", 24))),
     SearchMode("levels_fyi", "Levels.fyi", "levelsfyi", shareable=True, background_test=True,
                needs_url=True),
     # The account's own LinkedIn session: never shared.
     SearchMode("linkedin_personal", "LinkedIn Personal", "linkedin_personal", background_test=True,
-               boards="collections"),
+               boards="collections", own_login=True),
     # The account's own Jobright session: never shared.
-    SearchMode("jobright", "Jobright.ai", "jobright", background_test=True),
+    SearchMode("jobright", "Jobright.ai", "jobright", background_test=True, own_login=True),
     SearchMode("freehire", "freehire.me", "freehire", shareable=True, background_test=True,
                needs_query=True, fetch_params=(("results_wanted", 100),)),
     # Never shared: each account's run is billed to its own Apify token.
@@ -94,6 +107,9 @@ SEARCH_MODES: dict[str, SearchMode] = {m.key: m for m in (
     SearchMode("hiring_cafe", "hiring.cafe", "hiring_cafe", background_test=True, needs_url=True),
     # A Remote Rocketship search link; every job carries the employer's posting (sources/remote_rocketship.py).
     SearchMode("remote_rocketship", "Remote Rocketship", "remote_rocketship", background_test=True, needs_url=True),
+    # The official Search API of USAJOBS, with the account's own key: never shared.
+    SearchMode("usajobs", "USAJOBS", "usajobs", background_test=True, needs_key=True,
+               own_login=True),
     SearchMode("linkedin_extension", "LinkedIn Extension", extension=True),
     SearchMode("extension", "Extension", extension=True),
 )}
@@ -168,8 +184,17 @@ def config_error(search) -> Optional[str]:
             return "Apify needs a search term before it can run"
         if not configured_presets(search):
             return "Apify needs at least one board before it can run"
+    if mode.boards == "jobspy":
+        from backend.scraper.query_plan import effective_terms
+        if not effective_terms(search):
+            return "Every term of this search is turned off; turn one on before it can run"
     if mode.needs_term and not (search.search_term or "").strip():
         return f"{mode.label} needs a search term before it can run"
+    if mode.key == "usajobs":
+        from backend.scraper.source_options import options_of
+        if not ((search.search_term or "").strip() or options_of(search).get("series")
+                or options_of(search).get("agencies")):
+            return f"{mode.label} needs a keyword, an occupational series or an agency before it can run"
     if mode.boards == "creative" and not any(s in CREATIVE_BOARDS for s in (search.sources or [])):
         return f"{mode.label} needs at least one board before it can run"
     return None

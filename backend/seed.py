@@ -7,6 +7,7 @@ from backend.models.db import SessionLocal, Setting, Company, Search, Resume
 from backend.accounts.settings import install_row, put_setting
 from sqlalchemy import text
 from backend.analyzer.llm_client import LOCAL_LLM_URLS, REASONING_EFFORTS
+from backend.analyzer.scoring_context import JOB_TEXT_CHARS_BOUNDS
 
 logger = logging.getLogger("jobnavigator.seed")
 
@@ -47,9 +48,12 @@ DEFAULT_SETTINGS = {
     "jobright_session_obtained_at": ("", "UTC ISO timestamp of the last successful Jobright login. Read-only; set by the scraper."),
     # Billed per result by Apify; `_api_key` suffix keeps it redacted on GET /settings.
     "apify_api_key": ("", "Apify API token for the Apify search mode"),
+    "usajobs_api_key": ("", "USAJOBS API key for the USAJOBS search mode (empty = USAJOBS_API_KEY from .env, for the owner only)"),
+    "usajobs_email": ("", "The email the USAJOBS API key was requested with; sent with every request (empty = USAJOBS_EMAIL from .env, for the owner only)"),
     "reject_cron": ("0 4 * * *", "Auto-reject cron (min hour day month dow). Empty = disabled"),
     "dedup_copy_link": ("ignored", "A copy of a posting under another link in the same city: ignored or new"),
     "dedup_copy_city": ("ignored", "A copy of a posting or role in another city: ignored or new"),
+    "dedup_distinct_requisitions": ("new", "An identical text under another requisition number: new (stays in the feed, marked as a possible repeat) or follow (the dedup_copy settings decide)"),
     "dedup_copy_repost": ("ignored", "The same role reposted under a new id in the same city: ignored or new"),
     # telemetry/level.py: the owner's choice, empty until asked (JN_TELEMETRY overrides it)
     "telemetry_level": ("", "Telemetry: full (Yes) or essentials; empty = not asked yet"),
@@ -183,11 +187,15 @@ DEFAULT_SETTINGS = {
         {"provider": "openrouter", "model": "mistralai/mistral-large-2512"},
     ]), "Known LLM models per provider (JSON array, user can add custom entries)"),
     "scoring_max_concurrent": ("5", "Max parallel scoring jobs (others queue until a slot opens)"),
+    "scoring_max_jobs_per_pass": ("0", "The most jobs one automatic scoring pass scores; the rest wait for the next pass. 0 = no limit. Jobs scored by hand are not counted"),
     "tailoring_max_concurrent": ("2", "Max concurrent resume-tailoring LLM calls"),
     "scrape_max_concurrent": ("1", "Scrapes at once, 1 or 2: Run all, one company, one search and the scheduled scrape; others wait their turn"),
     "tailor_auto_quick_score": ("light", "After tailoring finishes, auto-launch a score chain. Values: 'off' | 'light' | 'full'. Default 'light'. Legacy 'true'='light', 'false'='off'."),
     "prompt_caching_enabled": ("true", "Use Anthropic prompt caching on resume scoring (claude_api only; ~50% cheaper input tokens on same-batch calls). Set false to disable as a rollback lever."),
     "scoring_default_depth": ("light", "Default scoring depth: light or full"),
+    "scoring_candidate_context": ("true", "Send the job-relevant facts confirmed in the Persona (scoring profile, availability, and work authorization when the posting asks for it) with each scoring call: true or false"),
+    "scoring_job_text_chars": ("8000", "How many characters of a posting a scoring call may send (2000-60000). A longer posting keeps its start and the parts on requirements, pay, clearance and employment terms; more characters cost more input tokens"),
+    "scoring_full_scope": ("best", "A Full run over several résumés: best (one call, the report describes the best résumé) or each (one call and one report per résumé)"),
     # Dashboard-only switch: the Jobs pane reads it, nothing on the backend does.
     # The zoom LEVEL itself is per-browser (localStorage), never a setting.
     "feed_zoom_floater": ("true", "Show the + / - zoom control on postings in the Jobs pane"),
@@ -222,8 +230,8 @@ DEFAULT_SETTINGS = {
     "cv_tailor_llm_provider": ("", "LLM provider for resume tailoring (empty = use primary llm_provider)"),
     "cv_tailor_llm_model": ("", "LLM model for resume tailoring (empty = use primary llm_model)"),
     "cv_tailor_llm_effort": ("", "Reasoning effort for resume tailoring (empty = the Primary's on the same provider, else the model's default)"),
-    "cv_tailor_prompt": ("Tailor this resume for the job description below. Aim for a resume a recruiter reading this job description sees as written for it: use the job's own words for what the candidate has done, and lead with what this job cares about most.\n\nRules for summary:\n- Rewrite it for this role: open with the job's role title (or the closest true equivalent) and the candidate's years and domain, then name the 3-5 job requirements the resume best supports, in the job's own terms\n- Keep it to 2-4 sentences\n\nRules for MAIN bullets[]:\n- Rewrite every bullet that relates to any requirement, responsibility or theme of the job. Leave a bullet unchanged only when nothing in the job relates to it\n- Use the job's exact terms wherever the candidate's work is an instance of them (e.g. \"identity checks\" becomes \"ID&V\" when the job says ID&V; \"customer setup\" becomes \"client onboarding\" when the job says client onboarding)\n- Reframe each rewritten bullet from the job's angle: put the part this job cares about first, and the rest after\n- Keep the same number of bullets per experience entry, in the same order - do not add, remove or reorder\n- Keep every fact: no new employers, products, tools, scopes, outcomes or numbers. Every number stays exactly as the resume gives it\n- VERIFICATION: every bullet must rest on a fact the resume states. Wording, angle, emphasis and terminology may change freely; facts may not\n- Preserve all company names, titles, dates, locations, education exactly\n- Do NOT use em-dashes or unicode special characters. Use regular hyphens (-) and ASCII only\n- Preserve **bold** formatting (double asterisks) from the original bullets. For reformulated bullets, wrap the strongest metric or achievement in **bold** (e.g. **reduced error rates by 30%**). Each bullet should have at most one bold highlight\n\nRules for skills:\n- Keep every row label as it is. Within each row and across rows, put the job-relevant items first\n- You may add a job term to a row when the resume's experience clearly shows it (a bullet about building KYC flows supports \"KYC\"). NEVER add a skill nothing in the resume shows\n\nRules for suggested_bullets[] (gap-fillers - DIFFERENT from main bullets):\n- For each experience entry, generate 1-2 PLAUSIBLE STAR-format bullets that cover job keywords/skills no existing bullet in this role covers\n- These MAY invent realistic, believable facts/metrics that someone in this role/title at this company at this seniority would credibly have done\n- Specifically target keywords from the job that no existing bullet mentions\n- Use STAR format: strong action verb, context, concrete (possibly invented) metric or outcome\n- The user reviews these in a diff modal and accepts/rejects each - they know suggestions are speculative gap-fillers\n- Wrap the strongest metric in **bold** (one per bullet)\n- Skip a role entirely if no keyword gap exists for it\n\nResume:\n{resume_json}\n\nJob Description:\n{job_description}\n\nReturn ONLY this JSON:\n{\"summary\": \"rewritten summary\", \"experience\": [{\"company\": \"unchanged\", \"title\": \"unchanged\", \"location\": \"unchanged\", \"date\": \"unchanged\", \"description\": \"unchanged or null\", \"bullets\": [\"rewritten or unchanged bullet from existing content\"], \"suggested_bullets\": [\"plausible gap-filler covering missing job keyword\"]}], \"skills\": {\"unchanged label\": \"reordered value, job terms the resume shows added\"}}", "Editable resume tailoring LLM prompt template"),
-    "persona_tailor_prompt": ("Tailor a FOCUSED resume from this rich candidate profile, targeted at the job description below.\n\nThe candidate profile is a deep pool - most roles have many bullets. SELECT only the strongest aligned with the JD; drop the rest.\n\nRules for MAIN bullets[]:\n- Rewrite the summary to target this specific role (2-4 sentences, lead with the most relevant strength)\n- For each experience entry: SELECT only 3-5 bullets (max 6 for the most senior/recent role) that best match JD keywords and required skills\n- Reformulate each selected bullet to use the JD's exact vocabulary where possible\n- Reorder skills to prioritize JD-relevant ones first; cap at 6 categories\n- Do NOT invent new experience, skills, or facts in the main bullets. Only reframe existing content from the candidate profile\n- NEVER add skills the candidate does not have\n- Preserve all company names, titles, dates, locations, education exactly\n- Do NOT use em-dashes or unicode special characters. Use regular hyphens (-) and ASCII only\n- Preserve **bold** formatting. For reformulated bullets, wrap the strongest metric in **bold** (one per bullet)\n- VERIFICATION: every selected/reformulated bullet must be traceable to the candidate profile\n\nRules for suggested_bullets[] (gap-fillers - DIFFERENT from main bullets):\n- For each experience entry, generate 1-2 PLAUSIBLE STAR-format bullets that cover JD keywords/skills no main bullet (selected from the pool) covers\n- These MAY invent realistic, believable facts/metrics that someone in this role at this company at this seniority would credibly have done\n- Specifically target JD keywords that no main bullet mentions\n- STAR format: strong action verb, context, concrete (possibly invented) metric or outcome\n- The user reviews these in a diff modal and accepts/rejects each\n- Wrap the strongest metric in **bold** (one per bullet)\n- Skip a role if no JD keyword gap exists\n\nCandidate Profile:\n{resume_json}\n\nJob Description:\n{job_description}\n\nReturn ONLY this JSON:\n{\"summary\": \"rewritten summary\", \"experience\": [{\"company\": \"unchanged\", \"title\": \"unchanged\", \"location\": \"unchanged\", \"date\": \"unchanged\", \"description\": \"unchanged or null\", \"bullets\": [\"selected + reformulated bullet from candidate profile\"], \"suggested_bullets\": [\"plausible gap-filler covering missing JD keyword\"]}], \"skills\": {\"reordered label\": \"reordered value\"}}", "Editable Persona tailoring LLM prompt template - used when base_resume_id='persona' to constrain bullet selection from the rich pool"),
+    "cv_tailor_prompt": ("Tailor this resume for the job description below. Aim for a resume a recruiter reading this job description sees as written for it: use the job's own words for what the candidate has done, and lead with what this job cares about most.\n\nRules for summary:\n- Rewrite it for this role: open with the job's role title (or the closest true equivalent) and the candidate's years and domain, then name the 3-5 job requirements the resume best supports, in the job's own terms\n- Keep it to 2-4 sentences\n\nRules for MAIN bullets[]:\n- Rewrite every bullet that relates to any requirement, responsibility or theme of the job. Leave a bullet unchanged only when nothing in the job relates to it\n- Use the job's exact terms wherever the candidate's work is an instance of them (e.g. \"identity checks\" becomes \"ID&V\" when the job says ID&V; \"customer setup\" becomes \"client onboarding\" when the job says client onboarding)\n- Reframe each rewritten bullet from the job's angle: put the part this job cares about first, and the rest after\n- Keep the same number of bullets per experience entry, in the same order - do not add, remove or reorder\n- Keep every fact: no new employers, products, tools, scopes, outcomes or numbers. Every number stays exactly as the resume gives it\n- VERIFICATION: every bullet must rest on a fact the resume states. Wording, angle, emphasis and terminology may change freely; facts may not\n- Preserve all company names, titles, dates, locations, education exactly\n- Do NOT use em-dashes or unicode special characters. Use regular hyphens (-) and ASCII only\n- Preserve **bold** formatting (double asterisks) from the original bullets. For reformulated bullets, wrap the strongest metric or achievement in **bold** (e.g. **reduced error rates by 30%**). Each bullet should have at most one bold highlight\n\nRules for skills:\n- Keep every row label as it is. Within each row and across rows, put the job-relevant items first\n- You may add a job term to a row when the resume's experience clearly shows it (a bullet about building KYC flows supports \"KYC\"). NEVER add a skill nothing in the resume shows\n\nRules for suggested_bullets[] (QUESTIONS to the candidate - never resume text):\n- For each experience entry, write 0-2 short questions that ask for evidence of a job requirement no bullet of this role shows, e.g. \"The job asks for vendor management. Did you manage vendors in this role? If so, which ones, and what changed as a result?\"\n- Never state or imply that the candidate did it: no claim, no number, no tool or outcome as if it had happened\n- The candidate answers in their own words before anything reaches the resume\n- Leave the list empty when the role has no gap\n\nResume:\n{resume_json}\n\nJob Description:\n{job_description}\n\nReturn ONLY this JSON:\n{\"summary\": \"rewritten summary\", \"experience\": [{\"company\": \"unchanged\", \"title\": \"unchanged\", \"location\": \"unchanged\", \"date\": \"unchanged\", \"description\": \"unchanged or null\", \"bullets\": [\"rewritten or unchanged bullet from existing content\"], \"suggested_bullets\": [\"question about evidence for a missing job requirement\"]}], \"skills\": {\"unchanged label\": \"reordered value, job terms the resume shows added\"}}", "Editable resume tailoring LLM prompt template"),
+    "persona_tailor_prompt": ("Tailor a FOCUSED resume from this rich candidate profile, targeted at the job description below.\n\nThe candidate profile is a deep pool - most roles have many bullets. SELECT only the strongest aligned with the JD; drop the rest.\n\nRules for MAIN bullets[]:\n- Rewrite the summary to target this specific role (2-4 sentences, lead with the most relevant strength)\n- For each experience entry: SELECT only 3-5 bullets (max 6 for the most senior/recent role) that best match JD keywords and required skills\n- Reformulate each selected bullet to use the JD's exact vocabulary where possible\n- Reorder skills to prioritize JD-relevant ones first; cap at 6 categories\n- Do NOT invent new experience, skills, or facts in the main bullets. Only reframe existing content from the candidate profile\n- NEVER add skills the candidate does not have\n- Preserve all company names, titles, dates, locations, education exactly\n- Do NOT use em-dashes or unicode special characters. Use regular hyphens (-) and ASCII only\n- Preserve **bold** formatting. For reformulated bullets, wrap the strongest metric in **bold** (one per bullet)\n- VERIFICATION: every selected/reformulated bullet must be traceable to the candidate profile\n\nRules for suggested_bullets[] (QUESTIONS to the candidate - never resume text):\n- For each experience entry, write 0-2 short questions that ask for evidence of a job requirement no bullet you selected shows, e.g. \"The job asks for vendor management. Did you manage vendors in this role? If so, which ones, and what changed as a result?\"\n- Never state or imply that the candidate did it: no claim, no number, no tool or outcome as if it had happened\n- The candidate answers in their own words before anything reaches the resume\n- Leave the list empty when the role has no gap\n\nCandidate Profile:\n{resume_json}\n\nJob Description:\n{job_description}\n\nReturn ONLY this JSON:\n{\"summary\": \"rewritten summary\", \"experience\": [{\"company\": \"unchanged\", \"title\": \"unchanged\", \"location\": \"unchanged\", \"date\": \"unchanged\", \"description\": \"unchanged or null\", \"bullets\": [\"selected + reformulated bullet from candidate profile\"], \"suggested_bullets\": [\"question about evidence for a missing JD requirement\"]}], \"skills\": {\"reordered label\": \"reordered value\"}}", "Editable Persona tailoring LLM prompt template - used when base_resume_id='persona' to constrain bullet selection from the rich pool"),
     "cover_letter_llm_provider": ("", "LLM provider for cover-letter generation (empty = use primary llm_provider)"),
     "cover_letter_llm_model": ("", "LLM model for cover-letter generation (empty = use primary llm_model)"),
     "cover_letter_llm_effort": ("", "Reasoning effort for cover-letter generation (empty = the Primary's on the same provider, else the model's default)"),
@@ -469,16 +477,26 @@ ENUM_SETTING_VALUES = {
     "cover_letter_llm_effort": _EFFORTS,
     "autofill_llm_effort": _EFFORTS,
     "scoring_default_depth": _DEPTHS,
+    "scoring_full_scope": {"best", "each"},
     "on_save_action": {"off"} | _DEPTHS,
     "tailor_auto_quick_score": {"off", "false", "no", "0", "true", "yes", "1", ""} | _DEPTHS,
     "tracer_links_url_style": {"path", "param", "path_jobid", "param_jobid"},
     "telegram_bot_mode": {"household", "own"},
+    "dedup_distinct_requisitions": {"new", "follow"},
     "telemetry_level": {"", "full", "essentials"},   # "" = not asked yet (asked again)
     "update_check_mode": {"release", "commit", "off"},
 }
 
 
 LOCAL_URL_SETTING_KEYS = {key for key, _env, _default in LOCAL_LLM_URLS.values()}
+
+
+# Whole numbers with a range of their own; the reader clamps too (scoring_context.job_text_budget).
+INT_SETTING_BOUNDS = {"scoring_job_text_chars": JOB_TEXT_CHARS_BOUNDS}
+
+# Switches where a typo must not count as "on": what this one lets out is personal. GET serves
+# them as JSON booleans, so both spellings are taken.
+BOOL_SETTING_KEYS = {"scoring_candidate_context"}
 
 
 def _cron_error(value: str) -> str | None:
@@ -519,6 +537,14 @@ def invalid_setting_values(updates: dict) -> list:
                 problems.append(f"{key}: must be a whole number (got {value!r})")
             elif int(str(value).strip()) < 0:
                 problems.append(f"{key}: must not be negative (got {value!r})")
+            elif key in INT_SETTING_BOUNDS:
+                low, high = INT_SETTING_BOUNDS[key]
+                if not low <= int(str(value).strip()) <= high:
+                    problems.append(f"{key}: must be from {low} to {high} (got {value!r})")
+            continue
+        if key in BOOL_SETTING_KEYS:
+            if str(value).strip().lower() not in ("true", "false"):
+                problems.append(f"{key}: must be true or false (got {value!r})")
             continue
         if key.endswith("_cron"):
             if not isinstance(value, str):
@@ -662,6 +688,66 @@ ACCOUNT_INDEX_STATEMENTS = [
 ]
 
 
+# Columns the models of this release need on tables that already exist. create_all() adds the
+# new tables (job_sightings, source_cooldowns, resume_versions) but never a column. All are
+# nullable with no server default, so the previous release still inserts into these tables
+# after a rollback. Run before any ORM read, and checked by verify_schema().
+REQUIRED_COLUMN_STATEMENTS = [f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c}" for t, c in (
+    ("companies", "resumes_chosen BOOLEAN"),
+    ("searches", "search_terms JSONB"), ("searches", "job_types JSONB"),
+    ("searches", "group_budget INTEGER"), ("searches", "category VARCHAR(60)"),
+    ("searches", "priority INTEGER"), ("searches", "source_options JSONB"),
+    ("searches", "selected_resume_ids JSONB"), ("job_sightings", "kept BOOLEAN"),
+    ("llm_call_log", "run_id UUID"),
+    ("scrape_log", "query_breakdown JSONB"),
+    ("jobs", "score_meta JSONB"), ("jobs", "score_error VARCHAR"),
+    ("jobs", "score_error_at TIMESTAMPTZ"), ("jobs", "posting_hash VARCHAR(120)"),
+    ("jobs", "pay_min FLOAT"), ("jobs", "pay_max FLOAT"),
+    ("jobs", "pay_currency VARCHAR(3)"), ("jobs", "pay_period VARCHAR(10)"),
+    ("jobs", "employment_type VARCHAR(60)"),
+    ("jobs", "posted_at TIMESTAMPTZ"), ("jobs", "closes_at TIMESTAMPTZ"),
+    ("jobs", "requisition_id VARCHAR(120)"),
+    ("jobs", "clearance VARCHAR(20)"), ("jobs", "clearance_evidence TEXT"),
+    ("jobs", "benefits_evidence TEXT"),
+    ("jobs", "ignored_reason VARCHAR(10)"),
+    ("personas", "scoring_profile JSONB"),
+    ("applications", "resume_version_id UUID REFERENCES resume_versions(id) ON DELETE SET NULL"),
+    ("applications", "submitted_letter JSONB"), ("applications", "checklist JSONB"),
+)]
+
+
+class MigrationFailed(RuntimeError):
+    """Startup must stop: the database lacks something the models read on every query."""
+
+
+# Statements of the last run that failed without stopping startup, for /health.
+migration_failures: list = []
+
+
+def verify_schema(db) -> None:
+    """Raise MigrationFailed when a mapped table or column is missing (Postgres only: SQLite
+    test databases are built from the models). run_migration_statements() logs a failed
+    statement and goes on, which is right for an index and wrong for a column every query
+    selects: the boot then looked healthy, recorded the release and failed on first use."""
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    from sqlalchemy import inspect
+    from backend.models.db import Base
+    insp = inspect(db.connection())
+    missing = []
+    for table in Base.metadata.sorted_tables:
+        if not insp.has_table(table.name):
+            missing.append(table.name)
+            continue
+        have = {c["name"] for c in insp.get_columns(table.name)}
+        missing += [f"{table.name}.{c.name}" for c in table.columns if c.name not in have]
+    if missing:
+        raise MigrationFailed(
+            "The database migration did not complete; missing: " + ", ".join(missing)
+            + ". The backend will not start on a half-migrated database. See the "
+              "'Migration skipped' lines above for the reason; the pre-upgrade backup is in backups/.")
+
+
 def run_migrations(db):
     """Run ALTER TABLE migrations for columns that create_all() won't add to existing tables."""
     migrations = [
@@ -669,6 +755,8 @@ def run_migrations(db):
         "ALTER TABLE searches ADD COLUMN IF NOT EXISTS company_exclude JSONB DEFAULT '[]'",
         "ALTER TABLE searches ADD COLUMN IF NOT EXISTS max_pages INTEGER DEFAULT 50",
         "ALTER TABLE companies ALTER COLUMN tier DROP NOT NULL",
+        # a version sent with an application outlives its résumé (submitted.py)
+        "ALTER TABLE resume_versions ALTER COLUMN resume_id DROP NOT NULL",
         "ALTER TABLE companies ALTER COLUMN tier SET DEFAULT NULL",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS language_flag",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS language_snippet",
@@ -770,6 +858,7 @@ def run_migrations(db):
         "CREATE INDEX IF NOT EXISTS ix_llm_call_log_created_at ON llm_call_log(created_at)",
         "CREATE INDEX IF NOT EXISTS ix_llm_call_log_purpose ON llm_call_log(purpose)",
         "CREATE INDEX IF NOT EXISTS ix_llm_call_log_job_id ON llm_call_log(job_id)",
+        "CREATE INDEX IF NOT EXISTS ix_llm_call_log_run_id ON llm_call_log(run_id)",
         # Fix FK drift: the CREATE TABLE above is a no-op on live DBs where
         # create_all() already built the table with no ondelete; re-align to SET NULL.
         """ALTER TABLE llm_call_log DROP CONSTRAINT IF EXISTS llm_call_log_job_id_fkey""",
@@ -864,9 +953,13 @@ END $$;""",
     ] + ACCOUNT_INDEX_STATEMENTS
     # The account_id columns go first: every ORM query below selects them, so on an
     # existing database they must exist before any model is loaded.
+    migration_failures.clear()
     run_migration_statements(db, _account_column_statements())
+    run_migration_statements(db, REQUIRED_COLUMN_STATEMENTS)
     _migrate_settings_scoping(db)
     failed = run_migration_statements(db, migrations)
+    migration_failures.extend(" ".join(str(sql).split())[:120] for sql in failed)
+    verify_schema(db)
 
     # The backfill reads searches.country. Without the column the SELECT raises
     # out of run_seeds() and out of the FastAPI lifespan, and the container
@@ -1548,6 +1641,123 @@ def migrate_apply_targets(db, batch: int = 1000) -> int:
     return len(ids)
 
 
+JOB_SIGHTINGS_MIGRATED_KEY = "job_sightings_migrated"
+
+
+def migrate_job_sightings(db, batch: int = 1000) -> int:
+    """Once: one sighting per stored job that names the search which found it, so "found by"
+    reads the same for old and new jobs. Copies what the row already says (search, source,
+    link, discovery time) and changes no job. A half-finished run starts over safely: jobs
+    that already have a sighting are skipped."""
+    from backend.accounts.settings import get_install_setting, put_setting
+    from backend.models.db import Job, JobSighting, Search
+    from backend.scraper._shared.sightings import origin_key
+    if get_install_setting(db, JOB_SIGHTINGS_MIGRATED_KEY):
+        return 0
+    done, last = 0, None
+    has_one = db.query(JobSighting.id).filter(JobSighting.job_id == Job.id).exists()
+    while True:
+        q = (db.query(Job.id, Job.account_id, Job.search_id, Job.source, Job.url, Job.discovered_at,
+                      Search.search_mode, Search.search_term)
+             .outerjoin(Search, Search.id == Job.search_id)
+             .filter(Job.search_id.isnot(None), ~has_one))
+        if last is not None:
+            q = q.filter(Job.id > last)
+        rows = q.order_by(Job.id).limit(batch).all()
+        if not rows:
+            break
+        for jid, account, sid, source, url, found, mode, term in rows:
+            # A keyword run names its term, also when it has only one: without it here, the next
+            # run would add a second sighting of the same search.
+            keyword = (mode or "keyword") == "keyword" and (source or "").startswith("jobspy_")
+            query = (term or None) if keyword else None
+            db.add(JobSighting(job_id=jid, account_id=account, search_id=sid, source=source, url=url,
+                               query=query, origin_key=origin_key(sid, source, query),
+                               first_seen_at=found, last_seen_at=found))
+        db.commit()
+        done, last = done + len(rows), rows[-1][0]
+    put_setting(db, JOB_SIGHTINGS_MIGRATED_KEY, "1")
+    db.commit()
+    if done:
+        logger.info("Recorded which search found %d stored jobs", done)
+    return done
+
+
+# Raised when the readers in analyzer/posting_facts.py learn to read more: the empty facts of
+# stored jobs are read again (install row, never served, not writable).
+JOB_FACTS_MIGRATED_KEY = "job_facts_migrated"
+JOB_FACTS_VERSION = "1"
+
+
+def migrate_job_facts(db, batch: int = 500) -> int:
+    """On start, when the stored jobs were read by older readers (or never): the facts their link
+    and text state (requisition number, pay, clearance, benefits; job_facts.derived_values).
+
+    Fills empty fact columns only, through plain UPDATEs of those columns, so nothing else on the
+    row changes and no listener runs. Safe to repeat: a stopped run starts over and finds the
+    filled columns filled. Returns the jobs changed."""
+    from backend.accounts.settings import get_install_setting, put_setting
+    from backend.models.db import Job
+    from backend.scraper._shared.job_facts import derived_values
+    from sqlalchemy import bindparam, update
+    if get_install_setting(db, JOB_FACTS_MIGRATED_KEY) == JOB_FACTS_VERSION:
+        return 0
+    cols = (Job.id, Job.description, Job.posting_key, Job.loc_country, Job.salary_min, Job.salary_max,
+            Job.salary_source, Job.pay_min, Job.pay_max, Job.requisition_id, Job.clearance, Job.benefits_evidence)
+    # one UPDATE statement per set of columns, sent as a batch
+    table, changed, unread, last = Job.__table__, 0, 0, None
+    while True:
+        q = db.query(*cols)
+        if last is not None:
+            q = q.filter(Job.id > last)
+        rows = q.order_by(Job.id).limit(batch).all()
+        if not rows:
+            break
+        updates: dict = {}
+        for row in rows:
+            try:
+                values = derived_values(row, row.description)
+            except Exception:  # one odd text must not stop the start
+                unread += 1
+                continue
+            if values:
+                updates.setdefault(tuple(sorted(values)), []).append({"b_id": row.id, **values})
+        for names, params in updates.items():
+            # No listener runs here, so the hash that covers the pay goes back to "not worked out".
+            db.execute(update(table).where(table.c.id == bindparam("b_id"))
+                       .values({**{n: bindparam(n) for n in names}, "posting_hash": None}), params)
+            changed += len(params)
+        db.commit()
+        last = rows[-1].id
+    put_setting(db, JOB_FACTS_MIGRATED_KEY, JOB_FACTS_VERSION)
+    db.commit()
+    if changed or unread:
+        logger.info("Read the facts of %d stored jobs from their links and texts (%d could not be read)", changed, unread)
+    return changed
+
+
+def fill_posting_hashes(db, batch: int = 500) -> int:
+    """On start: `posting_hash` of scored jobs that have none, so the "Out of date" filter need not
+    read their texts on every request. Usually finds nothing: scoring a job writes it. Safe to
+    repeat or stop: only NULLs are filled, a batch at a time. Returns the jobs filled."""
+    from backend.analyzer.score_meta import POSTING_COLUMNS, posting_hash
+    from backend.models.db import Job
+    from sqlalchemy import bindparam, update
+    table, done, last = Job.__table__, 0, None
+    while True:
+        q = (db.query(Job.id, *(getattr(Job, c) for c in POSTING_COLUMNS))
+             .filter(Job.score_meta.isnot(None), Job.posting_hash.is_(None)))
+        if last is not None:
+            q = q.filter(Job.id > last)
+        rows = q.order_by(Job.id).limit(batch).all()
+        if not rows:
+            return done
+        db.execute(update(table).where(table.c.id == bindparam("b_id"))
+                   .values(posting_hash=bindparam("hash")), [{"b_id": r.id, "hash": posting_hash(r)} for r in rows])
+        db.commit()
+        done, last = done + len(rows), rows[-1].id
+
+
 SEED_SEARCHES = [
     {
         "name": "Extension LI",
@@ -1759,6 +1969,7 @@ def seed_mock_resume(db):
 
     for company in db.query(Company).all():
         company.selected_resume_ids = [str(resume.id)]
+        company.resumes_chosen = False
     db.commit()
 
     logger.info("Seeded mock resume 'Sample PM'")
@@ -1777,21 +1988,23 @@ def is_sample_resume(resume) -> bool:
 
 
 def _move_off_sample(db, sample, target) -> None:
-    """Point the default résumé and the companies' résumé picks at `target` wherever they hold
+    """Point the default résumé and the résumé picks of companies and searches at `target` wherever they hold
     the sample. A row holding the sample's id belongs to the sample's account. No commit."""
     sid, tid = str(sample.id), str(target.id)
     for row in _all_rows(db, "default_resume_id"):
         if (row.value or "").strip() == sid:
             row.value = tid
-    for company in db.query(Company).filter(Company.account_id == sample.account_id).all():
-        picks = company.selected_resume_ids or []
+    owners = [row for model in (Company, Search)
+              for row in db.query(model).filter(model.account_id == sample.account_id).all()]
+    for owner in owners:
+        picks = owner.selected_resume_ids or []
         if sid in picks:
             moved = []
             for pick in picks:
                 pick = tid if pick == sid else pick
                 if pick not in moved:
                     moved.append(pick)
-            company.selected_resume_ids = moved
+            owner.selected_resume_ids = moved
 
 
 def adopt_first_own_resume(db, resume) -> bool:
@@ -1855,6 +2068,7 @@ def seed_persona(db):
         demographics={},
         compensation={},
         preferences={},
+        scoring_profile={},
         resume_content={},
         qa_bank=[],
     )
@@ -1990,6 +2204,9 @@ def run_seeds():
             migrate_cv_score_keys(db)
             migrate_posting_keys(db)
             migrate_apply_targets(db)
+            migrate_job_sightings(db)
+            migrate_job_facts(db)
+            fill_posting_hashes(db)
             migrate_cv_terminology(db)
             migrate_h1b_to_visa_cache(db)
     finally:

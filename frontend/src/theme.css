@@ -89,6 +89,7 @@
   --sm-eluta-bg:#f5ecdc; --sm-eluta-fg:#7a5a1e;
   --sm-hiringcafe-bg:#f7e7ef; --sm-hiringcafe-fg:#8a2f5e;
   --sm-rocketship-bg:#e6eef5; --sm-rocketship-fg:#2e5873;
+  --sm-usajobs-bg:#e8e9f4; --sm-usajobs-fg:#3a4580;
   --sm-extension-bg:#f1efe8; --sm-extension-fg:#57534a;
   --rail:#22211c; --rail-text:#a8a396; --rail-dim:#948d7a; --rail-accent:#8dbb9f; --rail-line:#2e2c24; --rail-ink:#f6f3ea;
 
@@ -497,6 +498,7 @@
   --sm-eluta-bg:#352c1c; --sm-eluta-fg:#d6bd8b;
   --sm-hiringcafe-bg:#3a2230; --sm-hiringcafe-fg:#e0a6c4;
   --sm-rocketship-bg:#1f2c36; --sm-rocketship-fg:#a6c6dc;
+  --sm-usajobs-bg:#262a3e; --sm-usajobs-fg:#b0b9e4;
   --sm-extension-bg:#34322c; --sm-extension-fg:#b5b0a3;
   --rail:#100f0b; --rail-text:#948f82; --rail-dim:#8a8371; --rail-accent:#8dbb9f;
   /* light alphas vanish against #1e1c17 — dark surfaces need a higher alpha
@@ -2005,6 +2007,7 @@
 .jn-v2 .sm-eluta{background:var(--sm-eluta-bg);color:var(--sm-eluta-fg)}
 .jn-v2 .sm-hiringcafe{background:var(--sm-hiringcafe-bg);color:var(--sm-hiringcafe-fg)}
 .jn-v2 .sm-rocketship{background:var(--sm-rocketship-bg);color:var(--sm-rocketship-fg)}
+.jn-v2 .sm-usajobs{background:var(--sm-usajobs-bg);color:var(--sm-usajobs-fg)}
 .jn-v2 .sm-extension{background:var(--sm-extension-bg);color:var(--sm-extension-fg)}
 
 
@@ -2068,6 +2071,7 @@
 /* Keyboard-only ring on non-input controls. win98 swaps --focus-outline/-shadow
    for a 1px dotted outline; saas/cobalt for a 3px halo. */
 .jn-v2 [tabindex="0"]:focus-visible { outline:var(--focus-outline); outline-offset:-4px; box-shadow:var(--focus-shadow) !important; }
+.jn-v2 .v2-tight[tabindex="0"]:focus-visible { outline-offset:1px; }   /* a glyph smaller than that inset */
 /* The rail's nav items are real <a> elements, so the rule above (which matches
    an explicit tabindex) never reached them and Tab left only the UA hairline —
    ~1.1:1 on the dark rail. The rail rings in its own accent instead. */
@@ -2695,6 +2699,22 @@
 /* Transitions only — zeroing animation-duration too would stop .v2-spin and the
    ScoreRing's busy arc, which are progress indicators, not decoration. */
 @media (prefers-reduced-motion: reduce) { .jn-v2 * { transition-duration:0s !important; } }
+
+/* A page made for the printer (ConfigPanel.jsx): never on screen, and on paper it takes the
+   place of the app, black on white whatever the theme. */
+.jn-print { display:none; }
+@media print {
+  body:has(> .jn-print) > *:not(.jn-print) { display:none !important; }
+  html:has(.jn-print), body:has(> .jn-print) { height:auto !important; overflow:visible !important; background:#fff !important; }
+  .jn-print { display:block; color:#000; background:#fff; font:11px/1.45 Arial, sans-serif; }
+  .jn-print h1 { font-size:20px; margin:0 0 2px; }
+  .jn-print h2 { font-size:15px; margin:18px 0 6px; border-bottom:1px solid #999; break-after:avoid; }
+  .jn-print h3 { font-size:12px; font-weight:700; margin:10px 0 3px; break-after:avoid; }
+  .jn-print table { width:100%; border-collapse:collapse; }
+  .jn-print th { width:32%; text-align:left; font-weight:400; color:#444; vertical-align:top; padding:2px 10px 2px 0; }
+  .jn-print td { vertical-align:top; padding:2px 0; overflow-wrap:anywhere; white-space:pre-wrap; }
+  .jn-print tr { break-inside:avoid; }
+}
 
 /* ── The caption face (round 7 #4) ───────────────────────────────────────────
    98.css's "Pixelated MS Sans Serif" IS the MS Sans Serif bitmap converted to a

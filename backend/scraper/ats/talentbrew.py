@@ -4,9 +4,8 @@ import logging
 import re
 from urllib.parse import urlparse
 
-import httpx
-
 from backend.scraper._shared.filters import _validate_job
+from backend.scraper._shared.url_safety import loggable_url, public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.talentbrew")
 
@@ -29,8 +28,13 @@ def _locations_in(block: str) -> list[str]:
 
 
 def is_talentbrew(url: str) -> bool:
-    """Check if URL is a TalentBrew AJAX search-results endpoint (BlackRock, Intuit, etc.)."""
-    return "/search-jobs/results?" in url.lower()
+    """Check if URL is a TalentBrew AJAX search-results endpoint (BlackRock, Intuit, etc.). The host
+    is the company's own career site, so any host matches; public_client keeps it to public ones."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.path.lower().endswith("/search-jobs/results") and bool(parsed.query)
 
 
 async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
@@ -40,9 +44,11 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
     origin = f"{parsed.scheme}://{parsed.netloc}"
     jobs = []
     rejected = []
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with public_client(timeout=30) as client:
         resp = await client.get(url, headers={"X-Requested-With": "XMLHttpRequest"})
 
+    if resp.status_code != 200:
+        raise RuntimeError(f"TalentBrew answered HTTP {resp.status_code}")
     data = json.loads(resp.text)
     results_html = data.get("results", "")
 
@@ -61,7 +67,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
         elif debug:
             rejected.append({"title": title, "url": full_url, "selector": "talentbrew_ajax", "reason": reason})
 
-    logger.info(f"TalentBrew AJAX: parsed {len(jobs)} valid jobs from {url[:80]}...")
+    logger.info(f"TalentBrew AJAX: parsed {len(jobs)} valid jobs from {loggable_url(url)}")
     if debug:
         return jobs, rejected
     return jobs

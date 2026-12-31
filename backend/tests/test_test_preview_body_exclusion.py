@@ -1,6 +1,5 @@
 """The test previews must show the body-exclusion layer, not just the title layers."""
 import json
-import types
 
 import pytest
 
@@ -18,13 +17,12 @@ def _phrases(db, phrases=(PHRASE,)):
 
 # ── Searches preview ────────────────────────────────────────────────────────
 
-def _fake_jobspy(rows):
-    import sys
+def _fake_jobspy(monkeypatch, rows):
+    """jobspy.scrape_jobs returns `rows`. The real package stays loaded (compose_location() reads
+    jobspy.model) and pytest puts its scrape_jobs back."""
+    import jobspy
     import pandas as pd
-
-    mod = types.ModuleType("jobspy")
-    mod.scrape_jobs = lambda **kw: pd.DataFrame(rows)
-    sys.modules["jobspy"] = mod
+    monkeypatch.setattr(jobspy, "scrape_jobs", lambda **kw: pd.DataFrame(rows))
 
 
 def _jrow(title, description):
@@ -34,11 +32,11 @@ def _jrow(title, description):
 
 
 @pytest.mark.asyncio
-async def test_search_preview_marks_the_body_excluded_row(test_db):
+async def test_search_preview_marks_the_body_excluded_row(test_db, monkeypatch):
     from backend.api.routes_searches import test_search
 
     _phrases(test_db)
-    _fake_jobspy([
+    _fake_jobspy(monkeypatch, [
         _jrow("Program Manager", BODY_CLEAN),
         _jrow("Delivery Manager", BODY_HIT),
     ])
@@ -68,12 +66,12 @@ async def test_search_preview_marks_the_body_excluded_row(test_db):
 
 
 @pytest.mark.asyncio
-async def test_search_preview_says_when_it_cannot_check(test_db):
+async def test_search_preview_says_when_it_cannot_check(test_db, monkeypatch):
     """No description in the row → say so, never silently pass it as clean."""
     from backend.api.routes_searches import test_search
 
     _phrases(test_db)
-    _fake_jobspy([_jrow("Program Manager", "")])
+    _fake_jobspy(monkeypatch, [_jrow("Program Manager", "")])
     search = Search(name="ZZ", search_mode="keyword", sources=["indeed"],
                     title_include_keywords=[], title_exclude_keywords=[],
                     company_filter=[], company_exclude=[])
@@ -89,10 +87,10 @@ async def test_search_preview_says_when_it_cannot_check(test_db):
 
 
 @pytest.mark.asyncio
-async def test_search_preview_unchanged_with_no_phrases_configured(test_db):
+async def test_search_preview_unchanged_with_no_phrases_configured(test_db, monkeypatch):
     from backend.api.routes_searches import test_search
 
-    _fake_jobspy([_jrow("Program Manager", BODY_HIT)])
+    _fake_jobspy(monkeypatch, [_jrow("Program Manager", BODY_HIT)])
     search = Search(name="ZZ", search_mode="keyword", sources=["indeed"],
                     title_include_keywords=[], title_exclude_keywords=[],
                     company_filter=[], company_exclude=[])

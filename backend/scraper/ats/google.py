@@ -9,8 +9,10 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
-from backend.scraper._shared.browser import _USER_AGENT, _get_browser, _new_page, _close_page
+from backend.scraper._shared.browser import _USER_AGENT, _get_browser, _new_page, _close_page, guarded_goto
+from backend.scraper._shared.errors import clean_error_text
 from backend.scraper._shared.filters import _validate_job
+from backend.scraper._shared.urls import host_matches
 
 logger = logging.getLogger("jobnavigator.scraper.ats.google")
 
@@ -130,7 +132,7 @@ def posting_state(html: str, job_id: str) -> bool | None:
 
 async def fetch_description(url: str) -> str | None:
     """Fetch a Google Careers job page and return its posting text (see description_from_page)."""
-    from backend.scraper._shared.url_safety import safe_get
+    from backend.scraper._shared.url_safety import loggable_url, safe_get
     job_id = google_job_id(url)
     if not job_id:
         return None
@@ -139,14 +141,13 @@ async def fetch_description(url: str) -> str | None:
         return None
     text = description_from_page(resp.text, job_id)
     if not text:
-        logger.info(f"Google Careers: no posting data on {url}; reading the page text instead")
+        logger.info(f"Google Careers: no posting data on {loggable_url(url)}; reading the page text instead")
     return text
 
 
 def is_google(url: str) -> bool:
-    """Check if URL is a Google Careers job search page (lenient substring match on
-    "google.com/about/careers" — may match anywhere in the URL, including query strings)."""
-    return "google.com/about/careers" in url.lower()
+    """Check if URL is a Google Careers job search page (google.com/about/careers…)."""
+    return host_matches(url, "google.com") and urlparse(url).path.lower().startswith("/about/careers")
 
 
 async def scrape(url: str, browser=None, max_pages: int | None = None, debug: bool = False) -> list[dict] | tuple:
@@ -163,7 +164,7 @@ async def scrape(url: str, browser=None, max_pages: int | None = None, debug: bo
     page = None
     try:
         page = await _new_page(browser)
-        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        await guarded_goto(page, url, wait_until="domcontentloaded", timeout=30000)
 
         try:
             await page.wait_for_selector("a[href*='jobs/results/']", timeout=15000)
@@ -232,7 +233,7 @@ async def scrape(url: str, browser=None, max_pages: int | None = None, debug: bo
                 break
 
     except Exception as e:
-        logger.error(f"Google Careers scraper error: {e}")
+        logger.error(f"Google Careers scraper error: {clean_error_text(e)}")
         if debug:
             rejected.append({"title": "(error)", "url": url, "selector": "google_careers", "reason": str(e)})
     finally:

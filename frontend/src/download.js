@@ -32,3 +32,12 @@ export function downloadName(disposition, fallback) {
   const plain = /filename\s*=\s*(?:"([^"]*)"|([^;\s]+))/i.exec(cd)
   return (plain && (plain[1] || plain[2])) || fallback
 }
+
+// Save an axios blob response under the name the server gives it.
+export function saveBlob(r, fallback) {
+  const url = URL.createObjectURL(r.data)
+  const a = document.createElement('a')
+  a.href = url; a.download = downloadName(r.headers?.['content-disposition'], fallback)
+  document.body.appendChild(a); a.click(); a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 4000)
+}

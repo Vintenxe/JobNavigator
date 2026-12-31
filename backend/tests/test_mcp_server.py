@@ -110,6 +110,14 @@ def test_update_jobs_returns_the_previous_values(client, test_db):
     assert {test_db.get(Job, a.id).status, test_db.get(Job, b.id).status} == {"skip"}
 
 
+def test_update_jobs_can_undo_what_it_did_to_a_filtered_job(client, test_db):
+    job = make_job(test_db, status="ignored", ignored_reason="filter")
+    out = _data(_call(client, "update_jobs", {"job_ids": [str(job.id)], "status": "skip"}))
+    _data(_call(client, "update_jobs", {"job_ids": [str(job.id)], **out["previous"][str(job.id)]}))
+    test_db.expire_all()
+    assert (job.status, job.ignored_reason) == ("ignored", "filter")
+
+
 def test_update_jobs_needs_a_field(client, test_db):
     job = make_job(test_db)
     assert _call(client, "update_jobs", {"job_ids": [str(job.id)]})["isError"]
@@ -515,3 +523,10 @@ def test_pdf_link_for_both_documents(client, test_db):
     assert set(out) == {"resume", "cover_letter"}
     assert out["resume"]["path"].startswith(f"/api/resumes/{tailored.id}/pdf?link=")
     assert out["cover_letter"]["url"].startswith(f"http://testserver/api/cover-letters/{letter.id}/pdf?link=")
+
+
+def test_get_persona_says_what_a_hidden_section_is_for():
+    """Its reply keeps hidden sections, because update_persona needs the whole of a part back."""
+    from backend import mcp_server
+    said = mcp_server.get_persona.__doc__
+    assert '"hidden": true' in said and "do not use its content" in said and "suggested_bullets" in said

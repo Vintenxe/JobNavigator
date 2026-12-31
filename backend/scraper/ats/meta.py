@@ -3,8 +3,9 @@ import asyncio
 import logging
 import re
 
-from backend.scraper._shared.browser import _get_browser, _new_page, _close_page
+from backend.scraper._shared.browser import _get_browser, _new_page, _close_page, guarded_goto
 from backend.scraper._shared.urls import host_matches
+from backend.scraper._shared.errors import clean_error_text
 from backend.scraper._shared.filters import _validate_job
 
 logger = logging.getLogger("jobnavigator.scraper.ats.meta")
@@ -88,7 +89,7 @@ async def scrape(url: str, browser=None, max_pages: int | None = None, debug: bo
     page = None
     try:
         page = await _new_page(browser)
-        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        await guarded_goto(page, url, wait_until="domcontentloaded", timeout=30000)
 
         try:
             await page.wait_for_selector('a[href*="/profile/job_details/"]', timeout=15000)
@@ -155,7 +156,7 @@ async def scrape(url: str, browser=None, max_pages: int | None = None, debug: bo
                 pass
 
     except Exception as e:
-        logger.error(f"Meta scraper error: {e}")
+        logger.error(f"Meta scraper error: {clean_error_text(e)}")
         if debug:
             rejected.append({"title": "(error)", "url": url, "selector": "meta_careers", "reason": str(e)})
     finally:

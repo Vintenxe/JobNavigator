@@ -44,9 +44,9 @@ Then ask Claude Code, for example: "Which searches failed in their last runs?"
 | Tool | Returns |
 |---|---|
 | `get_stats` | Counts of jobs and of applications by status |
-| `list_jobs` | Jobs with filters (status, company, score, search, source, location, title, `open_state`, `apply_ats`, `needs_account`), without the long text fields |
-| `get_job` | One job with its description and scoring report |
-| `list_searches` | Searches with their configuration and last run |
+| `list_jobs` | Jobs with filters (status, company, score, search, source, location, title, `open_state`, `apply_ats`, `needs_account`, `salary_state`, `employment_type`, `clearance`, `posted_within`, `score_state`), without the long text fields |
+| `get_job` | One job with its description, scoring report, who found it (`matched_by`), and where each score came from (`score_meta`, with `stale` reasons) |
+| `list_searches` | Searches with their configuration, last run (by term for a search with several) and boards that are waiting after a refusal |
 | `list_applications` | Applications, most recently updated first |
 | `list_scheduled_jobs` | Scheduler jobs with their next run time |
 | `list_active_runs` | Background runs in progress |
@@ -61,7 +61,7 @@ Then ask Claude Code, for example: "Which searches failed in their last runs?"
 | `list_cover_letters` | Cover letters, optionally for one job |
 | `get_resume` | One resume with its content |
 | `get_cover_letter` | One cover letter with its text |
-| `get_persona` | The Persona of the account: contact data and career facts |
+| `get_persona` | The Persona of the account: contact data and career facts. A section that `section_layout` marks as hidden is there for editing only, not for a form or a letter |
 | `get_batch` | A batch of `generate_for_jobs`: status, counts, and the jobs of one state |
 | `get_pdf_link` | A 5-minute link that downloads the PDF of a resume or cover letter with no header; with both ids, one link for each |
 | `get_interview_prep` | The interview preparation of an application: role, resume sent, posting, closing question |

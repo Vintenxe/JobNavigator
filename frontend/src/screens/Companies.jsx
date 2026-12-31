@@ -6,7 +6,10 @@ import { useToasts, ToastStack } from '../Toast'
 // shared dialog also serves résumé and cover-letter deletes, so it lives in its own file.
 import ConfirmDialog from '../ConfirmDialog'
 import CopyFrom from '../CopyFrom'
+import CompanyTransfer from './CompanyTransfer'
+import { ResumeChips, selectedNames, toggled } from './ResumePicker'
 import { useSettled, useWarm, NBSP, DASH } from '../hooks'
+import { webLink } from '../linkKinds'
 import { Button, DashedAdd, Dot, Drawer as UiDrawer, FlaskGlyph, FooterRow, HeaderRow, Heading, Helper, IconButton, Input, Label, Link, Menu, MenuItem, ModalPanel, Mono, Notice, PageTitle, Pill, Row, Rule, SearchInput, Segmented, ShowMore, Spinner, TableHead, TableRow, Tag } from '../ui'
 import '../theme.css'
 
@@ -133,18 +136,6 @@ function UrlEditor({ urls, onChange }) {
 const Seg = ({ opts, value, onPick, valueKey = 'id' }) => (
   <Segmented value={value} onChange={onPick}
     options={opts.map((o) => ({ value: o[valueKey] !== undefined ? o[valueKey] : o.v, label: o.label, hint: o.hint }))} />
-)
-
-const ResumeChips = ({ resumes, personaPopulated, selected, toggle }) => (
-  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
-    {resumes.map((r) => {
-      const on = selected.includes(r.id)
-      return <Pill key={r.id} size="sm" on={on} onClick={() => toggle(r.id)}>{r.name}</Pill>
-    })}
-    {personaPopulated && (() => { const on = selected.includes('persona'); return (
-      <Pill size="sm" on={on} onClick={() => toggle('persona')}>Persona</Pill>
-    ) })()}
-  </div>
 )
 
 // ── main screen ──────────────────────────────────────────────────────────────
@@ -424,6 +415,10 @@ export default function Companies() {
             window.dispatchEvent(new CustomEvent('jn:counts-changed'))
             openDrawer(row)
           }} />
+          <CompanyTransfer tiers={tiers} count={companies.length} pushToast={pushToast} onImported={async () => {
+            await fetchCompanies()
+            window.dispatchEvent(new CustomEvent('jn:counts-changed'))
+          }} />
           <Button onClick={() => setAddOpen(true)}>+ Add company</Button>
         </div>
       </HeaderRow>
@@ -562,7 +557,7 @@ export default function Companies() {
                 {menuId === c.id && (
                   <Menu ariaLabel={`${c.name} actions`} onDismiss={() => setMenuId(null)} style={{ position: 'absolute', top: '100%', right: 0, zIndex: 40, marginTop: 4, width: 236, textAlign: 'left' }}>
                     <MenuItem icon="✎" onClick={() => { setMenuId(null); openDrawer(c) }}>Edit config</MenuItem>
-                    {urls.length > 0 && <MenuItem icon="↗" onClick={() => { setMenuId(null); urls.forEach((u) => window.open(u, '_blank', 'noopener,noreferrer')) }}>{urls.length > 1 ? `Open ${urls.length} career pages` : 'Open career page'}</MenuItem>}
+                    {urls.length > 0 && <MenuItem icon="↗" onClick={() => { setMenuId(null); urls.filter(webLink).forEach((u) => window.open(u, '_blank', 'noopener,noreferrer')) }}>{urls.length > 1 ? `Open ${urls.length} career pages` : 'Open career page'}</MenuItem>}
                     <MenuItem icon="☰" href={`/feed?company=${encodeURIComponent(c.name)}`}
                       onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; e.preventDefault(); setMenuId(null); navigate(`/feed?company=${encodeURIComponent(c.name)}`) }}>View jobs in feed</MenuItem>
                     <MenuItem danger icon="✕" onClick={() => { setMenuId(null); deleteCompany(c) }}>Delete company</MenuItem>
@@ -613,13 +608,13 @@ function Drawer({ state, setState, onClose, resumes, personaPopulated, onSave, o
   })
   const toggleTuning = () => setTuning((v) => { const n = !v; try { localStorage.setItem('company_tuning_open', String(n)) } catch {} return n })
   const set = (patch) => setState((s) => ({ ...s, draft: { ...s.draft, ...patch } }))
-  const toggleResume = (id) => set({ selected_resume_ids: draft.selected_resume_ids.includes(id) ? draft.selected_resume_ids.filter((x) => x !== id) : [...draft.selected_resume_ids, id] })
+  const toggleResume = (id) => set({ selected_resume_ids: toggled(draft.selected_resume_ids, id) })
   const nUrl = draft.scrape_urls.filter(Boolean).length, nApp = company.application_count || 0
   const subtitle = `${tierLabel(draft.tier, { long: true })} · ${nUrl} career URL${nUrl === 1 ? '' : 's'} · ${nApp} application${nApp === 1 ? '' : 's'}`
   const lca = company.h1b_lca_count
   const lcaLine = lca ? `${lca} H-1B filings on record${company.h1b_approval_rate ? ` · ${company.h1b_approval_rate}% approved` : ''}. Each job's H-1B verdict is based on these.` : 'No H-1B filings on record, so jobs show H-1B Unknown. Leave blank to detect the company from its name.'
-  const selNames = [...resumes.filter((r) => draft.selected_resume_ids.includes(r.id)).map((r) => r.name), ...(draft.selected_resume_ids.includes('persona') ? ['Persona'] : [])]
-  const resumeHelp = selNames.length ? `New jobs are scored against ${selNames.join(', ')}.` : 'Nothing selected, so new jobs use your default résumé from Settings.'
+  const selNames = selectedNames(resumes, draft.selected_resume_ids)
+  const resumeHelp = selNames.length ? `New jobs are scored against ${selNames.join(', ')}${company.resumes_chosen === false ? ', filled in for you: a search with résumés of its own uses those instead' : ''}.` : 'Nothing selected, so new jobs use the résumés of the search that found them, or else your default résumé from Settings.'
   const bannerText = warnTextOf(company, downReason)
   const bannerMuted = !!bannerText && warnMuted(company)
   const tuningNote = (bannerText && !bannerMuted) ? 'needs attention' : (draft.scrape_interval_minutes || draft.wait_for_selector || (draft.max_pages && draft.max_pages !== 5) || draft.h1b_slug) ? 'customised' : 'using defaults'
@@ -814,10 +809,10 @@ function AddModal({ onClose, resumes, personaPopulated, onCreated, pushToast }) 
   const atsNote = !url ? 'The ATS is detected once you paste a URL.'
     : known ? "Jobs are read from the board's API, so no page settings are needed."
       : 'Unknown job board. The page is read as HTML. If no jobs are found, set a wait-for selector in the company settings.'
-  const selNames = [...resumes.filter((r) => selected.includes(r.id)).map((r) => r.name), ...(selected.includes('persona') ? ['Persona'] : [])]
+  const selNames = selectedNames(resumes, selected)
   const scoreNote = depth === 'off' ? 'New jobs arrive unscored — you can score them by hand from the feed.'
     : `New jobs are scored against ${selNames.length ? selNames.join(', ') : 'your default résumé from Settings'} as they arrive.`
-  const toggle = (id) => setSelected((s) => s.includes(id) ? s.filter((x) => x !== id) : [...s, id])
+  const toggle = (id) => setSelected((s) => toggled(s, id))
 
   const save = async () => {
     if (saving) return
@@ -898,6 +893,29 @@ function AddModal({ onClose, resumes, personaPopulated, onCreated, pushToast }) 
   )
 }
 
+// One line per address of the Test: what it is, what it listed, and in words why it failed.
+// A Phenom entry is "POST|address|payload"; its address is enough here.
+function AddressResults({ rows }) {
+  return (
+    <ul aria-label="Result of each address" style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
+      {rows.map((r, i) => {
+        const address = (/^POST\|/i.test(r.url) ? r.url.split('|')[1] : r.url).replace(/^(https?:\/\/)[^/@]*@/i, '$1')
+        const failed = r.error && !r.found
+        return (
+          <li key={i} style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <Tag tone={failed ? 'bad' : r.found && !r.error ? 'good' : 'warn'} style={{ flex: '0 0 auto' }}>{failed ? 'Failed' : `${r.found} found`}</Tag>
+              <Helper size="xs" mono title={address} style={{ flex: '0 1 auto', minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{address}</Helper>
+              <Helper size="xs" style={{ flex: '0 0 auto' }}>{atsShort(r.ats)}{r.rejected ? ` · ${r.rejected} not a job link` : ''}</Helper>
+            </span>
+            {r.error && <Helper size="xs" style={{ color: 'var(--bad)', overflowWrap: 'anywhere' }}>{r.error}</Helper>}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
 // ── test scrape modal ─────────────────────────────────────────────────────────
 function TestModal({ test, onClose, showShots, setShowShots }) {
   const [limit, setLimit] = useState(TEST_PAGE)
@@ -929,6 +947,7 @@ function TestModal({ test, onClose, showShots, setShowShots }) {
     + (passCo != null && passCo !== kept ? ` · ${passCo} pass this company's filters · ${Math.max(0, passCo - kept - bodyExcluded)} removed by the global exclude list` : '')
     + (bodyUnchecked ? ` · ${bodyUnchecked} with the posting body text check skipped` : '')
   const urls = test.urls_scraped || []
+  const addresses = test.url_results?.length ? test.url_results : null   // per address; an older backend sends only the lines above
   const pag = test.pagination_debug || []
   const shots = test.screenshots || []
   const jobState = (j) => {
@@ -954,8 +973,8 @@ function TestModal({ test, onClose, showShots, setShowShots }) {
         </HeaderRow>
 
         <HeaderRow align="stretch" pad="9px 22px" bg="page" soft style={{ flexDirection: 'column', gap: 2 }}>
-          <Helper>URLs scraped · {urls.length}</Helper>
-          {urls.map((u, i) => <Helper key={i} size="xs" mono style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{u}</Helper>)}
+          <Helper>URLs scraped · {addresses ? addresses.length : urls.length}</Helper>
+          {addresses ? <AddressResults rows={addresses} /> : urls.map((u, i) => <Helper key={i} size="xs" mono style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{u}</Helper>)}
           {(test.include_expr || (test.exclude_keywords || []).length > 0) && (
             <span style={{ fontSize: 11, color: 'var(--text-2)' }}>
               {test.include_expr && <>Include <span style={{ fontFamily: 'var(--mono)', fontSize: 10, background: 'var(--surface-2)', padding: '1px 5px', borderRadius: 'var(--radius-inline)' }}>{test.include_expr}</span> </>}
@@ -1003,7 +1022,7 @@ function TestModal({ test, onClose, showShots, setShowShots }) {
                 <span style={{ flex: '0 0 62px' }}><span style={{ fontSize: 9.5, letterSpacing: '.06em', textTransform: 'uppercase', padding: '2px 7px', borderRadius: 'var(--radius-control)', background: st.tagBg, color: st.tagFg }}>{st.tag}</span></span>
                 <span title={st.reason} style={{ flex: '0 0 260px', fontSize: 11, color: st.reasonFg, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', paddingRight: 10 }}>{st.reason}</span>
                 {/* Link takes `rel`, so the ↗ isn't a hand-written anchor; it keeps the row's own 11px glyph size */}
-                <span style={{ flex: '0 0 40px', textAlign: 'right' }}><Link href={j.url} target="_blank" rel="noopener noreferrer" style={{ fontSize: 11, fontWeight: 400, lineHeight: 'inherit' }}>↗</Link></span>
+                <span style={{ flex: '0 0 40px', textAlign: 'right' }}>{webLink(j.url) && <Link href={webLink(j.url)} target="_blank" rel="noopener noreferrer" style={{ fontSize: 11, fontWeight: 400, lineHeight: 'inherit' }}>↗</Link>}</span>
               </TableRow>
             )
           })}

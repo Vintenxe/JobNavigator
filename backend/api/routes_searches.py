@@ -2,18 +2,23 @@
 import asyncio
 import logging
 import uuid
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Any, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from backend.countries import (DEFAULT_COUNTRY, normalize_country,
                                split_country_suffix, supported_countries)
-from backend.models.db import get_db, Search, ScrapeLog, Job, is_acknowledged
+from backend.models.db import get_db, Search, ScrapeLog, Job, JobSighting, is_acknowledged
+from backend.accounts.owned import get_owned_or_404
 from backend.accounts.settings import get_setting
-from backend.scraper import search_modes as _modes
-from backend.scraper._shared.filters import include_hit, include_pattern
+from backend.api.routes_companies import _CompanyInputError, _checked_resume_ids
+from backend.redact import scrub
+from backend.scraper import query_plan, search_modes as _modes, source_options
+from backend.scraper._shared import cooldown, run_control
+from backend.scraper._shared.errors import clean_error_text
+from backend.scraper._shared.filters import include_hit
 
 logger = logging.getLogger("jobnavigator.routes_searches")
 
@@ -60,12 +65,21 @@ class SearchCreate(BaseModel):
     country: str = DEFAULT_COUNTRY
     is_remote: Optional[bool] = None
     job_type: str = "fulltime"
+    # A keyword search with several terms or employment types, and where it stands in the list;
+    # checked by _group_fields, which answers in words the form can show.
+    search_terms: Any = None
+    job_types: Any = None
+    group_budget: Any = None
+    category: Any = None
+    priority: Any = None
+    # The extra filters of a source that has some (backend/scraper/source_options.py).
+    source_options: Any = None
     # Optional so the editor can clear the field: an explicit null falls back to
     # the column default on insert (SQLAlchemy applies it for a None value).
     hours_old: Optional[int] = 24
     results_wanted: Optional[int] = 50
     title_include_keywords: list = []
-    title_exclude_keywords: list = ["intern", "junior", "associate"]
+    title_exclude_keywords: list = []
     company_filter: list = []
     company_exclude: list = []
     exclude_active_companies: bool = False
@@ -74,6 +88,8 @@ class SearchCreate(BaseModel):
     require_salary: bool = False
     run_interval_minutes: int = 0
     auto_scoring_depth: str = "off"
+    # Which résumés its jobs are scored against, as for a company; checked by _resume_picks.
+    selected_resume_ids: Any = None
 
 
 # The filter lists a `brief=1` listing leaves out: often the same long lists on each search.
@@ -82,7 +98,7 @@ _BRIEF_DROPPED = ("title_include_keywords", "title_exclude_keywords", "company_f
 
 @router.get("")
 def list_searches(brief: bool = False, db: Session = Depends(get_db)):
-    searches = db.query(Search).order_by(Search.created_at).all()
+    searches = db.query(Search).order_by(Search.priority.asc().nullslast(), Search.created_at).all()
     # Latest ScrapeLog per search → surface the most recent run's outcome so the
     # UI can show a live summary/health line (mirrors what /companies does).
     from sqlalchemy import func, and_
@@ -99,9 +115,10 @@ def list_searches(brief: bool = False, db: Session = Depends(get_db)):
                              ScrapeLog.ran_at == latest_sub.c.mx)).all()
     }
     rates = _direct_rates(db)
+    waiting = cooldown.waiting(None)
     out = []
     for s in searches:
-        row = _search_to_dict(s, last_log.get(str(s.id)))
+        row = _search_to_dict(s, last_log.get(str(s.id)), waiting)
         row["direct_rate"] = rates.get(s.id)
         if brief:
             for k in _BRIEF_DROPPED:
@@ -124,10 +141,56 @@ def _direct_rates(db) -> dict:
     return {sid: {"direct": int(direct or 0), "total": int(total)} for sid, total, direct in rows if total}
 
 
+@router.get("/source-health")
+def source_health():
+    """Every board that is left alone after it refused a request (429 / 403), until when and why:
+    `{cooldowns: [{source, label, until, reason}]}`. Install-wide: a board sees one client, this
+    server; a source asked with the account's own login or key is listed for that account only.
+    It names no account, search or term."""
+    return {"cooldowns": _cooldown_rows(cooldown.waiting(None))}
+
+
+def _cooldown_rows(waiting: dict, sources=None) -> list:
+    """`sources` None: every board, and of the waits that concern one account its own only. Such
+    a key ("usajobs:<hash>", cooldown.own_key) is served as the plain source."""
+    from backend.scraper.orchestrator import source_label
+    out = []
+    for key, entry in sorted(waiting.items()):
+        source, _, owner = key.partition(":")
+        if key in sources if sources is not None else not owner or key == cooldown.own_key(source):
+            out.append({"source": source, "label": source_label(source), "until": entry["until"].isoformat(),
+                        "reason": entry["reason"]})
+    return out
+
+
 @router.get("/countries")
 def list_countries():
     """The countries Indeed supports, straight from the installed jobspy library, so the search form offers exactly what the scraper accepts."""
     return [{"value": value, "label": label} for value, label in supported_countries()]
+
+
+@router.get("/query-plan")
+def preview_query_plan(sources: str = "", job_types: str = "fulltime",
+                       terms: int = Query(1, ge=1, le=query_plan.MAX_TERMS)):
+    """What one run of a keyword search with these settings would ask, for the editor to say
+    before anything is saved: `{terms, queries, requests, notes, new_jobs_limit}`. `sources` and
+    `job_types` are comma-separated. Only the number of terms is taken: no term is needed to
+    count, so none reaches an access log. `requests` counts each board of each query;
+    `new_jobs_limit` is what a search with several queries adds at most when it sets no limit;
+    one query has no limit of its own."""
+    from types import SimpleNamespace
+    from backend.scraper.sources.jobspy import DEFAULT_GROUP_BUDGET
+    boards = [b for b in sources.split(",") if b]
+    error = _modes.bad_sources("keyword", boards)
+    if error:
+        raise HTTPException(status_code=422, detail=error)
+    types = _checked(query_plan.normalize_job_types, [t for t in job_types.split(",") if t] or None)
+    plan = query_plan.expand(SimpleNamespace(
+        search_mode="keyword", sources=boards, search_term=None, job_type=None,
+        search_terms=[{"term": str(n), "enabled": True} for n in range(terms)], job_types=types))
+    return {"terms": len(plan.terms), "queries": len(plan.queries),
+            "requests": sum(len(q.sources) for q in plan.queries), "notes": plan.notes,
+            "new_jobs_limit": DEFAULT_GROUP_BUDGET}
 
 
 @router.get("/apify-boards")
@@ -221,11 +284,98 @@ def _validated_location(location, country) -> str:
     return location
 
 
-@router.post("")
-def create_search(data: SearchCreate, db: Session = Depends(get_db)):
+def _checked_direct_url(value) -> None:
+    """422 for an address no source may fetch (not http(s), or a private host)."""
+    from backend.scraper._shared.url_safety import UnsafeURLError, check_search_url_syntax
+    try:
+        check_search_url_syntax(value if value is None or isinstance(value, str) else str(value))
+    except UnsafeURLError as e:
+        raise HTTPException(status_code=422, detail=f"Search URL: {e}")
+
+
+# The free text of a search is matched, shown and scrubbed on every load, so it has an end. The
+# lists of terms have limits of their own (query_plan). An address is longer than other texts: a
+# hiring.cafe link holds every filter, about 700 characters for each place.
+MAX_DIRECT_URL = 16_000
+_TEXT_LIMITS = {"name": 200, "direct_url": MAX_DIRECT_URL, "search_term": 2000, "location": 200, "job_type": 200,
+                "auto_scoring_depth": 200}
+_TEXT_LISTS = ("title_include_keywords", "title_exclude_keywords", "company_filter", "company_exclude")
+_LIST_TEXT_MAX = 2000
+
+
+def _checked_lengths(updates: dict, search=None) -> None:
+    """422 naming the first field whose text is too long. On a PATCH only a changed value is
+    checked: the form sends every field, and a row saved before this check stays editable."""
+    for field in (*_TEXT_LIMITS, *_TEXT_LISTS):
+        value = updates.get(field)
+        if value is None or (search is not None and value == getattr(search, field)):
+            continue
+        limit = _TEXT_LIMITS.get(field, _LIST_TEXT_MAX)
+        texts = value if field in _TEXT_LISTS and isinstance(value, list) else [value]
+        if any(isinstance(t, str) and len(t) > limit for t in texts):
+            raise HTTPException(status_code=422, detail=f"{field} is too long: at most {limit:,} characters")
+
+
+def _checked(normalize, value):
+    """A normalized group field, or 422 with a text for the user."""
+    try:
+        return normalize(value)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+def _group_fields(updates: dict, mode, search=None) -> None:
+    """Check and settle the fields of a search with several terms, in place.
+
+    `search_terms` / `job_types` win over `search_term` / `job_type`, which mirror their first
+    entry. A client that knows only the single fields sends them back on every save: the mirror's
+    own value changes nothing, another value means the user typed one term, and replaces the list.
+    Only keyword searches have lists; a switch to another mode drops them."""
+    for name, normalize in (("group_budget", query_plan.normalize_group_budget),
+                            ("category", query_plan.normalize_category),
+                            ("priority", query_plan.normalize_priority)):
+        if name in updates:
+            updates[name] = _checked(normalize, updates[name])
+    keyword = mode is not None and mode.key == "keyword"
+    switching = search is not None and mode is not None and (search.search_mode or "keyword") != mode.key
+    for listed, single, normalize, first in (
+            ("search_terms", "search_term", query_plan.normalize_terms, query_plan.primary_term),
+            ("job_types", "job_type", query_plan.normalize_job_types, lambda types: types[0])):
+        value = _checked(normalize, updates[listed]) if listed in updates else None
+        if value and not keyword and not switching:
+            raise HTTPException(status_code=422,
+                                detail="Several terms or employment types work in keyword searches only")
+        if not keyword:
+            if listed in updates or (search is not None and getattr(search, listed) is not None):
+                updates[listed] = None
+        elif value:
+            updates[listed], updates[single] = value, first(value)
+        elif listed in updates:
+            updates[listed] = None
+        elif (single in updates and getattr(search, listed, None)
+              and (updates[single] or "") != (getattr(search, single) or "")):
+            updates[listed] = None
+
+
+def _source_options(updates: dict, mode, search=None) -> None:
+    """Check `source_options` against the mode, in place; a switch to another mode drops them."""
+    key = mode.key if mode is not None else None
+    if "source_options" in updates:
+        updates["source_options"] = _checked(lambda v: source_options.normalize(key, v), updates["source_options"])
+    elif getattr(search, "source_options", None) and (search.search_mode or "keyword") != key:
+        updates["source_options"] = None
+
+
+def checked_payload(data: SearchCreate) -> dict:
+    """The columns of a new search, or an HTTPException that says what is wrong with it. Shared by
+    the form and the configuration import (routes_config.py)."""
     payload = data.model_dump()
+    _checked_lengths(payload)
+    _checked_direct_url(payload.get("direct_url"))
     mode = _writable_mode(payload.get("search_mode") or "keyword")
     payload["search_mode"] = mode.key
+    _group_fields(payload, mode)
+    _source_options(payload, mode)
     payload["country"] = _validated_country(payload["country"])
     # Only the modes that send location with country to the board (JobSpy, Apify) check the
     # pair; for the URL-driven modes country means nothing and must not reject a row.
@@ -237,10 +387,27 @@ def create_search(data: SearchCreate, db: Session = Depends(get_db)):
         payload["sources"] = _apify_sources(payload.get("sources"))
         if payload.get("results_wanted") is not None:
             payload["results_wanted"] = clamp_results(payload["results_wanted"])
-    if mode.paid and "active" not in data.model_fields_set:
+    if mode.starts_paused and "active" not in data.model_fields_set:
         # A paid source starts paused unless the client asked for an active search, so
-        # nothing bills before the user has looked at the boards and Results wanted.
+        # nothing bills before the user has looked at the boards and Results wanted. One that
+        # needs the account's key does too: it can only fail until the key is saved.
         payload["active"] = False
+    return payload
+
+
+def _resume_picks(db, value, stored=()) -> Optional[list]:
+    """`selected_resume_ids` as stored (None: the default résumé). The same rule and the same 422
+    as a company's; raises _CompanyInputError."""
+    return _checked_resume_ids(db, value, stored) or None
+
+
+@router.post("")
+def create_search(data: SearchCreate, db: Session = Depends(get_db)):
+    payload = checked_payload(data)
+    try:
+        payload["selected_resume_ids"] = _resume_picks(db, payload["selected_resume_ids"])
+    except _CompanyInputError as e:
+        return e.response()
     search = Search(**payload)
     db.add(search)
     db.commit()
@@ -249,14 +416,14 @@ def create_search(data: SearchCreate, db: Session = Depends(get_db)):
 
 @router.get("/clone-sources")
 def search_clone_sources(db: Session = Depends(get_db)):
-    """Other accounts' searches for the "Copy from…" picker: `{accounts: [{id, name, color, role, items: [{id, name, search_mode, search_term, direct_url, location, country, active}]}]}`. Empty `accounts` with a single account; never the caller's own rows; built-in extension searches left out."""
+    """Other accounts' searches for the "Copy from…" picker: `{accounts: [{id, name, color, role, items: [{id, name, search_mode, search_term, term_count, direct_url, location, country, active}]}]}`. Empty `accounts` with a single account; never the caller's own rows; built-in extension searches left out."""
     from backend.accounts import admin
     return admin.search_clone_sources(db)
 
 
 @router.post("/clone")
 def clone_search(body: dict, db: Session = Depends(get_db)):
-    """Copy one search of another account (`{source_id}`) into this account, due at once. A name clash becomes "<name> (copy)" / "(copy 2)". 409 `needs_two_accounts` / `builtin_search`, 404 `source_not_found` for an own or unknown id."""
+    """Copy one search of another account (`{source_id}`) into this account, due at once, without that account's résumés. A name clash becomes "<name> (copy)" / "(copy 2)". 409 `needs_two_accounts` / `builtin_search`, 404 `source_not_found` for an own or unknown id."""
     from backend.accounts import admin
     try:
         new_id = admin.clone_search(db, (body or {}).get("source_id"))
@@ -278,7 +445,13 @@ def update_search(search_id: str, updates: dict, db: Session = Depends(get_db)):
         "title_include_keywords", "title_exclude_keywords", "company_filter",
         "company_exclude", "exclude_active_companies", "max_pages", "min_fit_score",
         "require_salary", "auto_scoring_depth", "run_interval_minutes",
+        "search_terms", "job_types", "group_budget", "category", "priority", "source_options",
+        "selected_resume_ids",
     }
+    _checked_lengths(updates, search)
+    # Only a changed address: a row saved before this check stays editable.
+    if "direct_url" in updates and updates["direct_url"] != search.direct_url:
+        _checked_direct_url(updates["direct_url"])
     if "country" in updates:
         updates["country"] = _validated_country(updates["country"])
     current = _modes.get_mode(search.search_mode)
@@ -291,6 +464,8 @@ def update_search(search_id: str, updates: dict, db: Session = Depends(get_db)):
             updates["search_mode"] = _writable_mode(wanted).key
     mode = _modes.get_mode(updates.get("search_mode", search.search_mode)) or current
     switching_mode = updates.get("search_mode", search.search_mode) != search.search_mode
+    _group_fields(updates, mode, search)
+    _source_options(updates, mode, search)
     # A mode switch resets `sources` to the new mode's default unless the patch sets them:
     # Apify boards must not reach JobSpy, nor JobSpy's boards a mode that takes none (R30 I-03).
     if mode is not None and mode.boards != "apify" and ("sources" in updates or switching_mode):
@@ -312,10 +487,16 @@ def update_search(search_id: str, updates: dict, db: Session = Depends(get_db)):
             rw = updates.get("results_wanted", search.results_wanted)
             if rw is not None:
                 updates["results_wanted"] = clamp_results(rw)
-        # Switching an existing search to the paid source pauses it too, unless the
-        # patch sets `active` itself (same rule as a new Apify search).
-        if switching and "active" not in updates:
-            updates["active"] = False
+    # Switching an existing search to a paid source, or one that needs a key, pauses it too,
+    # unless the patch sets `active` itself (same rule as a new one).
+    if mode is not None and mode.starts_paused and switching_mode and "active" not in updates:
+        updates["active"] = False
+    if "selected_resume_ids" in updates:
+        try:
+            updates["selected_resume_ids"] = _resume_picks(
+                db, updates["selected_resume_ids"], stored=search.selected_resume_ids)
+        except _CompanyInputError as e:
+            return e.response()
     for key, value in updates.items():
         if key in allowed:
             setattr(search, key, value)
@@ -355,6 +536,9 @@ def delete_search(search_id: str, db: Session = Depends(get_db)):
         )
     # ScrapeLog.search_id and Job.search_id are plain FKs with no ON DELETE in the
     # live schema, so orphan both instead of deleting them — jobs keep their own company/title, and run history stays readable.
+    # A sighting keeps its term and source; its FK is SET NULL, which SQLite does not enforce.
+    db.query(JobSighting).filter(JobSighting.search_id == search.id).update(
+        {"search_id": None}, synchronize_session=False)
     db.query(ScrapeLog).filter(ScrapeLog.search_id == search.id).update(
         {"search_id": None}, synchronize_session=False)
     db.query(Job).filter(Job.search_id == search.id).update(
@@ -396,6 +580,13 @@ async def trigger_search(search_id: str, auto_score: bool = None, db: Session = 
         return JSONResponse(status_code=409, content={
             "detail": "test_running",
             "message": f"A Test of “{search.name}” is still running; run it when the Test finishes"})
+    from backend.job_monitor import is_running, scheduled_scrape_run
+    if run_control.active(search.id) is not None and not (
+            is_running("search_run", search_id) or scheduled_scrape_run()):
+        # The account's Run all is on this search right now; the other two cases are refused by
+        # launch_background below.
+        return JSONResponse(status_code=409, content={
+            "detail": "search_running", "message": f"“{search.name}” is running already"})
     search_name = search.name
 
     async def _do():
@@ -423,6 +614,26 @@ async def trigger_search(search_id: str, auto_score: bool = None, db: Session = 
         return scheduled_scrape_conflict_response(e)
 
 
+@router.post("/{search_id}/stop", status_code=202)
+def stop_search(search_id: str, db: Session = Depends(get_db)):
+    """Stop this search's run, whoever started it (Run, Run all or the schedule). A keyword search
+    asks no further term and keeps the jobs it already fetched; any other source is cancelled and
+    stores nothing (a paid run is ended at Apify too; what it has billed by then is lost). Returns at once; the run ends a moment later and says "stopped". 409 when the
+    search is not running."""
+    search = get_owned_or_404(db, Search, search_id)
+    control = run_control.active(search.id)
+    if control is None:
+        from backend.job_monitor import is_running
+        run = is_running("search_run", search_id) or is_running("search_run", str(search.id))
+        if run is None or not run.waiting:
+            return JSONResponse(status_code=409, content={
+                "detail": "not_running", "message": f"“{search.name}” is not running"})
+        run_control.stop_when_started(search.id, run.run_id)   # queued behind another scrape
+    else:
+        control.stop()
+    return {"status": "stopping", "search_id": str(search.id), "search": search.name}
+
+
 @router.post("/{search_id}/test")
 async def test_search(search_id: str, db: Session = Depends(get_db)):
     """Run a search test: keyword mode runs synchronously and returns results directly, while modes with `background_test` (search_modes.py) launch in the background and return a run_id to poll."""
@@ -431,7 +642,21 @@ async def test_search(search_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Search not found")
 
     mode = _modes.get_mode(search.search_mode)
-    if mode is not None and mode.background_test:
+    keyword = mode is not None and mode.key == "keyword"
+    if keyword:
+        # The keyword Test makes no change and costs nothing, but a search that cannot run cannot
+        # be tested either: say why now, not in a background result.
+        if not [s for s in (search.sources or []) if s != "direct"]:
+            raise HTTPException(status_code=400, detail="No JobSpy sources configured")
+        config_error = _modes.config_error(search)
+        if config_error:
+            raise HTTPException(status_code=400, detail=config_error)
+        from backend.scraper.sources import jobspy as jobspy_source
+        try:
+            jobspy_source.jobspy_kwargs(search)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    if mode is not None and (mode.background_test or (keyword and query_plan.expand(search).grouped)):
         flight_key = _test_flight_key(search.id)
         in_flight = _tests_in_flight.get(flight_key)
         if in_flight:
@@ -463,7 +688,12 @@ async def test_search(search_id: str, db: Session = Depends(get_db)):
                 if not test_search_obj:
                     _store("done", {"error": "Search not found"})
                     return
-                if mode.key == "levels_fyi":
+                from backend.scraper.orchestrator import left_alone
+                reason = left_alone(test_search_obj)
+                if reason:      # a Test asks a board that has just refused no more than a run does
+                    result = {"search_name": test_search_obj.name, "error": reason,
+                              "config": {"mode": mode.key}}
+                elif mode.key == "levels_fyi":
                     # levels.fyi's Test lives here (it reuses the scraper's debug pass).
                     result = await _test_levelsfyi_search(test_search_obj, test_db)
                 else:
@@ -472,8 +702,9 @@ async def test_search(search_id: str, db: Session = Depends(get_db)):
                     result = await source.preview(test_search_obj, test_db)
                 _store("done", result)
             except Exception as e:
-                logger.error(f"Test run {run_id} failed: {e}")
-                _store("done", {"error": str(e)})
+                logger.error(f"Test run {run_id} failed: {type(e).__name__ if keyword else clean_error_text(e)}")
+                # Another source's text is its own; JobSpy's can name the term it asked for.
+                _store("done", {"error": "The Test failed; see server logs for details." if keyword else str(e)})
             finally:
                 if _tests_in_flight.get(flight_key) == run_id:
                     _tests_in_flight.pop(flight_key, None)
@@ -488,272 +719,11 @@ async def test_search(search_id: str, db: Session = Depends(get_db)):
         asyncio.create_task(_run_test_locked())
         return JSONResponse(status_code=202, content={"run_id": run_id, "status": "running"})
 
-    if mode is None or mode.key != "keyword":
+    if not keyword:
         raise HTTPException(status_code=400, detail="Test is not available for "
                             + (f"{mode.label} searches" if mode else f"search mode {search.search_mode!r}"))
-
-    # ── Keyword (JobSpy) test — runs synchronously ──
-    import re
-    import time
-    import pandas as pd
-    from jobspy import scrape_jobs
-
-    sources = [s for s in (search.sources or []) if s != "direct"]
-    if not sources:
-        raise HTTPException(status_code=400, detail="No JobSpy sources configured")
-
-    proxy_url = get_setting(db, "proxy_url") or None
-
-    from backend.scraper.sources.jobspy import _board_errors, _errors_of, jobspy_kwargs
-    try:
-        kwargs = jobspy_kwargs(search, proxy_url)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    start = time.time()
-    try:
-        jobs_df = await asyncio.to_thread(scrape_jobs, **kwargs)
-    except Exception:
-        logger.exception("JobSpy scrape_jobs failed during test for search %s", search.name)
-        return {
-            "search_name": search.name,
-            "error": "Scrape failed; see server logs for details.",
-            "config": {
-                "sources": sources,
-                "search_term": kwargs["search_term"],
-                "location": kwargs["location"],
-                "results_wanted": kwargs["results_wanted"],
-                "hours_old": kwargs["hours_old"],
-                "job_type": kwargs["job_type"],
-                "is_remote": search.is_remote,
-                "proxy": bool(proxy_url),
-            },
-        }
-
-    duration = round(time.time() - start, 1)
-    # {board: text} for each board that failed; source_breakdown keeps its shape.
-    source_errors = _board_errors(_errors_of(jobs_df), jobs_df, sources)
-
-    if jobs_df is None or jobs_df.empty:
-        return {
-            "search_name": search.name,
-            "duration": duration,
-            "raw_count": 0,
-            "after_filter": 0,
-            "after_search_filter": 0,
-            "global_excluded_count": 0,
-            "global_exclude_keyword_count": 0,
-            "body_excluded_count": 0,
-            "body_unchecked_count": 0,
-            "body_phrase_count": 0,
-            "source_breakdown": {},
-            "source_errors": source_errors,
-            "company_breakdown": {},
-            "include_keywords": search.title_include_keywords or [],
-            "exclude_keywords": search.title_exclude_keywords or [],
-            "company_filter": search.company_filter or [],
-            "company_exclude": search.company_exclude or [],
-            "jobs": [],
-            "config": {
-                "sources": sources,
-                "search_term": kwargs["search_term"],
-                "location": kwargs["location"],
-                "results_wanted": kwargs["results_wanted"],
-                "hours_old": kwargs["hours_old"],
-                "job_type": kwargs["job_type"],
-                "is_remote": search.is_remote,
-                "proxy": bool(proxy_url),
-            },
-        }
-
-    raw_count = len(jobs_df)
-
-    include_kw = search.title_include_keywords or []
-    exclude_kw = search.title_exclude_keywords or []
-
-    mask = pd.Series(True, index=jobs_df.index)
-    if include_kw:
-        pattern = "|".join(include_pattern(kw) for kw in include_kw)
-        mask &= jobs_df["title"].str.contains(pattern, case=False, na=False, regex=True)
-    if exclude_kw:
-        pattern = "|".join(r'\b' + re.escape(kw) + r'\b' for kw in exclude_kw)
-        mask &= ~jobs_df["title"].str.contains(pattern, case=False, na=False, regex=True)
-
-    company_filter = search.company_filter or []
-    if company_filter:
-        cf_set = {cf.lower() for cf in company_filter}
-        mask &= jobs_df["company"].str.lower().isin(cf_set)
-
-    import json
-    from backend.scraper._shared.filters import build_search_exclude_sets
-    global_exclude_set, search_exclude_set = build_search_exclude_sets(db, search)
-    all_exclude = list(global_exclude_set | search_exclude_set)
-    if global_exclude_set or search_exclude_set:
-        def _kw_excl(name):
-            nl = str(name).lower()
-            if nl in global_exclude_set:
-                return True
-            return nl in search_exclude_set
-        excl_mask = jobs_df["company"].apply(_kw_excl)
-        mask &= ~excl_mask
-
-    # The run merges title_exclude_global into the exclude list before storing (see
-    # scraper/sources/jobspy.py:285); applied after the per-search layers here too, mirroring routes_companies.py.
-    from backend.models.db import get_global_title_exclude
-    global_exclude_kw = [kw for kw in (get_global_title_exclude(db) or []) if str(kw).strip()]
-    after_search_filter = int(mask.sum())   # passes the per-search layers only
-    global_hits = {}                        # df index -> the global keywords that matched
-    if global_exclude_kw:
-        for idx in jobs_df.index:
-            if not mask[idx]:
-                continue
-            title_text = str(jobs_df.at[idx, "title"])
-            matched_global = [
-                kw for kw in global_exclude_kw
-                if re.search(r'\b' + re.escape(str(kw)) + r'\b', title_text, re.IGNORECASE)
-            ]
-            if matched_global:
-                global_hits[idx] = matched_global
-                mask[idx] = False
-
-    body_raw = get_setting(db, "body_exclusion_phrases")
-    body_phrases = []
-    if body_raw:
-        try:
-            body_phrases = json.loads(body_raw)
-        except json.JSONDecodeError:
-            pass
-    # Record which phrase hit (and which rows couldn't be checked at all) so each row can report it inline.
-    body_hits = {}          # df index -> the exclusion phrase that matched
-    body_unchecked = set()  # df index -> passed the title layers, but had no description
-    if body_phrases:
-        from backend.analyzer.h1b_checker import scan_jd_for_h1b_flags
-        for idx in jobs_df.index:
-            if mask[idx]:
-                desc = str(jobs_df.at[idx, "description"]) if "description" in jobs_df.columns else ""
-                if desc and desc != "nan":
-                    result = scan_jd_for_h1b_flags(desc, body_phrases)
-                    if result["jd_flag"]:
-                        body_hits[idx] = result["matched_phrase"] or "matched"
-                        mask[idx] = False
-                else:
-                    body_unchecked.add(idx)
-
-    source_breakdown = {}
-    if "site" in jobs_df.columns:
-        source_breakdown = jobs_df["site"].value_counts().to_dict()
-
-    company_breakdown = {}
-    if "company" in jobs_df.columns:
-        company_breakdown = jobs_df["company"].value_counts().head(20).to_dict()
-
-    results = []
-    for idx, row in jobs_df.iterrows():
-        kept = bool(mask[idx])
-        company = str(row.get("company", ""))
-        title = str(row.get("title", ""))
-        url = str(row.get("job_url", ""))
-        site = str(row.get("site", ""))
-        location = str(row.get("location", ""))
-        desc = str(row.get("description", ""))
-        min_sal = row.get("min_amount")
-        max_sal = row.get("max_amount")
-
-        reason = None
-        if not kept:
-            title_lower = title.lower()
-            if include_kw and not any(include_hit(kw, title_lower) for kw in include_kw):
-                reason = f"No match for: {', '.join(include_kw)}"
-            elif exclude_kw:
-                matched = [kw for kw in exclude_kw if re.search(r'\b' + re.escape(kw) + r'\b', title_lower)]
-                if matched:
-                    reason = f"Excluded by: {', '.join(matched)}"
-            if not reason and company_filter:
-                company_lower = company.lower()
-                if company_lower not in {cf.lower() for cf in company_filter}:
-                    reason = f"Company filter: {', '.join(company_filter)}"
-            if not reason and (global_exclude_set or search_exclude_set):
-                company_lower = company.lower()
-                if company_lower in global_exclude_set:
-                    reason = f"Company excluded (global): {company_lower}"
-                elif company_lower in search_exclude_set:
-                    reason = f"Company excluded: {company_lower}"
-            # The global list is its own layer, named as such — a row dropped by it
-            # is not "excluded by this search's filters".
-            if not reason and idx in global_hits:
-                reason = f"[Global] Excluded by: {', '.join(global_hits[idx])}"
-            if not reason and idx in body_hits:
-                reason = f"Body exclusion: {body_hits[idx]}"
-            if not reason:
-                reason = "Filtered"
-
-        salary = None
-        try:
-            if min_sal and str(min_sal) != "nan":
-                salary = f"${int(float(min_sal)):,}"
-                if max_sal and str(max_sal) != "nan":
-                    salary += f" – ${int(float(max_sal)):,}"
-        except (ValueError, TypeError):
-            pass
-
-        has_desc = bool(desc and desc != "nan" and len(desc) > 50)
-
-        results.append({
-            "title": title,
-            "company": company,
-            "url": url,
-            "source": site,
-            "location": location if location != "nan" else "",
-            "salary": salary,
-            "has_description": has_desc,
-            "desc_length": len(desc) if has_desc else 0,
-            "kept": kept,
-            "reason": reason,
-            # The global title-exclude keywords that matched, or [].
-            "global_excluded_by": global_hits.get(idx, []),
-            # The phrase that would make the run store this row as `ignored`, or
-            # null; body_checked is false when there was no description to scan.
-            "body_excluded_by": body_hits.get(idx),
-            "body_checked": bool(body_phrases) and idx not in body_unchecked,
-        })
-
-    after_filter = sum(1 for j in results if j["kept"])
-    body_excluded_count = len(body_hits)
-    body_unchecked_count = len(body_unchecked)
-
-    return {
-        "search_name": search.name,
-        "duration": duration,
-        "raw_count": raw_count,
-        "after_filter": after_filter,
-        # Footer arithmetic: how many survived this search's own filters, and how
-        # many of those the global list then removed.
-        "after_search_filter": after_search_filter,
-        "global_excluded_count": len(global_hits),
-        "global_exclude_keyword_count": len(global_exclude_kw),
-        # Footer arithmetic: kept · title/company-filtered · would-be-ignored
-        "body_excluded_count": body_excluded_count,
-        "body_unchecked_count": body_unchecked_count,
-        "body_phrase_count": len(body_phrases),
-        "source_breakdown": source_breakdown,
-        "source_errors": source_errors,
-        "company_breakdown": company_breakdown,
-        "include_keywords": include_kw,
-        "exclude_keywords": exclude_kw,
-        "company_filter": company_filter,
-        "company_exclude": all_exclude,
-        "jobs": results,
-        "config": {
-            "sources": sources,
-            "search_term": kwargs["search_term"],
-            "location": kwargs["location"],
-            "results_wanted": kwargs["results_wanted"],
-            "hours_old": kwargs["hours_old"],
-            "job_type": kwargs["job_type"],
-            "is_remote": search.is_remote,
-            "proxy": bool(proxy_url),
-        },
-    }
+    # One query: answered in this request.
+    return await jobspy_source.preview(search, db)
 
 
 @router.get("/test-result/{run_id}")
@@ -983,7 +953,19 @@ def _last_source_errors(last_log) -> list:
     ]
 
 
-def _search_to_dict(s: Search, last_log=None) -> dict:
+def _query_plan_summary(s: Search) -> Optional[dict]:
+    """How many queries one run makes, and what the boards cannot do with them; null for a
+    source that is not a keyword search."""
+    if (s.search_mode or "keyword") != "keyword":
+        return None
+    plan = query_plan.expand(s)
+    return {"terms": len(plan.terms), "queries": len(plan.queries), "notes": plan.notes}
+
+
+def _search_to_dict(s: Search, last_log=None, waiting: Optional[dict] = None) -> dict:
+    """`waiting` is `cooldown.waiting(None)`, read once for a whole list."""
+    from backend.scraper.orchestrator import cooldown_sources
+    boards = cooldown_sources(s)
     return {
         "id": str(s.id),
         "name": s.name,
@@ -996,6 +978,13 @@ def _search_to_dict(s: Search, last_log=None) -> dict:
         "country": s.country,
         "is_remote": s.is_remote,
         "job_type": s.job_type,
+        "search_terms": s.search_terms,
+        "job_types": s.job_types,
+        "group_budget": s.group_budget,
+        "category": s.category,
+        "priority": s.priority,
+        "source_options": s.source_options,
+        "query_plan": _query_plan_summary(s),
         "hours_old": s.hours_old,
         "results_wanted": s.results_wanted,
         "title_include_keywords": s.title_include_keywords,
@@ -1007,6 +996,7 @@ def _search_to_dict(s: Search, last_log=None) -> dict:
         "min_fit_score": s.min_fit_score,
         "require_salary": s.require_salary,
         "auto_scoring_depth": s.auto_scoring_depth,
+        "selected_resume_ids": s.selected_resume_ids or [],
         "run_interval_minutes": s.run_interval_minutes,
         "last_run_at": s.last_run_at.isoformat() if s.last_run_at else None,
         "warning_acknowledged_at": s.warning_acknowledged_at.isoformat() if s.warning_acknowledged_at else None,
@@ -1016,12 +1006,18 @@ def _search_to_dict(s: Search, last_log=None) -> dict:
             getattr(last_log, "ran_at", None), s.warning_acknowledged_at),
         "created_at": s.created_at.isoformat() if s.created_at else None,
         # most recent ScrapeLog for this search (None until it has run once)
-        "last_error": (last_log.error if last_log else None),
+        "last_error": (scrub(last_log.error) if last_log else None),
+        "last_run_stopped": bool(last_log and (last_log.query_breakdown or {}).get("stopped")),
         "last_run_warning": (bool(last_log.is_warning) if last_log else False),
         # Boards that hard-failed on the last run, e.g.
         # [{"source": "zip_recruiter", "label": "ZipRecruiter", "error": "403"}]
         "last_source_errors": _last_source_errors(last_log),
         "last_jobs_found": (last_log.jobs_found if last_log else None),
         "last_new_jobs": (last_log.new_jobs if last_log else None),
+        # Per term, type and board (null after a one-query run that left nothing out); this account's own terms.
+        "last_query_breakdown": (last_log.query_breakdown if last_log and (last_log.query_breakdown or {}).get("totals")
+                                 else None),
+        # Its boards that are left alone after a refusal: [{source, label, until, reason}]
+        "cooldowns": _cooldown_rows(cooldown.waiting(boards) if waiting is None else waiting, boards),
         "last_duration": (last_log.duration_seconds if last_log else None),
     }

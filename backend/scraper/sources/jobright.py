@@ -12,9 +12,14 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.models.db import SessionLocal, Job, Search, get_existing_external_ids
 from backend.accounts.settings import get_setting, set_setting
+from backend.scraper._shared import cooldown
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
+from backend.scraper._shared.errors import clean_error_text
+from backend.scraper._shared.job_facts import apply_job_facts
+from backend.scraper._shared.url_safety import size_cap
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
+from backend.scraper._shared.sightings import Seen, report_sightings
 from backend.scraper._shared.filters import include_hit
 
 logger = logging.getLogger("jobnavigator.jobright")
@@ -35,6 +40,12 @@ MAX_RETRIES = 3
 RETRY_BACKOFF = [15, 45, 90]  # seconds to wait on each retry
 
 
+def _client(timeout: float = 30) -> httpx.AsyncClient:
+    """Only Jobright's own two hosts are asked, and a redirect is not followed: these requests
+    carry the login or the session cookie."""
+    return httpx.AsyncClient(timeout=timeout, follow_redirects=False, event_hooks=size_cap())
+
+
 def _get_setting(db, key, default=""):
     return get_setting(db, key, default)
 
@@ -46,7 +57,7 @@ def _save_setting(db, key, value):
 
 async def _login(email: str, password: str) -> str:
     """Log in to Jobright.ai and return SESSION_ID cookie."""
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with _client() as client:
         resp = await client.post(
             f"{API_BASE}/swan/auth/login/pwd",
             json={"email": email, "password": password},
@@ -86,7 +97,7 @@ async def _ensure_session(force_relogin: bool = False) -> str:
         # normal (cache depleted) — refresh=true on the first fetch handles it.
         if session_id and not force_relogin:
             try:
-                async with httpx.AsyncClient(timeout=15) as client:
+                async with _client(15) as client:
                     resp = await client.get(
                         f"{API_BASE}/swan/recommend/list/jobs?position=0&count=1",
                         cookies={"SESSION_ID": session_id},
@@ -129,7 +140,7 @@ async def _fetch_recommendations(session_id: str, position: int, count: int = 20
     if refresh:
         params["refresh"] = "true"
     for attempt in range(MAX_RETRIES + 1):
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with _client() as client:
             resp = await client.get(
                 f"{API_BASE}/swan/recommend/list/jobs",
                 params=params,
@@ -138,15 +149,17 @@ async def _fetch_recommendations(session_id: str, position: int, count: int = 20
             if resp.status_code == 401:
                 raise SessionExpiredError("Jobright returned 401 — session expired")
             if resp.status_code in (403, 429):
-                if attempt < MAX_RETRIES:
+                if attempt < MAX_RETRIES and not cooldown.waits_longer(resp, RETRY_BACKOFF[attempt]):
                     wait = RETRY_BACKOFF[attempt]
                     logger.warning(f"Jobright {resp.status_code} at position={position}, waiting {wait}s (retry {attempt + 1}/{MAX_RETRIES})")
                     await asyncio.sleep(wait)
                     continue
                 else:
                     logger.error(f"Jobright {resp.status_code} at position={position}, retries exhausted — stopping pagination")
+                    cooldown.refused_by(cooldown.own_key("jobright"), resp, served=position > 0)
                     return None  # signal caller to stop
             resp.raise_for_status()
+            cooldown.answered(cooldown.own_key("jobright"))
             data = resp.json()
             if not data.get("success"):
                 msg = data.get("message", "")
@@ -172,8 +185,10 @@ async def _fetch_search_ssr(keyword: str, location: str = "") -> tuple[list[dict
     if location:
         params["location"] = location
 
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with _client() as client:
         resp = await client.get(f"{SITE_BASE}/jobs/search", params=params)
+        if not cooldown.refused_by(cooldown.own_key("jobright"), resp):
+            cooldown.answered(cooldown.own_key("jobright"))
         resp.raise_for_status()
 
         match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', resp.text, re.DOTALL)
@@ -282,12 +297,24 @@ def _parse_job(raw: dict) -> dict:
         "work_model": jr.get("workModel"),
         "applicants": jr.get("applicantsCount"),
         "posted": jr.get("publishTimeDesc"),
+        "employment_type": jr.get("employmentType"),
         "company_size": cr.get("companySize"),
         "company_funding": cr.get("fundraisingCurrentStage"),
         "glassdoor_rating": glassdoor_rating,
         "display_score": raw.get("displayScore"),
         "job_id": job_id,
     }
+
+
+def _facts(j: dict) -> dict:
+    """`posted` is Jobright's age text ("3 hours ago"); the salary line keeps its own unit."""
+    return {"posted_at": j.get("posted"), "employment_type": j.get("employment_type"),
+            "pay_text": j.get("salary_text")}
+
+
+def _seen(j: dict, ext_id: str) -> Seen:
+    return Seen(ext_id, "jobright", url=j.get("jobright_url") or j["url"], source_job_id=j.get("job_id") or None,
+                facts=_facts(j), description=j.get("description") or None, location=j.get("location") or None)
 
 
 async def run(search: Search) -> dict:
@@ -310,7 +337,7 @@ async def run(search: Search) -> dict:
                 search.location or "",
             )
             all_jobs = [_parse_job(r) for r in raw_list]
-            logger.info(f"Jobright search '{search.search_term}': {len(all_jobs)} jobs (total: {total})")
+            logger.info(f"Jobright search '{search.name}': {len(all_jobs)} jobs (total: {total})")
         else:
             # Paginate with a delay between pages; refresh=true on the first page forces
             # Jobright to regenerate its pool (cache empties after prior scrapes).
@@ -435,16 +462,19 @@ async def run(search: Search) -> dict:
             swapped = await employer_descriptions(fresh, landed)
             if swapped:
                 logger.info(f"Jobright: employer description for {swapped}/{len(fresh)} new jobs")
+            seen = []
             for j in kept_jobs:
                 job_url = j["url"]
                 ext_id = make_external_id(j["company"], j["title"], job_url)
                 if ext_id in existing_ids:
+                    seen.append(_seen(j, ext_id))
                     continue
 
                 # Also check jobright URL to avoid duplicates
                 if j.get("jobright_url") and j["jobright_url"] != job_url:
                     alt_id = make_external_id(j["company"], j["title"], j["jobright_url"])
                     if alt_id in existing_ids:
+                        seen.append(_seen(j, alt_id))
                         continue
 
                 content_hash = make_content_hash(j["company"], j["title"])
@@ -494,18 +524,22 @@ async def run(search: Search) -> dict:
                     logger.info(f"Skipping job (body exclusion): {j['title']} @ {job.company or j.get('company') or '?'} — matched phrase: {_phrase!r}")
                     continue
 
+                apply_job_facts(job, _facts(j))
                 try:
                     with db.begin_nested():
                         db.add(job)
                         db.flush()
                     new_jobs += counts_as_new(job)
                     existing_ids.add(ext_id)
+                    seen.append(_seen(j, ext_id))
                 except IntegrityError:
                     logger.debug(f"Duplicate external_id for '{j['title']}' at {j.get('company')}, skipping")
                     continue
                 except Exception as e:
                     logger.warning(f"Insert failed for '{j['title']}' at {j.get('company')} ({job_url}): {e}")
                     continue
+
+            new_jobs += len(report_sightings(db, seen, search))
 
             # Update last_run_at
             search_obj = db.query(Search).filter(Search.id == search.id).first()
@@ -524,10 +558,11 @@ async def run(search: Search) -> dict:
 
     except Exception as e:
         duration = time.time() - start_time
-        logger.error(f"Jobright scrape failed for '{search.name}': {e}")
+        error = clean_error_text(e, limit=500) or type(e).__name__
+        logger.error(f"Jobright scrape failed for '{search.name}': {error}")
         from backend.activity import log_activity
-        log_activity("scrape", f"Jobright '{search.name}' failed: {e}")
-        return {"jobs_found": 0, "new_jobs": 0, "error": str(e), "duration": duration}
+        log_activity("scrape", f"Jobright '{search.name}' failed: {error}")
+        return {"jobs_found": 0, "new_jobs": 0, "error": error, "duration": duration}
 
 
 async def preview(search, db) -> dict:

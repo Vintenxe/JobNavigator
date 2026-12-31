@@ -32,13 +32,15 @@ def is_resume_key(key) -> bool:
 
 
 class ScoringSet(dict):
-    """{label: text} for one scoring prompt, plus each label's storage key (`key_of`)."""
+    """{label: text} for one scoring prompt, plus each label's storage key (`key_of`) and, where
+    the key does not say it ("Tailored"), the résumé id behind it (`resume_of`)."""
 
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
         self.key_of: dict = {}
+        self.resume_of: dict = {}
 
-    def add(self, label: str, text: str, key: str) -> str:
+    def add(self, label: str, text: str, key: str, resume_id: Optional[str] = None) -> str:
         """Add an entry under a label unique in this set ("Name", "Name (2)", …); returns it.
         Two résumés may share a name, but the model can only answer one score per label."""
         unique, n = label, 2
@@ -46,6 +48,8 @@ class ScoringSet(dict):
             unique, n = f"{label} ({n})", n + 1
         self[unique] = text
         self.key_of[unique] = key
+        if resume_id or is_resume_key(key):
+            self.resume_of[unique] = str(resume_id or key)
         return unique
 
     def update(self, other=(), **kw):   # noqa: D102 - dict.update that keeps the keys too
@@ -55,7 +59,7 @@ class ScoringSet(dict):
                 super().__setitem__(label, text)
                 self.key_of[label] = key
             else:
-                self.add(label, text, key)
+                self.add(label, text, key, getattr(other, "resume_of", {}).get(label))
 
 
 def key_for(label, cv_texts) -> str:
@@ -94,16 +98,16 @@ def resume_names(db) -> dict:
     return {str(rid): name for rid, name in db.query(Resume.id, Resume.name).all()}
 
 
-def display(cv_scores, scoring_report, best_cv, snapshot, names: dict):
-    """(scores, report, best) with résumé ids replaced by names; two résumés that show the
-    same name get "Name (2)" so neither score is lost."""
+def label_map(cv_scores, scoring_report, best_cv, snapshot, names: dict) -> dict:
+    """{stored key: display name} for every key a job's scores, reports and best use; two résumés
+    that show the same name get "Name (2)" so neither score is lost."""
     snapshot = snapshot or {}
     label_of: dict = {}
     used: set = set()
 
     def label(key):
         if key in label_of:
-            return label_of[key]
+            return
         if not is_resume_key(key):
             name = key
         else:
@@ -113,17 +117,35 @@ def display(cv_scores, scoring_report, best_cv, snapshot, names: dict):
             unique, n = f"{name} ({n})", n + 1
         used.add(unique)
         label_of[key] = unique
-        return unique
 
     # Non-résumé keys ("Tailored", "Persona", legacy names, "_skipped") keep their own text first.
     for key in (cv_scores or {}):
         if not is_resume_key(key):
             label(key)
-    scores = None if cv_scores is None else {label(k): v for k, v in cv_scores.items()}
+    for key in (cv_scores or {}):
+        label(key)
+    if isinstance(scoring_report, dict):
+        for key in ([scoring_report.get("scored_with")] if "summary" in scoring_report else scoring_report):
+            if key:
+                label(key)
+    if best_cv:
+        label(best_cv)
+    return label_of
+
+
+def display(cv_scores, scoring_report, best_cv, snapshot, names: dict):
+    """(scores, report, best) with résumé ids replaced by names (label_map)."""
+    labels = label_map(cv_scores, scoring_report, best_cv, snapshot, names)
+    scores = None if cv_scores is None else {labels[k]: v for k, v in cv_scores.items()}
     report = scoring_report
-    if isinstance(scoring_report, dict) and "summary" not in scoring_report:
-        report = {label(k): v for k, v in scoring_report.items()}
-    best = label(best_cv) if best_cv else best_cv
+    if isinstance(scoring_report, dict):
+        if "summary" not in scoring_report:
+            report = {labels[k] if k else k: v for k, v in scoring_report.items()}
+        elif scoring_report.get("scored_with"):
+            # A flat report (one résumé) names its résumé inside: by name too, or the feed cannot
+            # match it to the score.
+            report = {**scoring_report, "scored_with": labels[scoring_report["scored_with"]]}
+    best = labels[best_cv] if best_cv else best_cv
     return scores, report, best
 
 

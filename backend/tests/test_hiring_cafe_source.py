@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from backend.models.db import Job, Search
+from backend.models.db import Job, Search, SourceCooldown
 from backend.scraper import search_modes as M
 from backend.scraper._shared import job_boards
 from backend.scraper._shared.job_boards import BoardError
@@ -214,3 +214,78 @@ async def test_a_stored_job_is_direct_with_the_employer_link_and_its_text(site, 
 def test_config_error_needs_the_link():
     assert M.config_error(Search(search_mode="hiring_cafe")) is not None
     assert M.config_error(Search(search_mode="hiring_cafe", direct_url=LINK)) is None
+
+
+# ── refused part way ─────────────────────────────────────────────────────────
+
+FULL = "<p>Full posting text.</p>" * 20
+
+
+@pytest.fixture
+def no_employer_text(monkeypatch):
+    async def nothing(url, job=None):
+        return ""
+    monkeypatch.setattr("backend.scraper.ats._descriptions._fetch_job_description", nothing)
+
+
+async def _run(test_db, **kw):
+    search = Search(name="hc", search_mode="hiring_cafe", direct_url=LINK, results_wanted=100, hours_old=0,
+                    company_exclude=[], **kw)
+    test_db.add(search)
+    test_db.commit()
+    out = await hc.run(search)
+    test_db.expire_all()
+    return out, search
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.asyncio
+async def test_a_refused_later_page_does_not_cost_the_jobs_their_text(site, quiet, no_employer_text, test_db, status):
+    """Stored with the one-line summary, they would never be read again."""
+    site.pages = {0: (200, _page([_hit(1), _hit(2)])), 1: (status, "")}
+    site.texts = {"id1": FULL, "id2": FULL}
+    out, _ = await _run(test_db)
+    assert out["new_jobs"] == 2
+    assert all(j.description.startswith("Full posting text.") for j in test_db.query(Job))
+
+
+@pytest.mark.parametrize("status,asked", [(429, 1), (403, 4)])
+@pytest.mark.asyncio
+async def test_a_job_whose_text_was_refused_waits_for_the_next_run(site, quiet, no_employer_text, test_db,
+                                                                   monkeypatch, status, asked):
+    monkeypatch.setattr(job_boards, "_DETAIL_CONCURRENCY", 1)
+    site.pages = {0: (200, _page([_hit(i) for i in range(4)], last=True))}
+    site.texts = {f"id{i}": FULL for i in range(4)}
+    get, refusing = site.get, [True]
+
+    async def _get(url, params=None, headers=None):
+        answer = await get(url, params, headers)
+        return FakeResponse(status) if refusing and url.endswith("/api/job-description") else answer
+    monkeypatch.setattr(site, "get", _get)
+    out, search = await _run(test_db)
+    assert test_db.query(Job).count() == 0 and out["source_breakdown"]["hiring_cafe"]["deferred"] == 4
+    assert sum(url.endswith("/api/job-description") for url, _ in site.calls) == asked
+    refusing.clear()
+    assert test_db.query(SourceCooldown).delete() == (status == 429)     # the wait is over
+    test_db.commit()
+    assert (await hc.run(search))["new_jobs"] == 4
+    test_db.expire_all()
+    assert all(j.description.startswith("Full posting text.") for j in test_db.query(Job))
+
+
+@pytest.mark.asyncio
+async def test_a_refused_text_is_still_taken_from_the_employer(site, monkeypatch):
+    async def employer(url, job=None):
+        return "Employer text " * 40
+
+    async def refused(url, params=None, headers=None):
+        return FakeResponse(403)
+    monkeypatch.setattr("backend.scraper.ats._descriptions._fetch_job_description", employer)
+    monkeypatch.setattr(site, "get", refused)
+    row = hc.parse_hit(_hit(1))
+    await hc._detail(None, row)
+    assert row["description"].startswith("Employer text")
+
+
+def test_a_link_with_absurd_nesting_excludes_nothing():
+    assert hc.excluded_industries("https://hiring.cafe/?searchState=" + "[" * 15_000) == set()
