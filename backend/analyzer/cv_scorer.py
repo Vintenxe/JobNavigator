@@ -1,5 +1,5 @@
 """LLM-based CV scorer — scores job vs all uploaded CV versions dynamically."""
-from backend.analyzer import score_validate, scoring_context
+from backend.analyzer import score_claims, score_validate, scoring_context
 from backend.analyzer.prompt_fence import fence
 import asyncio
 import json
@@ -420,7 +420,8 @@ async def _assess(job, cv_texts: dict, job_text: str, cfg) -> dict:
             usage = resp.get("usage", usage)
             # If call_llm fell back to the secondary pair, log what actually ran.
             provider, model = resp.get("provider") or provider, resp.get("model") or model
-            reply = _read_reply(resp, cv_texts, cfg)
+            reply = score_claims.settle(_read_reply(resp, cv_texts, cfg), getattr(job, "candidate", None), cv_texts,
+                                        blockers=cfg.depth == "full" and scoring_context.asks_blocker_evidence(cfg.schema))
             error = None
         except score_validate.ReplyInvalid as e:
             error = str(e)

@@ -415,7 +415,7 @@ def render_candidate_context(facts: list) -> str:
 JOB_FIELDS = (
     "id", "company", "title", "location", "arr_remote", "arr_hybrid", "arr_onsite", "employment_type",
     "salary_min", "salary_max", "salary_source", "pay_min", "pay_max", "pay_currency", "pay_period",
-    "posted_at", "closes_at", "requisition_id", "clearance", "clearance_evidence", "benefits_evidence",
+    "posted_at", "closes_at", "requisition_id", "clearance", "clearance_evidence", "benefits_evidence", "source",
 )
 
 
@@ -462,7 +462,13 @@ def job_metadata(job) -> list:
     def g(name):
         return getattr(job, name, None)
 
-    places = list(dict.fromkeys([_line(g("location"))] + [_line(p) for p in g("places") or []]))
+    # Of a job added by hand the user typed these three; the link was read for the rest.
+    typed = " (typed in by the user, not read from a source)" if g("source") == "manual" else ""
+
+    def named(field):
+        return _line(g(field)) + typed if _line(g(field)) else ""
+
+    places = [named("location")] + [p for p in dict.fromkeys(_line(p) for p in g("places") or []) if p != _line(g("location"))]
     ways = [name for name, flag in (("remote", g("arr_remote")), ("hybrid", g("arr_hybrid")),
                                     ("on-site", g("arr_onsite"))) if flag is True]
     pay = "unknown"
@@ -479,8 +485,8 @@ def job_metadata(job) -> list:
         if g("clearance_evidence"):
             clearance += f'; the posting says: "{_line(g("clearance_evidence"), 400)}"'
     return [
-        ("Employer", _line(g("company")) or "unknown"),
-        ("Title", _line(g("title")) or "unknown"),
+        ("Employer", named("company") or "unknown"),
+        ("Title", named("title") or "unknown"),
         ("Locations", "; ".join(p for p in places if p)[:600] or "unknown"),
         ("Work arrangement", ", ".join(ways) or "unknown"),
         ("Employment type", _line(g("employment_type")).replace(",", ", ") or "unknown"),
@@ -494,7 +500,8 @@ def job_metadata(job) -> list:
 
 
 def render_job_metadata(job) -> str:
-    return ("JOB METADATA (read from the sources by this app, apart from the posting's text):\n"
+    whose = " unless a line says otherwise" if getattr(job, "source", None) == "manual" else ""
+    return (f"JOB METADATA (read from the sources by this app{whose}, apart from the posting's text):\n"
             + fence("\n".join(f"- {label}: {text}" for label, text in job_metadata(job)), "JOB METADATA", note=False))
 
 
@@ -743,6 +750,11 @@ def report_addendum(schema: str) -> str:
     asked = [_ADDED_ROW_FIELDS] * has_requirement_rows(schema) + [_ADDED_BLOCKERS] * ("hard_blockers" in lists) \
         + [f"- {notes}"] * bool(notes)
     return "\n".join(["In addition to the fields above:", *asked]) if asked else ""
+
+
+def asks_blocker_evidence(schema: str) -> bool:
+    """Whether a Full prompt with this schema asks for each hard blocker's evidence."""
+    return _ADDED_BLOCKERS in report_addendum(schema)
 
 
 SUM_RULE = ("Scores are whole numbers. The breakdown describes the résumé named in best_cv, the one with the highest "

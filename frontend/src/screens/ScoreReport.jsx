@@ -99,7 +99,10 @@ export function Requirements({ rows, open, onToggle, view, onView }) {
                 {r.requirement}
                 {requirementClass(r) && <Helper size="xs" style={{ display: 'block' }}>{requirementClass(r)}</Helper>}
               </span>
-              <span style={{ flex: 1.1, minWidth: 0, color: 'var(--muted)', overflowWrap: 'anywhere' }}>{requirementEvidence(r) || 'No evidence given'}</span>
+              <span style={{ flex: 1.1, minWidth: 0, color: 'var(--muted)', overflowWrap: 'anywhere' }}>
+                {requirementEvidence(r) || 'No evidence given'}
+                {r.status_note && <span style={{ display: 'block', color: 'var(--warn)' }}>{String(r.status_note)}</span>}
+              </span>
               <span style={{ flex: '0 0 92px' }}><Mark status={requirementStatus(r)} /></span>
             </TableRow>
           ))}
@@ -133,9 +136,10 @@ export function Findings({ report }) {
       {hard.length > 0 && (
         <Box title="Hard blockers" hint="Mandatory requirements that the evidence says are not met" tone="bad">
           {hard.map((b, k) => (
-            <Item key={k} mark="!" ink="var(--bad)">
+            <Item key={k} mark={b.evidence ? '!' : '?'} ink={b.evidence ? 'var(--bad)' : 'var(--warn)'}>
               {b.kind && <span style={{ fontWeight: 600 }}>{b.kind}: </span>}{b.text}
-              <Helper style={{ display: 'block' }}>{b.evidence ? `Evidence: ${b.evidence}` : 'The report gives no evidence for this, so check the posting.'}</Helper>
+              {b.evidence ? <Helper style={{ display: 'block' }}>{`Evidence: ${b.evidence}`}</Helper>
+                : <span style={{ display: 'block', color: 'var(--warn)' }}>No evidence given: check this</span>}
             </Item>
           ))}
         </Box>
