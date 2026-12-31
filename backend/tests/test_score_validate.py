@@ -113,6 +113,43 @@ def test_requirement_rows_in_the_users_own_form_are_kept():
     assert rows('{"requirement_mapping": "one paragraph"}', "Most are met.") == "Most are met."
 
 
+JSON_SCHEMA = ('{"type": "object", "properties": {"scores": {"type": "object"}, "requirement_mapping": {"type": "array", "items": '
+               '{"type": "object", "properties": {"requirement": {"type": "string"}, "matched": {"type": "boolean"}}}}%s}}')
+UNQUOTED = '{scores: {CV_NAMES_HERE}, best_cv: "CV_NAME", requirement_mapping: [{requirement, matched}], hard_blockers: "one sentence"}'
+
+
+@pytest.mark.parametrize("schema, arrays, rows", [
+    (UNQUOTED, {"requirement_mapping", "to_verify", "preference_notes"}, True),
+    (UNQUOTED.replace('"one sentence"', "[string]"), {"requirement_mapping", "hard_blockers", "to_verify", "preference_notes"}, True),
+    ("{'requirement_mapping': ['text'], 'hard_blockers': 'one sentence'}", {"requirement_mapping", "to_verify", "preference_notes"}, False),
+    ("{requirement_mapping: [string], matched_keywords: [string]}",
+     {"requirement_mapping", "matched_keywords", "hard_blockers", "to_verify", "preference_notes"}, False),
+    ("{requirement_mapping: {skills: 0-20}}", {"hard_blockers", "to_verify", "preference_notes"}, False),
+    (JSON_SCHEMA % "", {"requirement_mapping", "hard_blockers", "to_verify", "preference_notes"}, True),
+    (JSON_SCHEMA % ', "hard_blockers": {"type": "string"}', {"requirement_mapping", "to_verify", "preference_notes"}, True),
+    (JSON_SCHEMA % ', "hard_blockers": {"description": "x", "type": "array", "items": {"type": "string"}}',
+     {"requirement_mapping", "hard_blockers", "to_verify", "preference_notes"}, True),
+    ('{"requirement_mapping": {"items": {"type": "object"}, "type": "array"}}',
+     {"requirement_mapping", "hard_blockers", "to_verify", "preference_notes"}, True),
+    ('{"requirement_mapping": {"type": "array", "items": {"type": "string"}}}',
+     {"requirement_mapping", "hard_blockers", "to_verify", "preference_notes"}, False),
+    ('{"requirement_mapping": {"type": "string"}}', {"hard_blockers", "to_verify", "preference_notes"}, False),
+])
+def test_a_schema_may_be_written_in_another_notation(schema, arrays, rows):
+    from backend.analyzer.scoring_context import report_addendum
+    assert set(V.list_keys(schema)) == arrays and V.has_requirement_rows(schema) is rows
+    added = report_addendum(schema)
+    assert ('"status": "met"' in added) is rows and ("Each hard_blockers entry" in added) is ("hard_blockers" in arrays)
+
+
+@pytest.mark.parametrize("schema", [UNQUOTED, JSON_SCHEMA % "", JSON_SCHEMA % ', "hard_blockers": {"type": "string"}'])
+def test_a_custom_report_is_not_lost_over_a_field_the_code_added(schema):
+    reply = {"scores": {"PM": 80}, "requirement_mapping": [{"requirement": "a"}], "hard_blockers": "No clearance."}
+    assert V.check(reply, ["PM"], "full", False, schema)["hard_blockers"] == "No clearance."
+    with pytest.raises(V.ReplyInvalid, match="requirement_mapping"):      # the user's own array
+        V.check({**reply, "requirement_mapping": "Most are met."}, ["PM"], "full", False, schema)
+
+
 def test_a_status_decides_matched_and_an_unreadable_one_is_unverified():
     rows = V.check({"scores": {"PM": 80}, "breakdown": PARTS, "requirement_mapping": [
         {"requirement": "a", "status": "met", "matched": False, "classification": "Required"},

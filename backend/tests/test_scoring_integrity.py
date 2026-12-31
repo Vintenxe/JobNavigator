@@ -617,6 +617,103 @@ async def test_a_known_fact_that_changes_with_the_copy_still_counts(test_db, llm
     assert _reasons(test_db, job) == ["posting_changed"]
 
 
+ROLE = ("Platform engineer for our payments team in Denver. You run the Kubernetes clusters, write Go and Python services and "
+        "keep the deployment pipeline quick. You bring five years with distributed systems and have been on call before. ")
+BOILERPLATE = ("Acme makes tools that thousands of shops use every day. We offer medical, dental and vision insurance, a 401(k) "
+               "match and four weeks of paid time off. ")
+PAGE = f"Skip to content\nJobs\n{ROLE}\n{BOILERPLATE}\nApply now\nSimilar jobs\nPastry chef\nPrivacy policy"
+WALL = "Sign in to see this job. By continuing you accept our cookie policy and terms of use."
+
+
+@pytest.mark.parametrize("page, description, copy", [
+    (PAGE, ROLE + BOILERPLATE, True),
+    (PAGE, "<ul><li>" + (ROLE + BOILERPLATE).replace(". ", ".</li><li>").replace("and", "<b>and</b>") + "</li></ul>", True),
+    (PAGE.replace(" and ", "and"), (ROLE + BOILERPLATE).upper().replace(". ", "\n• "), True),
+    (PAGE, ROLE + BOILERPLATE + "Req ID: 4711", True),
+    (PAGE, ROLE[:120], True),
+    (WALL, ROLE + BOILERPLATE, False),
+    (ROLE[:90] + "... Show more", ROLE + BOILERPLATE, False),      # a teaser: the score saw a fraction of it
+    (PAGE, "Pastry chef for a hotel kitchen in the evenings. Three years with laminated dough, night shifts, no travel. " * 2, False),
+    # another job of the same company
+    (PAGE, "Account executive for the midwest. You own a book of retail customers, travel monthly and close renewals. You bring "
+           "three years of quota carrying work and a driving licence. " + BOILERPLATE, False),
+])
+def test_a_description_is_told_from_another_text(page, description, copy):
+    assert M.is_copy(description, page) is copy
+
+
+def _page_scored(db, page, **entry):
+    job = make_job(db, description=None, cached_page_text=page, cv_scores={"a": 12}, best_cv="a", best_cv_score=12)
+    row = _row(db, job)
+    row.score_meta = {"a": {**_entries(row, "a")["a"], "authorization_raised": False, **entry}}
+    db.commit()
+    assert _reasons(db, job) == []
+    return job
+
+
+def _describe(db, job, **values):
+    row = _row(db, job)
+    for k, v in values.items():
+        setattr(row, k, v)
+    db.commit()
+    reasons = _reasons(db, job)
+    db.query(Job).filter(Job.id == job.id).update({"posting_hash": None})      # worked out on read: the same answer
+    db.commit()
+    assert _reasons(db, job) == reasons
+    db.query(Job).filter(Job.id == job.id).update({"posting_hash": M.posting_hash(_row(db, job))})
+    db.commit()
+    return reasons
+
+
+def test_a_score_of_a_sign_in_page_is_out_of_date_once_the_posting_arrives(test_db, api_client):
+    job = _page_scored(test_db, WALL)
+    assert _describe(test_db, job, description=ROLE + BOILERPLATE) == ["posting_changed"]
+    listed = api_client.get("/api/jobs?score_state=stale").json()
+    assert listed["total"] == 1 and listed["jobs"][0]["score_state"] == "stale"
+
+
+def test_a_page_score_follows_later_changes_of_the_description(test_db):
+    job = _page_scored(test_db, PAGE)
+    assert _describe(test_db, job, description=ROLE + BOILERPLATE) == []
+    assert _describe(test_db, job, description="Pastry chef for a hotel kitchen in the evenings, with night shifts. " * 4) == ["posting_changed"]
+    assert _describe(test_db, job, description="\n".join((ROLE + BOILERPLATE).split(". "))) == []
+
+
+def test_a_copy_that_raises_authorization_when_the_page_did_not_counts(test_db):
+    asks = ROLE + BOILERPLATE + "Active Top Secret clearance is required."
+    assert _describe(test_db, _page_scored(test_db, PAGE), description=asks) == ["posting_changed"]
+    # the prompt had the answers already
+    assert _describe(test_db, _page_scored(test_db, PAGE + "\nUS citizens only", authorization_raised=True), description=asks) == []
+
+
+def test_a_page_saved_again_after_the_posting_closed_changes_nothing(test_db):
+    job = _page_scored(test_db, PAGE)
+    row = _row(test_db, job)
+    row.description = ROLE + BOILERPLATE
+    test_db.commit()
+    row = _row(test_db, job)
+    row.cached_page_text = "This job is no longer available. See our other open positions on the careers page."
+    test_db.commit()
+    assert _reasons(test_db, job) == []
+
+
+def test_a_page_cached_later_does_not_touch_a_score_of_the_description(test_db):
+    job = make_job(test_db, description=ROLE + BOILERPLATE, cv_scores={"a": 70}, best_cv="a", best_cv_score=70)
+    row = _row(test_db, job)
+    row.score_meta = _entries(row, "a")
+    test_db.commit()
+    for page in (PAGE, WALL):
+        _row(test_db, job).cached_page_text = page
+        test_db.commit()
+        assert _reasons(test_db, job) == [] and len(_row(test_db, job).posting_hash) <= 120
+
+
+def test_hashes_of_the_shorter_form_still_compare(test_db):
+    page, text = "page." + "1" * 16 + ".-" * 7, "text." + "2" * 16 + ".-" * 7
+    assert not M.posting_changed(page, text) and not M.posting_changed(page, page + ".-.auth")
+    assert M.posting_changed(text, text.replace("2", "3") + ".-.-") and not M.posting_changed(text, text + ".copy.auth")
+
+
 # ── The posting hash on the row ──────────────────────────────────────────────
 
 def _entries(job, *keys):

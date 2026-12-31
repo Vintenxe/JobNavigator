@@ -27,15 +27,17 @@ date reads no texts.
 import hashlib
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy.orm.attributes import flag_modified
 
+from backend.analyzer.posting_facts import plain_text
 from backend.analyzer.score_keys import (
     PERSONA, is_resume_key, key_for, label_map, names_for, resume_names,
 )
-from backend.analyzer.scoring_context import RULES_VERSION
+from backend.analyzer.scoring_context import RULES_VERSION, raises_authorization
 from backend.redact import scrub
 
 logger = logging.getLogger("jobnavigator.score_meta")
@@ -71,13 +73,30 @@ POSTING_COLUMNS = ("description", "cached_page_text", "url", "apply_url", "title
                    "arr_remote", "arr_hybrid", "arr_onsite", "employment_type", "pay_min", "pay_max",
                    "pay_currency", "pay_period", "salary_min", "salary_max", "salary_source")
 NO_TEXT = "none"
+_FIELDS = 9               # of a posting hash: what two hashes of the same source are compared by
+_COPY, _OTHER = "copy", "other"
+_PIECE = 40               # letters and digits
+_MAX_PIECES = 250
+_COPY_SHARE = 0.8
+
+
+def is_copy(description: str, page: str) -> bool:
+    """Whether `description` is the wording of `page` without the page around it: at least
+    _COPY_SHARE of its pieces stand there. Only letters and digits count, so bullets, tags and line
+    breaks make no difference. Another posting of the same company shares only its boilerplate."""
+    text, page = (re.sub(r"[\W_]+", "", t).casefold() for t in (plain_text(description), page))
+    pieces = [text[i:i + _PIECE] for i in range(0, max(len(text) - _PIECE, 0) + 1, _PIECE)]
+    pieces = pieces[::-(-len(pieces) // _MAX_PIECES)]
+    return bool(text) and sum(p in page for p in pieces) >= _COPY_SHARE * len(pieces)
 
 
 def posting_hash(job) -> str:
-    """Of the posting as stored: "<source>.<text>.<a short hash of each fact that weighs in a score>",
-    NO_TEXT when a run would find nothing to score. `source` is "text" (the description) or "page"
-    (the cached page). An unknown fact is "-". Dates and an LCA estimate are left out: they are
-    filled in later and say nothing new about the job itself."""
+    """Of the posting as stored: "<source>.<text>.<a short hash of each fact that weighs in a
+    score>.<copy>.<auth>", NO_TEXT when a run would find nothing to score. `source` is "text" (the
+    description) or "page" (the cached page). An unknown fact is "-". Dates and an LCA estimate are
+    left out: they are filled in later and say nothing new about the job itself. The last two are
+    for a comparison across the sources: whether the description is a copy of the cached page
+    ("copy", "other", "-" without both), and "auth" when the text raises work authorization."""
     from backend.analyzer.cv_scorer import stored_job_text
     text, cached = stored_job_text(job)
     if not text:
@@ -93,23 +112,38 @@ def posting_hash(job) -> str:
         [_plain(g("pay_min")), _plain(g("pay_max")), g("pay_currency"), g("pay_period")],
         [_plain(g("salary_min")), _plain(g("salary_max"))] if stated else [],
     )
+    page = "" if cached else (g("cached_page_text") or "").strip()
+    copy = "-" if len(page) <= 50 else _COPY if is_copy(text, page) else _OTHER
     return ".".join(["page" if cached else "text", _hash(" ".join(text.split()))]
-                    + [_hash(f)[:8] if any(f) else "-" for f in facts])
+                    + [_hash(f)[:8] if any(f) else "-" for f in facts]
+                    + [copy, "auth" if raises_authorization(text) else "-"])
 
 
-def posting_changed(then: Optional[str], now: Optional[str]) -> bool:
+def posting_changed(then: Optional[str], now: Optional[str], raised: Optional[bool] = None) -> bool:
     """Whether two posting hashes are of different postings. When the text comes from the other
     source (a job scored from its cached page has a description since), the texts differ although
-    the posting may not have, and facts read out of the new copy were only unknown before: then
-    only a fact that was known counts. Without a text on either side nothing can be said."""
+    the posting may not have, and facts read out of the new copy were only unknown before. Then it
+    counts when the description is not the wording of that page, when a fact that was known differs,
+    or when the text asks about work authorization and the scored one did not (`raised` False), as
+    the prompt then lacked the answers. Without a text on either side nothing can be said."""
     if then == now:
         return False
     a, b = (then or "").split("."), (now or "").split(".")
-    if len(a) < 2 or len(a) != len(b):
+    if len(a) < _FIELDS or len(b) < _FIELDS:
         return False
     if a[0] == b[0]:
-        return a != b
-    return any(x != y and x != "-" for x, y in zip(a[2:], b[2:]))
+        return a[:_FIELDS] != b[:_FIELDS]
+    return (_OTHER in (*a[_FIELDS:], *b[_FIELDS:]) or (raised is False and "auth" in b[_FIELDS:])
+            or any(x != y and x != "-" for x, y in zip(a[2:_FIELDS], b[2:_FIELDS])))
+
+
+def _still_a_copy(before: Optional[str], now: str) -> str:
+    """`now`, with the description still called a copy of the page when it was one: a page saved again
+    after the posting closed says nothing about the description, which is the same."""
+    a, b = (before or "").split("."), now.split(".")
+    if a[:2] == b[:2] and a[_FIELDS:_FIELDS + 1] == [_COPY] and b[_FIELDS:_FIELDS + 1] == [_OTHER]:
+        b[_FIELDS] = _COPY
+    return ".".join(b)
 
 
 def _plain(n):
@@ -235,7 +269,7 @@ def keep_posting_hash(session, flush_context=None, instances=None) -> None:
         for job in todo:
             try:
                 if job.score_meta:
-                    job.posting_hash = posting_hash(job)
+                    job.posting_hash = _still_a_copy(job.posting_hash, posting_hash(job))
             except Exception as e:      # NULL is worked out on read; the job itself must be stored
                 job.posting_hash = None
                 logger.warning("Posting hash skipped for job %s: %s", job.id, type(e).__name__)
@@ -282,7 +316,7 @@ def stale_reasons_for(db, jobs) -> dict:
                 out.append("resume_changed")
         if _differs(e.get("context_hash"), context_now[e.get("authorization_raised") is not False]):
             out.append("context_changed")
-        if posting_changed(e.get("posting_hash"), postings.get(job.id)):
+        if posting_changed(e.get("posting_hash"), postings.get(job.id), e.get("authorization_raised")):
             out.append("posting_changed")
         if (_differs(e.get("rubric_hash"), rubric_now)
                 or _differs(e.get("schema_hash"), schema_now.get(e.get("run_depth")))):
