@@ -529,7 +529,7 @@ async def run(search: Search, shared=None) -> dict:
         # plus active companies when search.exclude_active_companies is on)
         db_excl = SessionLocal()
         try:
-            from backend.scraper.sources.jobspy import get_setting_value
+            from backend.accounts.settings import get_setting
             from backend.scraper._shared.filters import build_search_exclude_sets
             global_exclude_set, search_exclude_set = build_search_exclude_sets(db_excl, search)
             if global_exclude_set or search_exclude_set:
@@ -544,7 +544,7 @@ async def run(search: Search, shared=None) -> dict:
                     logger.info(f"levels.fyi: company exclude removed {before - len(kept_jobs)} jobs")
 
             # Body exclusion description check — drop jobs with exclusion phrases (H-1B + language)
-            body_phrases_raw = get_setting_value(db_excl, "body_exclusion_phrases", "[]")
+            body_phrases_raw = get_setting(db_excl, "body_exclusion_phrases", "[]")
             try:
                 body_phrases = json.loads(body_phrases_raw)
             except json.JSONDecodeError:

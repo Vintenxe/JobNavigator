@@ -1,5 +1,4 @@
 """GET /api/jobs: the facts, provenance and score state of a row, and the filters over them."""
-import sys
 import types
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -264,15 +263,12 @@ def test_a_stale_score(api_client, test_db, monkeypatch):
         jobs[name].score_meta = {"r": {"depth": "light"}}
         jobs[name].best_cv = "r"
     test_db.commit()
-    assert _names(api_client, "score_state=stale") == set(), "no reader for it: nothing is called stale"
     calls = []
 
     def reasons(_db, rows):
         calls.append(len(rows))
         return {j.id: {"r": ["posting_changed"]} for j in rows if j.title == "posted"}
-    fake = types.ModuleType("backend.analyzer.score_meta")
-    fake.stale_reasons_for = reasons
-    monkeypatch.setitem(sys.modules, "backend.analyzer.score_meta", fake)
+    monkeypatch.setattr("backend.analyzer.score_meta.stale_reasons_for", reasons)
     states = {j["title"]: j["score_state"] for j in api_client.get("/api/jobs").json()["jobs"]}
     assert (states["posted"], states["levels"]) == ("stale", "scored") and calls == [2]
     assert _names(api_client, "score_state=stale") == {"posted"}
