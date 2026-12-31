@@ -1,5 +1,6 @@
 // What a configuration file holds, in the words of the screens it comes from (ConfigPanel.jsx).
 // One key per line: backend/tests/test_config_transfer.py checks that none is missing.
+import { usajobsBits } from './usajobs'
 import { describeCron } from '../time'
 import { modeOf } from '../searchModes'
 
@@ -13,6 +14,7 @@ export const FIELD_LABELS = {
   country: 'Country',
   is_remote: 'Remote',
   job_types: 'Employment types',
+  source_options: 'USAJOBS options',
   job_type: 'Employment type',
   hours_old: 'Posted within',
   results_wanted: 'Results per query',
@@ -121,6 +123,7 @@ export function shownValue(key, v) {
   if (key === 'search_mode') return modeOf(v)?.label || String(v)
   if (key === 'country') return String(v).length <= 3 ? String(v).toUpperCase() : word(v)
   if (key === 'hours_old') return age(Number(v))
+  if (key === 'source_options') return usajobsBits(v).join(' · ') || NOT_SET
   if (key === 'search_terms' && Array.isArray(v)) return v.map((t) => `${t?.term ?? t}${t?.enabled === false ? ' (off)' : ''}`).join(' · ')
   if (key === 'cover_letter_voice_presets' && Array.isArray(v)) return v.map((p) => p?.label || p?.id).join(' · ')
   if (Array.isArray(v)) return v.map((x) => (NAMED.includes(key) ? word(x) : x)).join(' · ')

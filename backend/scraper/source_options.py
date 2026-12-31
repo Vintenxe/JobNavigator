@@ -3,7 +3,7 @@
 They live in one nullable JSON column, `searches.source_options`, so a new source brings no new
 columns. NULL means none set. Every write goes through `normalize`, which accepts only the names
 and values listed here for the search's mode: whatever is stored can be sent to the source as it
-is. The dashboard keeps the USAJOBS choices in `frontend/src/screens/usajobsOptions.jsx`.
+is. The dashboard keeps the USAJOBS choices in `frontend/src/screens/usajobs.jsx`.
 
 USAJOBS (sources/usajobs.py). The codes marked "documented" are quoted in excerpts of the official
 API reference; the official site could not be opened when this was written, so the rest is only

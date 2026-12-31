@@ -84,3 +84,10 @@ it('the summary has a page of its own for the printer, gone with the dialog', ()
   unmount()
   expect(document.querySelector('.jn-print')).toBeNull()
 })
+
+it('shows the options of a USAJOBS search in words', () => {
+  const rows = Object.fromEntries(searchRows({ name: 'Federal', search_mode: 'usajobs', search_term: 'network',
+    source_options: { series: ['2210'], clearances: ['3'], posted_within_days: 7 } }))
+  expect(rows['USAJOBS options']).toBe('series 2210 · clearance: Top Secret · last 7 days')
+  expect(Object.keys(Object.fromEntries(searchRows({ name: 'x', source_options: null })))).not.toContain('USAJOBS options')
+})
