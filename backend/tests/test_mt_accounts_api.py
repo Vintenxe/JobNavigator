@@ -672,3 +672,16 @@ def test_adding_the_second_account_pins_the_owners_browser(client, test_db, owne
     me = client.get("/api/auth/me")
     assert me.status_code == 200 and me.json()["account"]["id"] == str(owner.id)
     assert me.json()["accounts_count"] == 2
+
+
+def test_every_account_owned_table_is_deleted_and_exported():
+    """A new account-owned model must join both lists in accounts/admin.py, or a removed
+    account leaves rows behind and an export silently misses a table."""
+    import inspect as _inspect
+
+    from backend.accounts import admin
+    from backend.models.db import AccountScoped, Base
+    owned = {mp.class_ for mp in Base.registry.mappers if issubclass(mp.class_, AccountScoped)}
+    assert owned <= {model for _, model in admin._delete_plan()}
+    source = _inspect.getsource(admin.build_export)
+    assert not [c.__name__ for c in owned if f"m.{c.__name__})" not in source]

@@ -662,6 +662,61 @@ ACCOUNT_INDEX_STATEMENTS = [
 ]
 
 
+# Columns the models of this release need on tables that already exist. create_all() adds the
+# new tables (job_sightings, source_cooldowns, resume_versions) but never a column. All are
+# nullable with no server default, so the previous release still inserts into these tables
+# after a rollback. Run before any ORM read, and checked by verify_schema().
+REQUIRED_COLUMN_STATEMENTS = [f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c}" for t, c in (
+    ("searches", "search_terms JSONB"), ("searches", "job_types JSONB"),
+    ("searches", "group_budget INTEGER"), ("searches", "category VARCHAR(60)"),
+    ("searches", "priority INTEGER"),
+    ("scrape_log", "query_breakdown JSONB"),
+    ("jobs", "score_meta JSONB"), ("jobs", "score_error VARCHAR"),
+    ("jobs", "score_error_at TIMESTAMPTZ"),
+    ("jobs", "pay_min FLOAT"), ("jobs", "pay_max FLOAT"),
+    ("jobs", "pay_currency VARCHAR(3)"), ("jobs", "pay_period VARCHAR(10)"),
+    ("jobs", "employment_type VARCHAR(60)"),
+    ("jobs", "posted_at TIMESTAMPTZ"), ("jobs", "closes_at TIMESTAMPTZ"),
+    ("jobs", "requisition_id VARCHAR(120)"),
+    ("jobs", "clearance VARCHAR(20)"), ("jobs", "clearance_evidence TEXT"),
+    ("jobs", "benefits_evidence TEXT"),
+    ("jobs", "ignored_reason VARCHAR(10)"),
+    ("personas", "scoring_profile JSONB"),
+)]
+
+
+class MigrationFailed(RuntimeError):
+    """Startup must stop: the database lacks something the models read on every query."""
+
+
+# Statements of the last run that failed without stopping startup, for /health.
+migration_failures: list = []
+
+
+def verify_schema(db) -> None:
+    """Raise MigrationFailed when a mapped table or column is missing (Postgres only: SQLite
+    test databases are built from the models). run_migration_statements() logs a failed
+    statement and goes on, which is right for an index and wrong for a column every query
+    selects: the boot then looked healthy, recorded the release and failed on first use."""
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    from sqlalchemy import inspect
+    from backend.models.db import Base
+    insp = inspect(db.connection())
+    missing = []
+    for table in Base.metadata.sorted_tables:
+        if not insp.has_table(table.name):
+            missing.append(table.name)
+            continue
+        have = {c["name"] for c in insp.get_columns(table.name)}
+        missing += [f"{table.name}.{c.name}" for c in table.columns if c.name not in have]
+    if missing:
+        raise MigrationFailed(
+            "The database migration did not complete; missing: " + ", ".join(missing)
+            + ". The backend will not start on a half-migrated database. See the "
+              "'Migration skipped' lines above for the reason; the pre-upgrade backup is in backups/.")
+
+
 def run_migrations(db):
     """Run ALTER TABLE migrations for columns that create_all() won't add to existing tables."""
     migrations = [
@@ -864,9 +919,13 @@ END $$;""",
     ] + ACCOUNT_INDEX_STATEMENTS
     # The account_id columns go first: every ORM query below selects them, so on an
     # existing database they must exist before any model is loaded.
+    migration_failures.clear()
     run_migration_statements(db, _account_column_statements())
+    run_migration_statements(db, REQUIRED_COLUMN_STATEMENTS)
     _migrate_settings_scoping(db)
     failed = run_migration_statements(db, migrations)
+    migration_failures.extend(" ".join(str(sql).split())[:120] for sql in failed)
+    verify_schema(db)
 
     # The backfill reads searches.country. Without the column the SELECT raises
     # out of run_seeds() and out of the FastAPI lifespan, and the container
@@ -1548,6 +1607,42 @@ def migrate_apply_targets(db, batch: int = 1000) -> int:
     return len(ids)
 
 
+JOB_SIGHTINGS_MIGRATED_KEY = "job_sightings_migrated"
+
+
+def migrate_job_sightings(db, batch: int = 1000) -> int:
+    """Once: one sighting per stored job that names the search which found it, so "found by"
+    reads the same for old and new jobs. Copies what the row already says (search, source,
+    link, discovery time) and changes no job. A half-finished run starts over safely: jobs
+    that already have a sighting are skipped."""
+    from backend.accounts.settings import get_install_setting, put_setting
+    from backend.models.db import Job, JobSighting
+    from backend.scraper._shared.sightings import origin_key
+    if get_install_setting(db, JOB_SIGHTINGS_MIGRATED_KEY):
+        return 0
+    done, last = 0, None
+    has_one = db.query(JobSighting.id).filter(JobSighting.job_id == Job.id).exists()
+    while True:
+        q = (db.query(Job.id, Job.account_id, Job.search_id, Job.source, Job.url, Job.discovered_at)
+             .filter(Job.search_id.isnot(None), ~has_one))
+        if last is not None:
+            q = q.filter(Job.id > last)
+        rows = q.order_by(Job.id).limit(batch).all()
+        if not rows:
+            break
+        for jid, account, sid, source, url, found in rows:
+            db.add(JobSighting(job_id=jid, account_id=account, search_id=sid, source=source, url=url,
+                               origin_key=origin_key(sid, source, None),
+                               first_seen_at=found, last_seen_at=found))
+        db.commit()
+        done, last = done + len(rows), rows[-1][0]
+    put_setting(db, JOB_SIGHTINGS_MIGRATED_KEY, "1")
+    db.commit()
+    if done:
+        logger.info("Recorded which search found %d stored jobs", done)
+    return done
+
+
 SEED_SEARCHES = [
     {
         "name": "Extension LI",
@@ -1990,6 +2085,7 @@ def run_seeds():
             migrate_cv_score_keys(db)
             migrate_posting_keys(db)
             migrate_apply_targets(db)
+            migrate_job_sightings(db)
             migrate_cv_terminology(db)
             migrate_h1b_to_visa_cache(db)
     finally:

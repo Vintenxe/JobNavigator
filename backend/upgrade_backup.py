@@ -34,12 +34,13 @@ from typing import Callable, Optional
 
 from sqlalchemy import inspect, text
 
-from backend.version import APP_VERSION
+from backend.version import APP_VERSION, SCHEMA_REVISION
 
 logger = logging.getLogger("jobnavigator.upgrade")
 
 MARKER_TABLE = "app_meta"
 MARKER_KEY = "app_version"
+SCHEMA_KEY = "schema_revision"
 SKIP_ENV = "JN_SKIP_UPGRADE_BACKUP"
 PREFIX = "pre_upgrade_"
 DUMP_TIMEOUT = 3600       # seconds; a large install may take minutes, never block forever
@@ -55,6 +56,8 @@ class DbState:
     marker: Optional[str]     # the app_meta release, None when absent
     has_settings: bool        # any JobNavigator schema at all
     has_accounts: bool        # 3.0 schema (the accounts table is new in 3.0)
+    # The SCHEMA_REVISION that last booted; "1" for a database from before it was recorded.
+    schema: Optional[str] = SCHEMA_REVISION
 
 
 @dataclass(frozen=True)
@@ -68,11 +71,17 @@ class Decision:
 def decide(state: DbState, code_version: str = APP_VERSION) -> Decision:
     """Pure: should this boot back up the database first?"""
     if state.marker:
+        if state.marker == code_version and state.schema != SCHEMA_REVISION:
+            # Same release name, new columns or a data migration: as much a migration as a release.
+            return Decision(True, f"{state.marker}-s{state.schema}", f"{code_version}-s{SCHEMA_REVISION}",
+                            "schema changed")
         if state.marker == code_version:
             return Decision(False, state.marker, code_version, "current")
         return Decision(True, state.marker, code_version, "version changed")
     if not state.has_settings:
         return Decision(False, None, code_version, "fresh database")
+    if state.has_accounts and state.schema != SCHEMA_REVISION:
+        return Decision(True, f"3.0-s{state.schema}", f"{code_version}-s{SCHEMA_REVISION}", "schema changed")
     if state.has_accounts:
         # 3.0 schema booted before the marker existed: nothing to migrate from
         return Decision(False, "3.0", code_version, "3.0 schema without marker")
@@ -88,13 +97,19 @@ def _engine():
 def read_state(engine=None) -> DbState:
     engine = engine or _engine()
     insp = inspect(engine)
-    marker = None
+    marker = schema = None
     if insp.has_table(MARKER_TABLE):
         with engine.connect() as conn:
             marker = conn.execute(text(f"SELECT value FROM {MARKER_TABLE} WHERE key = :k"),
                                   {"k": MARKER_KEY}).scalar()
+            schema = conn.execute(text(f"SELECT value FROM {MARKER_TABLE} WHERE key = :k"),
+                                  {"k": SCHEMA_KEY}).scalar()
+    if not insp.has_table("settings") or engine.dialect.name != "postgresql":
+        # Nothing stored yet, or a SQLite test database: built whole from the models.
+        schema = SCHEMA_REVISION
     return DbState(marker=marker or None, has_settings=insp.has_table("settings"),
-                   has_accounts=insp.has_table("accounts"))
+                   has_accounts=insp.has_table("accounts"),
+                   schema=schema or "1")
 
 
 def mark_booted(engine=None, version: str = APP_VERSION) -> None:
@@ -103,11 +118,12 @@ def mark_booted(engine=None, version: str = APP_VERSION) -> None:
     with engine.begin() as conn:
         conn.execute(text(f"CREATE TABLE IF NOT EXISTS {MARKER_TABLE} "
                           "(key VARCHAR(64) PRIMARY KEY, value TEXT NOT NULL)"))
-        updated = conn.execute(text(f"UPDATE {MARKER_TABLE} SET value = :v WHERE key = :k"),
-                               {"k": MARKER_KEY, "v": version}).rowcount
-        if not updated:
-            conn.execute(text(f"INSERT INTO {MARKER_TABLE} (key, value) VALUES (:k, :v)"),
-                         {"k": MARKER_KEY, "v": version})
+        for key, value in ((MARKER_KEY, version), (SCHEMA_KEY, SCHEMA_REVISION)):
+            updated = conn.execute(text(f"UPDATE {MARKER_TABLE} SET value = :v WHERE key = :k"),
+                                   {"k": key, "v": value}).rowcount
+            if not updated:
+                conn.execute(text(f"INSERT INTO {MARKER_TABLE} (key, value) VALUES (:k, :v)"),
+                             {"k": key, "v": value})
 
 
 def _skip_requested() -> bool:

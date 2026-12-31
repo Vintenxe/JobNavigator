@@ -769,9 +769,15 @@ def health_check():
     it. Computed once per process (image_check.py).
     """
     from backend.image_check import image_status
+    from backend.seed import migration_failures
+    from backend.version import SCHEMA_REVISION
     status = image_status()
     return {
         "status": "ok", "service": "JobNavigator", "version": APP_VERSION,
+        # "degraded": a migration statement failed at startup (an index, say; a missing column
+        # stops startup instead). A count only: the statements are in the log.
+        "schema": {"revision": SCHEMA_REVISION, "status": "degraded" if migration_failures else "ok",
+                   "failed_statements": len(migration_failures)},
         "image_outdated": status["image_outdated"],
         "image_message": status["image_message"],
         "image_details": status["image_details"],

@@ -153,7 +153,7 @@ def _ids():
     return {k: uuid.uuid4() for k in (
         "search", "company", "job", "job_new", "application", "interview", "resume", "tailored",
         "cover_letter", "tracer_link", "click", "tracer_link_cl", "click_cl", "activity", "llm", "job_run", "scrape_log",
-        "location")}
+        "location", "sighting", "resume_version")}
 
 
 def _seed(db, account_id, ids, text, token, persona_id):
@@ -192,6 +192,11 @@ def _seed(db, account_id, ids, text, token, persona_id):
         db.add_all([
             m.JobLocation(id=ids["location"], job_id=ids["job"], country="US",
                           city=f"city{token}", is_primary=True),
+            m.JobSighting(id=ids["sighting"], job_id=ids["job"], search_id=ids["search"],
+                          origin_key=f"origin-{token}", source="test", query=text,
+                          url=f"https://{token}.example/{text}"),
+            m.ResumeVersion(id=ids["resume_version"], resume_id=ids["resume"], reason="edit",
+                            json_data={"summary": text}),
             m.Resume(id=ids["tailored"], name=f"Tailored {text}", is_base=False,
                      parent_id=ids["resume"], job_id=ids["job"],
                      json_data={"header": {"name": text}, "_score": {"score": 70}}),

@@ -408,8 +408,8 @@ def _delete_plan():
     return [
         ("tracer_clicks", m.TracerClickEvent), ("tracer_links", m.TracerLink),
         ("interviews", m.Interview), ("applications", m.Application),
-        ("cover_letters", m.CoverLetter), ("resumes", m.Resume),
-        ("job_locations", m.JobLocation), ("llm_calls", m.LlmCallLog),
+        ("cover_letters", m.CoverLetter), ("resume_versions", m.ResumeVersion), ("resumes", m.Resume),
+        ("job_sightings", m.JobSighting), ("job_locations", m.JobLocation), ("llm_calls", m.LlmCallLog),
         ("job_runs", m.JobRun), ("scrape_log", m.ScrapeLog), ("activity_log", m.ActivityLog),
         ("jobs", m.Job), ("searches", m.Search), ("companies", m.Company),
         ("persona", m.Persona), ("settings", m.Setting), ("section_policies", m.SectionPolicy),
@@ -543,9 +543,11 @@ def build_export(db, account_id, owner_id) -> "tempfile.SpooledTemporaryFile":
     if acc is None:
         raise LookupError("account not found")
     tables = [
-        ("persona", m.Persona), ("resumes", m.Resume), ("cover_letters", m.CoverLetter),
+        ("persona", m.Persona), ("resumes", m.Resume), ("resume_versions", m.ResumeVersion),
+        ("cover_letters", m.CoverLetter),
         ("searches", m.Search), ("companies", m.Company), ("jobs", m.Job),
-        ("job_locations", m.JobLocation), ("applications", m.Application),
+        ("job_locations", m.JobLocation), ("job_sightings", m.JobSighting),
+        ("applications", m.Application),
         ("interviews", m.Interview), ("tracer_links", m.TracerLink),
         ("tracer_click_events", m.TracerClickEvent), ("activity_log", m.ActivityLog),
         ("llm_call_log", m.LlmCallLog), ("job_runs", m.JobRun), ("scrape_log", m.ScrapeLog),

@@ -132,6 +132,7 @@ frontend/node_modules/
 # Project-specific
 backups/
 *.sql
+!backend/tests/fixtures/pg/*.sql
 backend/gmail_token.json
 backend/gmail_credentials.json
 backend/.linkedin_api/
@@ -158,6 +159,7 @@ docs/*
 !docs/CLI-RUNNERS.md
 !docs/RUNNER-MANAGEMENT-PLAN.md
 !docs/MCP.md
+!docs/vintenxe/
 docker-compose.test.yml
 
 # git worktrees (isolated feature branches)

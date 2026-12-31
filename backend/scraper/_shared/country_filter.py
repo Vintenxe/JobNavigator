@@ -52,7 +52,7 @@ def ignore_outside_countries(session, flush_context, instances) -> None:
         return
     for job in jobs:
         if outside_allowed(job, allowed):
-            mark_ignored(job)
+            mark_ignored(job, "country")
 
 
 def install_country_filter() -> None:
