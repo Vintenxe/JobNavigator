@@ -11,7 +11,9 @@ rather than from the user's string.
 What to use:
 - `check_fetch_url_syntax`: no DNS, for a URL a user saves (company and search addresses);
 - `safe_get`: one page, with the redirects followed by hand;
-- `public_client`: an httpx.AsyncClient (GET and POST) for the ATS handlers;
+- `public_client`: an httpx.AsyncClient (GET and POST) for the ATS handlers and the job boards;
+- `curl_session.public_session`: the same rules for the sites that refuse Python's TLS fingerprint;
+- `size_cap`: only the size limit, for a client that asks one fixed API host and follows no redirect;
 - `browser.guarded_goto`: a page opened in Chromium, whose own connections go through egress.py.
 
 The rule is "a public host", not a list of vendors: a company's own career domain is a normal
@@ -33,6 +35,7 @@ import httpx
 logger = logging.getLogger("jobnavigator.url_safety")
 
 MAX_REDIRECTS = 3
+MAX_CLIENT_REDIRECTS = 10   # of one request of public_client or public_session
 # The largest body read into memory, after decompression. A whole Ashby or Greenhouse board with
 # its descriptions is several MB; a single page is far below this.
 MAX_RESPONSE_BYTES = 50 * 1024 * 1024
@@ -305,7 +308,7 @@ async def safe_get(
     """
     logical = url
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False,
-                                 event_hooks=_size_cap(max_bytes)) as client:
+                                 event_hooks=size_cap(max_bytes)) as client:
         for _ in range(MAX_REDIRECTS + 1):
             target = await _resolve_public_http_url_async(logical)
             request_headers = dict(headers or {})
@@ -347,7 +350,7 @@ def _relabel(resp, logical: str) -> None:
         pass
 
 
-def _size_cap(max_bytes: int) -> dict:
+def size_cap(max_bytes: int = MAX_RESPONSE_BYTES) -> dict:
     """httpx event hooks that read each body here, counting decompressed bytes, and stop at
     `max_bytes`: `client.get` would otherwise buffer whatever the site sends."""
     async def read(response):
@@ -410,12 +413,17 @@ class _PublicTransport(httpx.AsyncBaseTransport):
             await transport.aclose()
 
 
-def public_client(timeout: float = 30, max_bytes: int = MAX_RESPONSE_BYTES) -> httpx.AsyncClient:
+def public_client(timeout: float = 30, max_bytes: int = MAX_RESPONSE_BYTES, *, follow_redirects: bool = True,
+                  headers: dict | None = None, mounts: dict | None = None) -> httpx.AsyncClient:
     """An httpx.AsyncClient that reaches public http(s) hosts only, on every hop of a redirect,
     and reads at most `max_bytes` a response. For any request whose host, or whose first link,
-    comes from a user or a posting. Raises UnsafeURLError / ResponseTooLargeError."""
-    return httpx.AsyncClient(timeout=timeout, follow_redirects=True, max_redirects=10,
-                             transport=_PublicTransport(), event_hooks=_size_cap(max_bytes))
+    comes from a user or a posting. Raises UnsafeURLError / ResponseTooLargeError.
+
+    `mounts` replaces the checked transport for the hosts it names, so name only a board's own
+    fixed https host there; a redirect away from it is checked again."""
+    return httpx.AsyncClient(timeout=timeout, follow_redirects=follow_redirects, max_redirects=MAX_CLIENT_REDIRECTS,
+                             headers=headers, mounts=mounts,
+                             transport=_PublicTransport(), event_hooks=size_cap(max_bytes))
 
 
 # ── Saved addresses: the check without DNS ───────────────────────────────────
@@ -471,3 +479,13 @@ def without_credentials(url: str) -> str:
     """`url` without a `user:pass@`, for a message or a log line."""
     # no open-ended run in front of "://": on a long hyphenated text it is scanned again and again
     return re.sub(r"(://)[^\s/@?#]*@", r"\1", url or "")
+
+
+def loggable_url(url: str) -> str:
+    """A company or search address for a log line: without a login, query string or fragment, which
+    hold search terms, filters and tokens. A Phenom entry (`POST|https://host/widgets|{json}`) is
+    named by its endpoint."""
+    text = (url or "").strip()
+    if text.upper().startswith("POST|"):
+        text = text.split("|", 2)[1].strip()
+    return re.split(r"[?#]", without_credentials(text), maxsplit=1)[0][:200]

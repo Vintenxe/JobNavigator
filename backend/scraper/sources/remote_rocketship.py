@@ -125,8 +125,8 @@ def parse_job(job: dict):
 
 
 def _session():
-    from curl_cffi.requests import AsyncSession
-    return AsyncSession(impersonate="chrome", timeout=40)
+    from backend.scraper._shared.curl_session import public_session
+    return public_session(timeout=40)
 
 
 def _older_than(job: dict, cutoff) -> bool:

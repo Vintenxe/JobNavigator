@@ -17,7 +17,9 @@ from backend.models.db import (
 from backend.accounts.settings import get_setting
 from backend.scraper._shared import cooldown
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
+from backend.scraper._shared.errors import clean_error_text
 from backend.scraper._shared.job_facts import apply_job_facts
+from backend.scraper._shared.url_safety import size_cap
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.sightings import Seen, report_sightings
 from backend.scraper._shared.filters import build_search_exclude_sets, search_title_filters, title_kept
@@ -96,7 +98,9 @@ async def _fetch_all(search: Search, wanted: int | None = None) -> list[dict]:
     wanted = wanted or search.results_wanted or 100
     out: list[dict] = []
     offset = 0
-    async with httpx.AsyncClient(timeout=30, headers={"User-Agent": "JobNavigator/1.0 (+freehire source)"}) as client:
+    # One fixed API host, and a redirect is not followed.
+    async with httpx.AsyncClient(timeout=30, headers={"User-Agent": "JobNavigator/1.0 (+freehire source)"},
+                                 event_hooks=size_cap()) as client:
         for _ in range(_MAX_PAGES):
             if len(out) >= wanted:
                 break
@@ -247,10 +251,11 @@ async def run(search: Search, shared=None) -> dict:
 
     except Exception as e:
         duration = time.time() - start
-        logger.error(f"freehire scrape failed for '{search.name}': {e}")
+        error = clean_error_text(e, limit=500) or type(e).__name__
+        logger.error(f"freehire scrape failed for '{search.name}': {error}")
         from backend.activity import log_activity
-        log_activity("scrape", f"freehire '{search.name}' failed: {e}")
-        return {"jobs_found": 0, "new_jobs": 0, "error": str(e), "duration": duration}
+        log_activity("scrape", f"freehire '{search.name}' failed: {error}")
+        return {"jobs_found": 0, "new_jobs": 0, "error": error, "duration": duration}
 
 
 async def preview(search: Search, db) -> dict:

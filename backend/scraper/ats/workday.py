@@ -8,6 +8,7 @@ from urllib.parse import urlparse, parse_qs
 from backend.scraper._shared.urls import host_matches
 from backend.scraper._shared.filters import _validate_job
 from backend.scraper._shared.errors import raise_if_board_gone
+from backend.scraper._shared.url_safety import loggable_url
 from backend.analyzer.location import COUNT_ONLY, canonical, group_pieces
 
 logger = logging.getLogger("jobnavigator.scraper.ats.workday")
@@ -26,7 +27,7 @@ def _parse_workday_url(url: str) -> tuple[str, str, str, dict]:
     origin = f"{parsed.scheme}://{parsed.netloc}"
 
     # Company slug = subdomain before .wdN
-    host_parts = parsed.netloc.split(".")
+    host_parts = parsed.netloc.rpartition("@")[2].split(".")   # a login is no part of the slug
     company_slug = host_parts[0] if host_parts else ""
 
     # Site = first non-locale path segment (skip en-US, de-DE, etc.)
@@ -144,10 +145,11 @@ def _client(timeout: float = 30):
     Workday's career hosts sit behind Cloudflare, which since 2026-11-17 answers 429 to the TLS
     fingerprint of Python's HTTP clients (httpx, requests) on every request, whatever the
     User-Agent, while curl passes from the same address. curl_cffi (already installed with
-    JobSpy) sends a Chrome fingerprint. Its AsyncSession takes the same post/get calls and
-    returns status_code / text / url, so the callers are unchanged."""
-    from curl_cffi.requests import AsyncSession
-    return AsyncSession(impersonate="chrome", timeout=timeout)
+    JobSpy) sends a Chrome fingerprint. Its session takes the same post/get calls and returns
+    status_code / text / url, so the callers are unchanged. curl_session adds the address check of
+    each redirect and the size cap."""
+    from backend.scraper._shared.curl_session import public_session
+    return public_session(timeout)
 
 
 def _facet_options(facets: list) -> list[tuple[str, list[tuple[str, int]]]]:
@@ -283,14 +285,14 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
     origin, company_slug, site, applied_facets = _parse_workday_url(url)
 
     if not company_slug or not site:
-        logger.warning(f"Workday: could not parse company/site from {url}")
+        logger.warning(f"Workday: could not parse company/site from {loggable_url(url)}")
         if debug:
             return [], [{"title": "(none)", "url": url, "selector": "workday_api", "reason": "Bad URL format"}]
         return []
 
     api_url = f"{origin}/wday/cxs/{company_slug}/{site}/jobs"
     label = f"{company_slug}/{site}"
-    logger.info(f"Workday API: {api_url} facets={list(applied_facets.keys())}")
+    logger.info(f"Workday API: {loggable_url(api_url)} facets={list(applied_facets.keys())}")
 
     jobs = []
     rejected = []

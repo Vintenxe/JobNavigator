@@ -29,7 +29,9 @@ from backend.analyzer import salary_extractor
 from backend.analyzer.salary_extractor import extract_salary
 from backend.scraper._shared import cooldown
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored
+from backend.scraper._shared.errors import clean_error_text
 from backend.scraper._shared.job_facts import apply_job_facts
+from backend.scraper._shared.url_safety import public_client
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.filters import build_search_exclude_sets, company_included, include_hit
 from backend.scraper._shared.analysis import analyze_inline, prefetch_h1b
@@ -357,6 +359,11 @@ def _retry_after(resp) -> float:
         return 0.0
 
 
+def _client() -> httpx.AsyncClient:
+    """As before, a redirect is not followed: such a page is not read."""
+    return public_client(follow_redirects=False, headers={"User-Agent": _UA})
+
+
 async def _get(client: httpx.AsyncClient, url: str, params: dict | None = None):
     """GET with a bounded backoff on 429, so a throttling board slows us down instead of failing
     the run. The last response is returned either way; the caller raises for non-200."""
@@ -534,7 +541,7 @@ async def _fetch_listings_for(search: Search, wanted: int) -> list[dict]:
     """The listing rows of one search's query plan, in a client of its own (the shared fetch
     runs this once for every subscriber)."""
     base, keywords = _query_plan(search)
-    async with httpx.AsyncClient(timeout=30, headers={"User-Agent": _UA}) as client:
+    async with _client() as client:
         return await _fetch_listings(client, base, keywords, wanted)
 
 
@@ -562,7 +569,7 @@ async def run(search: Search, shared=None) -> dict:
                 detail_cache = shared.memo.setdefault("caribbeanjobs_details", {})
                 halt = shared.memo.setdefault("caribbeanjobs_halt", {})
 
-            async with httpx.AsyncClient(timeout=30, headers={"User-Agent": _UA}) as client:
+            async with _client() as client:
                 if shared is None:
                     listings = await _fetch_listings_for(search, wanted)
                 candidates = []
@@ -716,10 +723,11 @@ async def run(search: Search, shared=None) -> dict:
 
     except Exception as e:
         duration = time.time() - start
-        logger.error(f"caribbeanjobs scrape failed for '{search.name}': {e}")
+        error = clean_error_text(e, limit=500) or type(e).__name__
+        logger.error(f"caribbeanjobs scrape failed for '{search.name}': {error}")
         from backend.activity import log_activity
-        log_activity("scrape", f"caribbeanjobs '{search.name}' failed: {e}")
-        return {"jobs_found": 0, "new_jobs": 0, "error": str(e), "duration": duration}
+        log_activity("scrape", f"caribbeanjobs '{search.name}' failed: {error}")
+        return {"jobs_found": 0, "new_jobs": 0, "error": error, "duration": duration}
 
 
 async def preview(search: Search, db) -> dict:
@@ -731,7 +739,7 @@ async def preview(search: Search, db) -> dict:
         all_exclude = list(global_exclude_set | search_exclude_set)
         base, keywords = _query_plan(search)
 
-        async with httpx.AsyncClient(timeout=30, headers={"User-Agent": _UA}) as client:
+        async with _client() as client:
             unique = await _fetch_listings(client, base, keywords, search.results_wanted or 100)
 
             survivors = []
