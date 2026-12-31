@@ -7,6 +7,7 @@ import { useToasts, ToastStack } from '../Toast'
 import ConfirmDialog from '../ConfirmDialog'
 import CopyFrom from '../CopyFrom'
 import CompanyTransfer from './CompanyTransfer'
+import { ResumeChips, selectedNames, toggled } from './ResumePicker'
 import { useSettled, useWarm, NBSP, DASH } from '../hooks'
 import { webLink } from '../linkKinds'
 import { Button, DashedAdd, Dot, Drawer as UiDrawer, FlaskGlyph, FooterRow, HeaderRow, Heading, Helper, IconButton, Input, Label, Link, Menu, MenuItem, ModalPanel, Mono, Notice, PageTitle, Pill, Row, Rule, SearchInput, Segmented, ShowMore, Spinner, TableHead, TableRow, Tag } from '../ui'
@@ -135,18 +136,6 @@ function UrlEditor({ urls, onChange }) {
 const Seg = ({ opts, value, onPick, valueKey = 'id' }) => (
   <Segmented value={value} onChange={onPick}
     options={opts.map((o) => ({ value: o[valueKey] !== undefined ? o[valueKey] : o.v, label: o.label, hint: o.hint }))} />
-)
-
-const ResumeChips = ({ resumes, personaPopulated, selected, toggle }) => (
-  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
-    {resumes.map((r) => {
-      const on = selected.includes(r.id)
-      return <Pill key={r.id} size="sm" on={on} onClick={() => toggle(r.id)}>{r.name}</Pill>
-    })}
-    {personaPopulated && (() => { const on = selected.includes('persona'); return (
-      <Pill size="sm" on={on} onClick={() => toggle('persona')}>Persona</Pill>
-    ) })()}
-  </div>
 )
 
 // ── main screen ──────────────────────────────────────────────────────────────
@@ -619,13 +608,13 @@ function Drawer({ state, setState, onClose, resumes, personaPopulated, onSave, o
   })
   const toggleTuning = () => setTuning((v) => { const n = !v; try { localStorage.setItem('company_tuning_open', String(n)) } catch {} return n })
   const set = (patch) => setState((s) => ({ ...s, draft: { ...s.draft, ...patch } }))
-  const toggleResume = (id) => set({ selected_resume_ids: draft.selected_resume_ids.includes(id) ? draft.selected_resume_ids.filter((x) => x !== id) : [...draft.selected_resume_ids, id] })
+  const toggleResume = (id) => set({ selected_resume_ids: toggled(draft.selected_resume_ids, id) })
   const nUrl = draft.scrape_urls.filter(Boolean).length, nApp = company.application_count || 0
   const subtitle = `${tierLabel(draft.tier, { long: true })} · ${nUrl} career URL${nUrl === 1 ? '' : 's'} · ${nApp} application${nApp === 1 ? '' : 's'}`
   const lca = company.h1b_lca_count
   const lcaLine = lca ? `${lca} H-1B filings on record${company.h1b_approval_rate ? ` · ${company.h1b_approval_rate}% approved` : ''}. Each job's H-1B verdict is based on these.` : 'No H-1B filings on record, so jobs show H-1B Unknown. Leave blank to detect the company from its name.'
-  const selNames = [...resumes.filter((r) => draft.selected_resume_ids.includes(r.id)).map((r) => r.name), ...(draft.selected_resume_ids.includes('persona') ? ['Persona'] : [])]
-  const resumeHelp = selNames.length ? `New jobs are scored against ${selNames.join(', ')}.` : 'Nothing selected, so new jobs use your default résumé from Settings.'
+  const selNames = selectedNames(resumes, draft.selected_resume_ids)
+  const resumeHelp = selNames.length ? `New jobs are scored against ${selNames.join(', ')}.` : 'Nothing selected, so new jobs use the résumés of the search that found them, or else your default résumé from Settings.'
   const bannerText = warnTextOf(company, downReason)
   const bannerMuted = !!bannerText && warnMuted(company)
   const tuningNote = (bannerText && !bannerMuted) ? 'needs attention' : (draft.scrape_interval_minutes || draft.wait_for_selector || (draft.max_pages && draft.max_pages !== 5) || draft.h1b_slug) ? 'customised' : 'using defaults'
@@ -820,10 +809,10 @@ function AddModal({ onClose, resumes, personaPopulated, onCreated, pushToast }) 
   const atsNote = !url ? 'The ATS is detected once you paste a URL.'
     : known ? "Jobs are read from the board's API, so no page settings are needed."
       : 'Unknown job board. The page is read as HTML. If no jobs are found, set a wait-for selector in the company settings.'
-  const selNames = [...resumes.filter((r) => selected.includes(r.id)).map((r) => r.name), ...(selected.includes('persona') ? ['Persona'] : [])]
+  const selNames = selectedNames(resumes, selected)
   const scoreNote = depth === 'off' ? 'New jobs arrive unscored — you can score them by hand from the feed.'
     : `New jobs are scored against ${selNames.length ? selNames.join(', ') : 'your default résumé from Settings'} as they arrive.`
-  const toggle = (id) => setSelected((s) => s.includes(id) ? s.filter((x) => x !== id) : [...s, id])
+  const toggle = (id) => setSelected((s) => toggled(s, id))
 
   const save = async () => {
     if (saving) return
