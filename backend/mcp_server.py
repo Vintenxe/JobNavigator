@@ -265,7 +265,13 @@ async def list_cover_letters(ctx: Context, job_id: Optional[str] = None) -> str:
 
 @_read_tool
 async def get_resume(ctx: Context, resume_id: str) -> str:
-    """One resume with its content (`json_data`: header, summary, experience, skills)."""
+    """One resume with its content (`json_data`: header, summary, experience, skills,
+    education, projects, publications, and `custom_sections` when it has some).
+
+    `section_layout`, when present, gives the order of the sections and marks a hidden one
+    with `"hidden": true`: a hidden section is not printed, scored or tailored, so do not
+    use its content. `suggested_bullets` are questions to the user, not facts.
+    `_tailor_review` lists claims of the last tailor that nothing in the resume shows."""
     return await _get(ctx, f"/api/resumes/{resume_id}")
 
 
@@ -492,6 +498,12 @@ async def create_base_resume(ctx: Context, name: str, json_data: dict,
     """Create a base resume from structured content (`json_data`, the shape that
     `get_resume` shows: header, summary, experience, skills). To start from a PDF, use
     `get_upload_link` with target `resume` instead.
+
+    Optional: `custom_sections`, a list of `{"title": "Certifications", "items": [...]}`,
+    where an item is `{"type": "text", "text": "..."}`, `{"type": "bullets", "bullets":
+    ["..."]}` or `{"type": "entry", "title", "subtitle", "date", "location",
+    "description", "bullets"}`; and `section_layout`, a list of `{"id": "skills",
+    "hidden": true, "label": "..."}` in print order.
     """
     return await _post(ctx, "/api/resumes", name=name, json_data=json_data, template=template,
                        is_base=True)

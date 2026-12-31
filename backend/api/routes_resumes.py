@@ -18,10 +18,11 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from backend.accounts.owned import get_owned, get_owned_or_404, get_persona, owned_id_or_404
 from backend.models.db import get_db, Resume, TracerLink, TracerClickEvent, Job, Application, SessionLocal, utcnow, Persona
-from backend import resume_document
+from backend import resume_document, resume_versions
 from backend.accounts.settings import get_setting
 from backend.api._input import str_field, uuid_filter
 from backend.analyzer.model_json import UNPARSEABLE_MESSAGE, ModelReplyError, parse_model_json
+from backend.analyzer.tailor_merge import merge_tailored, prompt_sections, without_run_state
 from backend.job_monitor import launch_background, JobAlreadyRunningError
 from backend.scraper._shared.link_kinds import job_link
 
@@ -928,7 +929,6 @@ def _adopt_first_own_resume(db, resume) -> None:
 @router.post("/copy")
 def copy_resume_for_job(body: dict, db: Session = Depends(get_db)):
     """Copy a base resume for a job — no LLM, just exact copy with tracer links."""
-    import json as _json
     base_resume_id = body.get("base_resume_id")
     job_id = body.get("job_id")
     if not base_resume_id or not job_id:
@@ -945,7 +945,7 @@ def copy_resume_for_job(body: dict, db: Session = Depends(get_db)):
         job_id=job.id,
         template=base.template,
         page_format=base.page_format,
-        json_data=_json.loads(_json.dumps(base.json_data or {})),
+        json_data=without_run_state(base.json_data),
     )
     db.add(copy)
     db.commit()
@@ -1066,6 +1066,17 @@ def _with_notes(prompt: str, notes: str | None) -> str:
         return prompt
     body = notes.strip().replace("<<<", "< < <").replace(">>>", "> > >")
     return f"{prompt}\n\n{_TAILOR_NOTES_RULES}\n<<<CANDIDATE NOTES>>>\n{body}\n<<<END CANDIDATE NOTES>>>"
+
+
+def _with_custom_sections(prompt: str, text: str) -> str:
+    """The tailor prompt with the résumé's custom sections as context, or unchanged when there
+    are none. The reply format has no place for them, and the merge would not take one."""
+    if not text:
+        return prompt
+    body = text.replace("<<<", "< < <").replace(">>>", "> > >")
+    return (f"{prompt}\n\nThe resume also has the sections below. They stay as they are: use them as facts "
+            f"about the candidate, do not rewrite or return them.\n<<<OTHER RESUME SECTIONS>>>\n{body}\n"
+            "<<<END OTHER RESUME SECTIONS>>>")
 
 
 def _persist_job_description(job_id, description: str) -> None:
@@ -1197,11 +1208,8 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                 logger.error(f"Tailor: job {job_id} has no usable description")
                 raise RuntimeError(f"Tailor: job {job_id} has no usable description")
 
-        resume_sections = {
-            "summary": base_data.get("summary", ""),
-            "experience": list(base_data.get("experience", []) or []),
-            "skills": dict(base_data.get("skills", {}) or {}),
-        }
+        # Visible sections only: a hidden one is neither sent nor rewritten.
+        resume_sections, custom_sections = prompt_sections(base_data)
 
         # Persona is NOT auto-merged into Resume-as-base tailoring: Resume-as-base uses
         # only the base resume's bullets (predictable length); Persona-as-base uses the full pool via persona_tailor_prompt.
@@ -1213,7 +1221,7 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
         from backend.analyzer.grounding_rules import tailor_grounding
         from backend.analyzer.prompt_fence import fence
         prompt = prompt.replace("{job_description}", fence(jd_text[:TAILOR_JD_MAX], "JOB POSTING"))
-        prompt = _with_notes(prompt, notes)
+        prompt = _with_notes(_with_custom_sections(prompt, custom_sections), notes)
 
         system = (
             "You are an expert resume tailor. Rewrite the resume so it reads as written "
@@ -1249,33 +1257,20 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                 llm_result = parse_model_json(raw)
                 break
             except _json.JSONDecodeError as e:
-                logger.error(f"Tailor JSON parse failed (attempt {attempt}/2): {e}. Raw: {raw[:500]}")
+                logger.error(f"Tailor JSON parse failed (attempt {attempt}/2): {e} ({len(raw)} characters)")
                 if attempt == 2:
                     raise ModelReplyError(UNPARSEABLE_MESSAGE)
 
-        tailored_data = _json.loads(_json.dumps(base_data))
-        if "summary" in llm_result:
-            tailored_data["summary"] = llm_result["summary"]
-        if "experience" in llm_result:
-            llm_exp = llm_result["experience"]
-            base_exp = tailored_data.get("experience", [])
-            for i, llm_job in enumerate(llm_exp):
-                if i < len(base_exp):
-                    base_exp[i]["bullets"] = llm_job.get("bullets", base_exp[i].get("bullets", []))
-                    if llm_job.get("suggested_bullets"):
-                        base_exp[i]["suggested_bullets"] = llm_job["suggested_bullets"]
-                    if llm_job.get("description") is not None:
-                        base_exp[i]["description"] = llm_job["description"]
-            tailored_data["experience"] = base_exp
-        if "skills" in llm_result:
-            tailored_data["skills"] = llm_result["skills"]
+        # The reply rewrites text; the facts stay the résumé's own (tailor_merge). base_data is not changed.
+        tailored_data, review = merge_tailored(base_data, llm_result, notes)
+        if review:
+            logger.info("Tailor: %d claim(s) of the reply need the user's confirmation", len(review))
 
         # A copy tailored from a pasted description has no Job row, so keep the text
         # it was written against on the copy under an "_"-prefixed key, which _render_html and the editors ignore.
         if not job_id and jd_text:
             tailored_data["_tailor_context"] = {"job_description": jd_text[:TAILOR_JD_MAX], "source": "freeform"}
         # The notes stay on the copy, so a re-tailor of it can start from them.
-        tailored_data.pop("_tailor_notes", None)
         if notes:
             tailored_data["_tailor_notes"] = notes
 
@@ -1294,6 +1289,9 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                 json_data=tailored_data,
             )
             db.add(tailored)
+            db.flush()
+            # The text the copy started from, so its editor can go back to it.
+            resume_versions.snapshot(db, tailored, resume_versions.TAILOR, json_data=without_run_state(base_data))
             db.commit()
             db.refresh(tailored)
             tailored_id = str(tailored.id)
@@ -1329,6 +1327,28 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
         # Returned string becomes JobRun.result_summary (Stats -> Run history).
         return (f"Created '{name}'"
                 + (f" - {chain_depth} score chained" if chain_depth and job_id else ""))
+
+
+# ── Tailoring prompt status ─────────────────────────────────────────────────
+
+_INVITES_INVENTION_RE = re.compile(
+    r"\bmay\s+invent\b|\bpossibly\s+invented\b|\binvent\s+(?:realistic|believable|plausible)\b"
+    r"|\bplausible\b[^.\n]{0,40}\b(?:bullets?|gap-fillers?|metrics?)\b", re.IGNORECASE)
+
+
+@router.get("/tailor-prompt-status")
+def tailor_prompt_status(db: Session = Depends(get_db)):
+    """Whether the tailoring prompts this account uses are its own text, and whether one still
+    asks the model to make facts up, as the default did before. A stored prompt is never
+    rewritten: Settings can offer a reset to the default (GET /api/settings/defaults). `prompts`
+    has both; the top level repeats the one to look at first."""
+    from backend.seed import DEFAULT_SETTINGS
+    prompts = []
+    for key in ("cv_tailor_prompt", "persona_tailor_prompt"):
+        text = (get_setting(db, key) or "").strip()
+        prompts.append({"key": key, "customised": bool(text) and text != DEFAULT_SETTINGS[key][0].strip(),
+                        "invites_invention": _INVITES_INVENTION_RE.search(text) is not None})
+    return {**max(prompts, key=lambda p: (p["invites_invention"], p["customised"])), "prompts": prompts}
 
 
 @router.get("/{resume_id}")
