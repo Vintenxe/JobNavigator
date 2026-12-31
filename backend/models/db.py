@@ -352,7 +352,7 @@ class Job(AccountScoped, Base):
     posted_at = Column(DateTime(timezone=True), nullable=True)
     closes_at = Column(DateTime(timezone=True), nullable=True)
     requisition_id = Column(String(120), nullable=True)
-    # Read out of the description (job_facts.py), with the sentence that says so.
+    # Read out of the description (analyzer/posting_facts.py), with the sentence that says so.
     clearance = Column(String(20), nullable=True)
     clearance_evidence = Column(Text, nullable=True)
     benefits_evidence = Column(Text, nullable=True)
@@ -1003,6 +1003,10 @@ install_scoping(AccountScoped)
 # After the scoping listener, so a new job already carries its account when it is linked.
 from backend.scraper._shared.posting_links import install_posting_links  # noqa: E402
 install_posting_links()
+
+# After the posting links, which give a job its posting key: the facts its link and text state.
+from backend.scraper._shared.job_facts import install_job_facts  # noqa: E402
+install_job_facts()
 
 # After the posting links: a job outside the account's allowed countries is stored as ignored.
 from backend.scraper._shared.country_filter import install_country_filter  # noqa: E402

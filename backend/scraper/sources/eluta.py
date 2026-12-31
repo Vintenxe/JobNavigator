@@ -118,6 +118,10 @@ async def _detail(client: httpx.AsyncClient, row: dict) -> None:
     text = max(texts, key=len, default="")
     if text:
         row["description"] = text
+    for fact, prop in (("employment_type", "employmentType"), ("closes_at", "validThrough")):
+        el = page.select_one(f'[itemtype*="JobPosting"] [itemprop="{prop}"]')
+        if el is not None:
+            row.setdefault("facts", {})[fact] = el.get("content") or el.get("datetime") or el.get_text(" ", strip=True)
 
 
 BOARDS = {"eluta": Board("Eluta", _list, _detail, max_details=_MAX_DETAILS)}

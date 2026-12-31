@@ -28,10 +28,12 @@ from backend.accounts.settings import get_setting
 from backend.analyzer import salary_extractor
 from backend.analyzer.salary_extractor import extract_salary
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored
+from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.filters import build_search_exclude_sets, company_included, include_hit
 from backend.scraper._shared.analysis import analyze_inline, prefetch_h1b
 from backend.scraper._shared.bot_wall import is_bot_wall
+from backend.scraper._shared.sightings import FILTER, Seen, report_sightings
 
 logger = logging.getLogger("jobnavigator.caribbeanjobs")
 
@@ -192,6 +194,20 @@ def _salary_display(j: dict) -> str | None:
     return out
 
 
+def _facts(j: dict) -> dict:
+    """What the posting states, in its own currency and period. A listing row only has the date it
+    was updated, so the posting date comes from the job page (`date_posted`)."""
+    return {"posted_at": j.get("date_posted"), "closes_at": j.get("closes"),
+            "employment_type": j.get("employment_type"),
+            "pay_min": j.get("salary_min"), "pay_max": j.get("salary_max") or j.get("salary_min"),
+            "pay_currency": j.get("salary_currency"), "pay_period": j.get("salary_unit")}
+
+
+def _seen(j: dict, ext_id: str, kept: bool = True) -> Seen:
+    return Seen(ext_id, "caribbeanjobs", url=j["url"], facts=_facts(j), kept=kept,
+                description=j.get("description") or None, location=j.get("location") or None)
+
+
 def _parse_listing_date(text: str) -> str | None:
     """`Updated 18/09/2026` → `2026-09-18`."""
     m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", text or "")
@@ -269,7 +285,7 @@ def _parse_detail(html: str, fallback: dict) -> dict:
         if desc:
             out["description"] = desc
         if ld.get("datePosted"):
-            out["posted"] = str(ld["datePosted"])[:10]
+            out["posted"] = out["date_posted"] = str(ld["datePosted"])[:10]
         loc = _ld_location(ld)
         if loc:
             out["location"] = loc
@@ -298,6 +314,7 @@ def _parse_detail(html: str, fallback: dict) -> dict:
                                   or _unit_of(raw) or fallback.get("salary_unit") or "")
         valid = ld.get("validThrough")
         if valid:
+            out["closes"] = str(valid)
             try:
                 if datetime.fromisoformat(str(valid).replace("Z", "+00:00")) < datetime.now(timezone.utc):
                     out["expired"] = True
@@ -487,9 +504,11 @@ def _store_ignored(db, search: Search, j: dict, existing_ids: set) -> bool:
         location=j.get("location") or None,
         description=j.get("description") or None,
         status="ignored",
+        ignored_reason=FILTER,
         seen=False,
         saved=False,
     )
+    apply_job_facts(job, _facts(j))
     try:
         with db.begin_nested():
             db.add(job)
@@ -539,6 +558,7 @@ async def run(search: Search, shared=None) -> dict:
                 if shared is None:
                     listings = await _fetch_listings_for(search, wanted)
                 candidates = []
+                sightings = []
                 seen = 0
                 for j in listings:
                     ok, _ = _title_kept(j["title"], include_kw, exclude_kw)
@@ -550,7 +570,9 @@ async def run(search: Search, shared=None) -> dict:
                     if company_lower in global_exclude_set or company_lower in search_exclude_set:
                         continue
                     seen += 1   # rows the board returned that our filters keep, before dedup
-                    if make_external_id(j["company"], j["title"], j["url"]) in existing_ids:
+                    known = make_external_id(j["company"], j["title"], j["url"])
+                    if known in existing_ids:
+                        sightings.append(_seen(j, known))
                         continue
                     candidates.append(j)
                 # A single search calls exactly as before; only a shared fetch passes its cache
@@ -590,6 +612,8 @@ async def run(search: Search, shared=None) -> dict:
                     logger.info(f"caribbeanjobs: '{j['title']}' @ {j.get('company')} ignored after the detail page ({why})")
                     if _store_ignored(db, search, j, existing_ids):
                         ignored_jobs += 1
+                        sightings.append(_seen(j, make_external_id(j.get("company") or "", j["title"], j["url"]),
+                                               kept=False))
                     continue
                 if j.get("expired"):
                     continue
@@ -644,8 +668,9 @@ async def run(search: Search, shared=None) -> dict:
                     # Kept as "ignored" (as company scrapes do), so its URL is in the dedup set
                     # and the page is read once rather than on every run. Not a new job.
                     logger.info(f"Ignored (body exclusion): {j['title']} @ {j.get('company', '?')}")
-                    mark_ignored(job)
+                    mark_ignored(job, "body")
 
+                apply_job_facts(job, _facts(j))
                 try:
                     with db.begin_nested():
                         db.add(job)
@@ -655,12 +680,15 @@ async def run(search: Search, shared=None) -> dict:
                     else:
                         ignored_jobs += 1
                     existing_ids.add(ext_id)
+                    sightings.append(_seen(j, ext_id))
                 except IntegrityError:
                     logger.debug(f"Duplicate external_id for '{j['title']}' @ {j.get('company')}, skipping")
                     continue
                 except Exception as e:
                     logger.warning(f"Insert failed for '{j['title']}' @ {j.get('company')} ({j['url']}): {e}")
                     continue
+
+            new_jobs += len(report_sightings(db, sightings, search))
 
             search_obj = db.query(Search).filter(Search.id == search.id).first()
             if search_obj:

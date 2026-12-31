@@ -31,7 +31,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from backend.analyzer.work_arrangement import HYBRID, ONSITE, REMOTE
 from backend.models.db import Search
 from backend.scraper._shared import job_boards
-from backend.scraper._shared.job_boards import Board, BoardError, annual_usd, employer_apply, make_row
+from backend.scraper._shared.job_boards import Board, BoardError, annual_usd, employer_apply, make_row, pay_facts
 
 SITE_HOSTS = ("remoterocketship.com",)
 PAGE_SIZE = 20
@@ -112,13 +112,15 @@ def parse_job(job: dict):
     if arrangement == REMOTE and "remote" not in location.lower():
         location = f"{location} (Remote)" if location else "Remote"
     pay = job.get("salaryRange") or {}
-    lo, hi = annual_usd(pay.get("min"), pay.get("max"), _PERIODS.get(_text(pay.get("salaryType")).lower()),
-                        pay.get("currencyCode"))
+    period = _text(pay.get("salaryType")).lower()
+    lo, hi = annual_usd(pay.get("min"), pay.get("max"), _PERIODS.get(period), pay.get("currencyCode"))
     summary = _text(job.get("jobDescriptionSummary")) or _text(job.get("twoLineJobDescriptionSummary"))
     return make_row(title=title, company=company, url=link, apply_url=link, location=location,
                     arrangement=arrangement, salary_min=lo, salary_max=hi,
                     posted=job.get("created_at") or None, description=summary,
-                    ref=str(job.get("id") or "") or None)
+                    ref=str(job.get("id") or "") or None,
+                    facts={**pay_facts(pay.get("min"), pay.get("max"), period, pay.get("currencyCode")),
+                           "employment_type": job.get("employmentType")})
 
 
 def _session():

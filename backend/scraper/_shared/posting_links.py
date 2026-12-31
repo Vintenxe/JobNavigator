@@ -26,6 +26,11 @@ posting, so its link stays known (no re-import), the feed hides it, and the orig
 lists it under "Also listed". Rows the user acted on (saved, applied, skipped) are never
 turned into duplicates. Filtered rows ("ignored") are neither linked nor link targets.
 
+Two rows that each name a requisition number, and not the same one, are two openings even when
+their texts are identical (`distinct_requisitions`). They are linked in the same way, but the
+newcomer stays New, so the feed can say "possible repeat" instead of hiding a role; the setting
+`dedup_distinct_requisitions` = follow sends them through the settings above instead.
+
 A copy in a place the original is not in is not hidden under an original the user skipped:
 a role skipped in Seattle may fit in New York. It stays in the feed with `same_role_as`
 pointing at the skipped job, so the feed can say so.
@@ -34,13 +39,14 @@ This runs in a before_flush listener registered after the account stamping
 (accounts/scoping.py), so `account_id` is already set; every query names the account.
 """
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func
 
 from backend.scraper._shared.link_kinds import classify
-from backend.scraper._shared.postings import is_employer_key, posting_key, unwrap
+from backend.scraper._shared.postings import is_employer_key, posting_key, requisition_of_key, unwrap
 from backend.scraper._shared.same_role import is_template, role_hash, same_company, same_text, text_places, title_key
 
 logger = logging.getLogger("jobnavigator.posting_links")
@@ -101,6 +107,35 @@ def copy_status(session, kind) -> str:
     return "new" if value == "new" else "ignored"
 
 
+def _requisition(job) -> str | None:
+    """The job's requisition number, spelled for comparing: "R-12345-1" is requisition R-12345
+    (Workday numbers a requisition's second listing that way)."""
+    number = getattr(job, "requisition_id", None) or next(
+        (r for r in map(requisition_of_key, [job.posting_key] + keys_of(job)) if r), None)
+    if not number:
+        return None
+    number = re.sub(r"(?<=\d{5})-\d{1,2}$", "", number.strip())
+    return re.sub(r"[^A-Z0-9]", "", number.upper()) or None
+
+
+def distinct_requisitions(a, b) -> bool:
+    """True when both jobs name their employer's requisition number and it is not the same one."""
+    if _all_keys(a) & _all_keys(b):
+        return False
+    ra, rb = _requisition(a), _requisition(b)
+    return bool(ra and rb and ra != rb)
+
+
+def stays_in_feed(session, job, original) -> bool:
+    """`job` repeats `original`'s text under another requisition number, and the setting keeps
+    such a pair apart (the default)."""
+    if session is None or not distinct_requisitions(job, original):
+        return False
+    from backend.accounts.settings import get_setting
+    value = str(get_setting(session, "dedup_distinct_requisitions") or "new").strip().lower()
+    return value != "follow"
+
+
 def _ensure_id(job):
     if job.id is None:
         job.id = uuid.uuid4()
@@ -112,9 +147,13 @@ def mark_duplicate(job, original, session=None) -> None:
     the setting), and give the original the employer link it lacked."""
     kind = copy_kind(job, original)
     job.copy_kind = kind
-    job.status = copy_status(session, kind)
     job.duplicate_of = _ensure_id(original)
     job.same_role_as = None   # a copy is hidden under its original, not shown beside a skipped one
+    if stays_in_feed(session, job, original):
+        job.status, job.ignored_reason = "new", None
+        return   # another opening: its link and key are not the original's
+    job.status = copy_status(session, kind)
+    job.ignored_reason = "copy" if job.status == "ignored" else None
     if job.posting_key and is_employer_key(job.posting_key) and not is_employer_key(original.posting_key):
         original.posting_key = job.posting_key
     if not original.apply_url:
@@ -152,11 +191,12 @@ class Batch:
         self.companies.setdefault((job.account_id, _norm(job.company)), []).append(job)
 
     def add(self, job) -> None:
-        """A job that stays visible: later jobs of the flush may be its copies."""
+        """A job that stays visible: later jobs of the flush may be its copies. One kept as another
+        opening of a linked role (stays_in_feed) is that only for its own posting key."""
         for k in dict.fromkeys([job.posting_key] + keys_of(job)):
             if k:
                 self.keys.setdefault((job.account_id, k), job)
-        if job.content_hash and _role(job):
+        if job.content_hash and _role(job) and job.duplicate_of is None:
             self.titles.setdefault((job.account_id, job.role_hash), []).append(job)
 
 
@@ -269,13 +309,20 @@ def find_original(session, job, batch: Batch):
     keys = [k for k in dict.fromkeys([key] + keys_of(job)) if k]
     if keys:
         hits = [batch.keys.get((acct, k)) for k in keys]
-        hits = [h for h in hits if h is not None and h is not job and h.status not in NOT_TARGETS
-                and h.duplicate_of is None]
+        hits = [h for h in hits if h is not None and h is not job and h.status not in NOT_TARGETS]
         q = (session.query(Job)
              .filter(Job.account_id == acct, Job.posting_key.in_(keys), _visible(Job)))
         if job.id is not None:
             q = q.filter(Job.id != job.id)
         hit = _pick(job, hits + q.order_by(Job.discovered_at.asc()).all(), elsewhere)
+        if hit is None:
+            # This very posting may be in the feed as another opening of a linked role.
+            q = (session.query(Job)
+                 .filter(Job.account_id == acct, Job.posting_key.in_(keys), Job.duplicate_of.isnot(None),
+                         (Job.status.is_(None)) | (Job.status.notin_(NOT_TARGETS))))
+            if job.id is not None:
+                q = q.filter(Job.id != job.id)
+            hit = _pick(job, q.order_by(Job.discovered_at.asc()).all(), elsewhere)
         if hit is not None:
             return hit, None
     # Rule 2. An employer posting skips the untouched listing-only rows: rule 3 makes those its copies.
@@ -309,6 +356,8 @@ def relink(session, job) -> bool:
             job.same_role_as = _ensure_id(elsewhere)
         return False
     mark_duplicate(job, original, session)
+    if stays_in_feed(session, job, original):
+        return True   # it keeps its own copies
     (session.query(Job).filter(Job.account_id == job.account_id, Job.duplicate_of == job.id)
      .update({Job.duplicate_of: original.id}, synchronize_session=False))
     return True
@@ -359,6 +408,8 @@ def link_new_jobs(session, flush_context=None, instances=None) -> None:
                 original, elsewhere = find_original(session, job, batch)
                 if original is not None:
                     mark_duplicate(job, original, session)
+                    if stays_in_feed(session, job, original):
+                        batch.add(job)
                     continue
                 if elsewhere is not None:
                     job.same_role_as = _ensure_id(elsewhere)
@@ -442,13 +493,14 @@ def relink_account(db, account_id, batch: int = 500) -> dict:
             continue
         if skipped_elsewhere(d, o):
             d.status, d.duplicate_of, d.copy_kind, d.same_role_as = "new", None, None, o.id
+            d.ignored_reason = None
             unlinked += 1
             continue
         if _all_keys(d) & _all_keys(o) or _same_role_stored(d, o, templates):
             if d.status == DUPLICATE or not d.copy_kind:   # a 3.2-dev duplicate: classify it
                 mark_duplicate(d, o, db)
             continue
-        d.status, d.duplicate_of, d.copy_kind = "new", None, None
+        d.status, d.duplicate_of, d.copy_kind, d.ignored_reason = "new", None, None, None
         unlinked += 1
     db.commit()
 
@@ -493,11 +545,14 @@ def relink_account(db, account_id, batch: int = 500) -> dict:
                 notes[r.id] = elsewhere[0].id
         kept.append(r)
     items = list(moves.items())
+    kept_apart = set()   # linked, but in the feed as openings of their own
     for i in range(0, len(items), batch):
         part = dict(items[i:i + batch])
         keepers = {o.id: o for o in db.query(Job).filter(Job.id.in_(list(set(part.values())))).all()}
         for job in db.query(Job).filter(Job.id.in_(list(part))).all():
             mark_duplicate(job, keepers[part[job.id]], db)
+            if stays_in_feed(db, job, keepers[part[job.id]]):
+                kept_apart.add(job.id)
         db.commit()
     already = {r.id for r in rows if r.same_role_as}
     noted = [(i, o) for i, o in notes.items() if i not in already]
@@ -507,6 +562,8 @@ def relink_account(db, account_id, batch: int = 500) -> dict:
             job.same_role_as = part[job.id]
         db.commit()
     # A duplicate whose original became a duplicate points at the posting that stays visible.
+    for i in kept_apart:
+        moves.pop(i)
     for _ in range(5):
         chained = (db.query(Job).filter(Job.account_id == account_id,
                                         Job.duplicate_of.in_(list(moves))).all()) if moves else []
@@ -515,7 +572,7 @@ def relink_account(db, account_id, batch: int = 500) -> dict:
         for job in chained:
             job.duplicate_of = moves.get(job.duplicate_of, job.duplicate_of)
         db.commit()
-    return {"unlinked": unlinked, "linked": len(moves)}
+    return {"unlinked": unlinked, "linked": len(items)}
 
 
 def link_described_jobs(session, flush_context=None, instances=None) -> None:

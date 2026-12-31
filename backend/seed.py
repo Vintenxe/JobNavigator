@@ -50,6 +50,7 @@ DEFAULT_SETTINGS = {
     "reject_cron": ("0 4 * * *", "Auto-reject cron (min hour day month dow). Empty = disabled"),
     "dedup_copy_link": ("ignored", "A copy of a posting under another link in the same city: ignored or new"),
     "dedup_copy_city": ("ignored", "A copy of a posting or role in another city: ignored or new"),
+    "dedup_distinct_requisitions": ("new", "An identical text under another requisition number: new (stays in the feed, marked as a possible repeat) or follow (the dedup_copy settings decide)"),
     "dedup_copy_repost": ("ignored", "The same role reposted under a new id in the same city: ignored or new"),
     # telemetry/level.py: the owner's choice, empty until asked (JN_TELEMETRY overrides it)
     "telemetry_level": ("", "Telemetry: full (Yes) or essentials; empty = not asked yet"),
@@ -473,6 +474,7 @@ ENUM_SETTING_VALUES = {
     "tailor_auto_quick_score": {"off", "false", "no", "0", "true", "yes", "1", ""} | _DEPTHS,
     "tracer_links_url_style": {"path", "param", "path_jobid", "param_jobid"},
     "telegram_bot_mode": {"household", "own"},
+    "dedup_distinct_requisitions": {"new", "follow"},
     "telemetry_level": {"", "full", "essentials"},   # "" = not asked yet (asked again)
     "update_check_mode": {"release", "commit", "off"},
 }
@@ -1643,6 +1645,58 @@ def migrate_job_sightings(db, batch: int = 1000) -> int:
     return done
 
 
+# Raised when the readers in analyzer/posting_facts.py learn to read more: the empty facts of
+# stored jobs are read again (install row, never served, not writable).
+JOB_FACTS_MIGRATED_KEY = "job_facts_migrated"
+JOB_FACTS_VERSION = "1"
+
+
+def migrate_job_facts(db, batch: int = 500) -> int:
+    """On start, when the stored jobs were read by older readers (or never): the facts their link
+    and text state (requisition number, pay, clearance, benefits; job_facts.derived_values).
+
+    Fills empty fact columns only, through plain UPDATEs of those columns, so nothing else on the
+    row changes and no listener runs. Safe to repeat: a stopped run starts over and finds the
+    filled columns filled. Returns the jobs changed."""
+    from backend.accounts.settings import get_install_setting, put_setting
+    from backend.models.db import Job
+    from backend.scraper._shared.job_facts import derived_values
+    from sqlalchemy import bindparam, update
+    if get_install_setting(db, JOB_FACTS_MIGRATED_KEY) == JOB_FACTS_VERSION:
+        return 0
+    cols = (Job.id, Job.description, Job.posting_key, Job.loc_country, Job.salary_min, Job.salary_max,
+            Job.salary_source, Job.pay_min, Job.pay_max, Job.requisition_id, Job.clearance, Job.benefits_evidence)
+    # one UPDATE statement per set of columns, sent as a batch
+    table, changed, unread, last = Job.__table__, 0, 0, None
+    while True:
+        q = db.query(*cols)
+        if last is not None:
+            q = q.filter(Job.id > last)
+        rows = q.order_by(Job.id).limit(batch).all()
+        if not rows:
+            break
+        updates: dict = {}
+        for row in rows:
+            try:
+                values = derived_values(row, row.description)
+            except Exception:  # one odd text must not stop the start
+                unread += 1
+                continue
+            if values:
+                updates.setdefault(tuple(sorted(values)), []).append({"b_id": row.id, **values})
+        for names, params in updates.items():
+            db.execute(update(table).where(table.c.id == bindparam("b_id"))
+                       .values({n: bindparam(n) for n in names}), params)
+            changed += len(params)
+        db.commit()
+        last = rows[-1].id
+    put_setting(db, JOB_FACTS_MIGRATED_KEY, JOB_FACTS_VERSION)
+    db.commit()
+    if changed or unread:
+        logger.info("Read the facts of %d stored jobs from their links and texts (%d could not be read)", changed, unread)
+    return changed
+
+
 SEED_SEARCHES = [
     {
         "name": "Extension LI",
@@ -2086,6 +2140,7 @@ def run_seeds():
             migrate_posting_keys(db)
             migrate_apply_targets(db)
             migrate_job_sightings(db)
+            migrate_job_facts(db)
             migrate_cv_terminology(db)
             migrate_h1b_to_visa_cache(db)
     finally:

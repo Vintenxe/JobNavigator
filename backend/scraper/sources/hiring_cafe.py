@@ -26,7 +26,7 @@ from backend.analyzer.work_arrangement import HYBRID, ONSITE, REMOTE
 from backend.scraper._shared.html_text import html_to_text
 from backend.models.db import Search
 from backend.scraper._shared import job_boards
-from backend.scraper._shared.job_boards import Board, BoardError, annual_usd, employer_apply, make_row
+from backend.scraper._shared.job_boards import Board, BoardError, annual_usd, employer_apply, make_row, pay_facts
 
 _SITE = "https://hiring.cafe"
 SITE_HOSTS = ("hiring.cafe", "hiringcafe.com")
@@ -92,11 +92,17 @@ def parse_hit(hit: dict):
     lo, hi = annual_usd(data.get("yearly_min_compensation"), data.get("yearly_max_compensation"),
                         "YEARLY", data.get("listed_compensation_currency"))
     summary = _text(data.get("requirements_summary"))
+    facts = {"employment_type": data.get("commitment"),
+             "posted_at": None}     # the publish date is hiring.cafe's estimate, not the posting's
+    if _text(data.get("listed_compensation_frequency")).lower() in ("", "yearly", "annual"):
+        # else the yearly figure is hiring.cafe's conversion; the text keeps the stated one
+        facts.update(pay_facts(data.get("yearly_min_compensation"), data.get("yearly_max_compensation"),
+                               "YEARLY", data.get("listed_compensation_currency")))
     return make_row(title=title, company=company, url=link, apply_url=link, location=location,
                     arrangement=arrangement, salary_min=lo, salary_max=hi,
                     posted=data.get("estimated_publish_date") or None,
                     description=summary, ref=str(hit.get("id") or "") or None,
-                    industry=_text(data.get("company_sector_and_industry")))
+                    industry=_text(data.get("company_sector_and_industry")), facts=facts)
 
 
 def excluded_industries(url) -> set:

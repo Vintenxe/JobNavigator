@@ -97,12 +97,78 @@ def linkedin_import_progress():
     return progress
 
 
+SALARY_STATES = ("posted", "estimated", "unknown")
+SCORE_STATES = ("unscored", "scoring", "failed", "scored", "stale", "skipped")
+EMPLOYMENT_TYPES = ("fulltime", "parttime", "contract", "temporary", "internship", "perdiem")
+_COPIES = ("ignored", "duplicate")      # where a copy the feed hides sits (posting_links.py)
+
+
+def _picked(raw, allowed, name) -> list:
+    """The values of a comma list, each one of `allowed`; anything else is a 422."""
+    vals = list(dict.fromkeys(v.strip().lower() for v in (raw or "").split(",") if v.strip()))
+    bad = [v for v in vals if v not in allowed]
+    if bad:
+        raise HTTPException(status_code=422, detail=f"{name}: unknown {bad}; use {', '.join(allowed)}")
+    return vals
+
+
+def _posted_within(raw) -> tuple:
+    """(days or None, include the unknown): "7", "7,unknown" or "unknown"."""
+    vals = [v.strip().lower() for v in (raw or "").split(",") if v.strip()]
+    days = [v for v in vals if v != "unknown"]
+    if len(days) > 1 or any(not (d.isascii() and d.isdigit() and 0 < int(d) <= 3650) for d in days):
+        raise HTTPException(status_code=422, detail="posted_within: a number of days, unknown, or both (7,unknown)")
+    return (int(days[0]) if days else None), "unknown" in vals
+
+
+def _matched_searches(raw) -> tuple:
+    """(search ids, include the jobs no search found)."""
+    vals = [v.strip() for v in (raw or "").split(",") if v.strip()]
+    return [uuid_filter(v, "matched_search") for v in vals if v.lower() != "none"], any(v.lower() == "none" for v in vals)
+
+
+def _more_filters(
+    max_score: Optional[int] = None,
+    # where the application goes (link_kinds.apply_target, stored on the job): a comma list of
+    # systems (`greenhouse,lever`; `none` = not known), and whether it usually needs an account
+    apply_ats: Optional[str] = None,
+    needs_account: Optional[bool] = None,
+    # posted = the posting or its source states pay; estimated = the H-1B filings' median; unknown
+    salary_state: Optional[str] = None,
+    # with min_salary / max_salary: keep the jobs whose yearly US pay is not known
+    include_unknown_salary: bool = False,
+    # comma list of EMPLOYMENT_TYPES and `unknown`
+    employment_type: Optional[str] = None,
+    # comma list of posting_facts.CLEARANCE_LEVELS, `any` (asks for one) and `unknown` (names none)
+    clearance: Optional[str] = None,
+    # days since the posting date; `7,unknown` keeps the jobs without one
+    posted_within: Optional[str] = None,
+    # comma list of SCORE_STATES; `scored` holds the stale ones too
+    score_state: Optional[str] = None,
+    # comma list of search ids that found the job (job_sightings); `none` = no search did
+    matched_search: Optional[str] = None,
+    # true = only jobs that may repeat another one in the feed; false = without them
+    possible_copy: Optional[bool] = None,
+) -> dict:
+    """The filters every job list and filter menu shares beside the ones each names itself."""
+    from backend.analyzer.posting_facts import CLEARANCE_LEVELS
+    _picked(salary_state, SALARY_STATES, "salary_state")
+    _picked(employment_type, EMPLOYMENT_TYPES + ("unknown",), "employment_type")
+    _picked(clearance, CLEARANCE_LEVELS + ("any", "unknown"), "clearance")
+    _picked(score_state, SCORE_STATES, "score_state")
+    _posted_within(posted_within)
+    _matched_searches(matched_search)
+    return {"max_score": max_score, "apply_ats": apply_ats, "needs_account": needs_account,
+            "salary_state": salary_state, "include_unknown_salary": include_unknown_salary,
+            "employment_type": employment_type, "clearance": clearance, "posted_within": posted_within,
+            "score_state": score_state, "matched_search": matched_search, "possible_copy": possible_copy}
+
+
 @router.get("")
 def list_jobs(
     status: Optional[str] = None,
     company: Optional[str] = None,
     min_score: Optional[int] = None,
-    max_score: Optional[int] = None,
     search_id: Optional[str] = None,
     h1b_verdict: Optional[str] = None,
     remote: Optional[bool] = None,
@@ -110,10 +176,6 @@ def list_jobs(
     arrangement: Optional[str] = None,
     link_kind: Optional[str] = None,
     open_state: Optional[str] = None,
-    # where the application goes (link_kinds.apply_target, stored on the job): a comma list of
-    # systems (`greenhouse,lever`; `none` = not known), and whether it usually needs an account
-    apply_ats: Optional[str] = None,
-    needs_account: Optional[bool] = None,
     source: Optional[str] = None,
     saved: Optional[bool] = None,
     title_search: Optional[str] = None,
@@ -130,65 +192,24 @@ def list_jobs(
     # fields=id,title,... keeps only those keys of each row, for a client that reads many
     # rows and needs a few values (a full row is about 1.2 KB even with brief=1).
     fields: Optional[str] = None,
+    more: dict = Depends(_more_filters),
     db: Session = Depends(get_db),
 ):
-    search_id = uuid_filter(search_id, "search_id")
     q = db.query(Job)
 
-    if status:
-        vals = [s.strip() for s in status.split(",") if s.strip()]
-        q = q.filter(Job.status.in_(vals)) if len(vals) > 1 else q.filter(Job.status == vals[0])
-    if company:
-        company = _expand_company_filter(db, company)
-        vals = [c.strip() for c in company.split(",") if c.strip()]
-        q = q.filter(func.lower(Job.company).in_([v.lower() for v in vals]))
-    if min_score is not None:
-        q = q.filter(Job.best_cv_score >= float(min_score))
-    if max_score is not None:
-        q = q.filter(Job.best_cv_score <= float(max_score))
-    if search_id:
-        q = q.filter(Job.search_id == search_id)
-    if h1b_verdict:
-        vals = [v.strip() for v in h1b_verdict.split(",") if v.strip()]
-        q = q.filter(Job.h1b_verdict.in_(vals)) if len(vals) > 1 else q.filter(Job.h1b_verdict == vals[0])
-    if remote is not None:
-        q = q.filter(Job.remote == remote)
-    if source:
-        vals = [s.strip() for s in source.split(",") if s.strip()]
-        q = q.filter(Job.source.in_(vals)) if len(vals) > 1 else q.filter(Job.source == vals[0])
-    if saved is not None:
-        q = q.filter(Job.saved == saved)
-    if title_search:
-        q = q.filter(Job.title.ilike(f"%{title_search}%"))
-    if min_salary is not None:
-        q = q.filter(Job.salary_max >= min_salary)
-    if max_salary is not None:
-        q = q.filter(Job.salary_min <= max_salary)
-    clause = _location_clause(location)
-    if clause is not None:
-        q = q.filter(clause)
-    clause = _arrangement_clause(arrangement)
-    if clause is not None:
-        q = q.filter(clause)
-    clause = _link_kind_clause(link_kind)
-    if clause is not None:
-        q = q.filter(clause)
-    clause = _open_state_clause(open_state)
-    if clause is not None:
-        q = q.filter(clause)
-    if apply_ats:
-        vals = {v.strip() for v in apply_ats.split(",") if v.strip()}
-        named = Job.apply_ats.in_(vals - {"none"})
-        q = q.filter(or_(named, Job.apply_ats.is_(None)) if "none" in vals else named)
-    if needs_account is not None:
-        q = q.filter(Job.needs_account.is_(needs_account))
+    q = _apply_common_filters(
+        q, status=status, company=_expand_company_filter(db, company), source=source,
+        h1b_verdict=h1b_verdict, min_score=min_score, saved=saved, title_search=title_search,
+        remote=remote, min_salary=min_salary, max_salary=max_salary, search_id=search_id,
+        location=location, arrangement=arrangement, link_kind=link_kind, open_state=open_state,
+        **more)
 
     total = q.count()
 
     if sort_by == "score":
         q = q.order_by(desc(Job.best_cv_score).nullslast(), Job.id)
     elif sort_by == "salary":
-        q = q.order_by(desc(Job.salary_max).nullslast(), Job.id)
+        q = q.order_by(desc(func.coalesce(Job.salary_max, Job.salary_min)).nullslast(), Job.id)
     elif sort_by == "company":
         q = q.order_by(asc(Job.company), Job.id)
     else:  # "date" (default)
@@ -225,6 +246,7 @@ def list_jobs(
     also_on = _also_on(db, job_ids)
     skipped = _skipped_roles(db, jobs)
     origins = _copy_origins(db, jobs)
+    facts = _feed_facts(db, jobs)
     rows = [
         _job_to_dict(
             j,
@@ -235,6 +257,7 @@ def list_jobs(
             also_on=also_on.get(j.id, []),
             same_role_skipped=skipped.get(j.id),
             copy_of=origins.get(j.id),
+            facts=facts[j.id],
         )
         for j in jobs
     ]
@@ -242,6 +265,8 @@ def list_jobs(
         for r in rows:
             for k in _BRIEF_DROPPED:
                 r.pop(k, None)
+            if r["clearance"]:
+                r["clearance"] = {"level": r["clearance"]["level"]}
     keep = {f.strip() for f in (fields or "").split(",") if f.strip()}
     if keep:
         unknown = keep - set(rows[0]) if rows else set()
@@ -251,8 +276,8 @@ def list_jobs(
     return {"total": total, "jobs": rows}
 
 
-# The long text fields a `brief=1` listing leaves out.
-_BRIEF_DROPPED = ("description", "scoring_report", "h1b_jd_snippet")
+# The long fields a `brief=1` listing leaves out; `matched_by_count` stays.
+_BRIEF_DROPPED = ("description", "scoring_report", "h1b_jd_snippet", "benefits_evidence", "matched_by")
 
 
 def _expand_company_filter(db, company):
@@ -351,10 +376,163 @@ def _link_kind_clause(link_kind):
     return Job.link_kind.in_(vals) if vals else None
 
 
+def _seen_by():
+    """(job_id, search_id) for every search that found a job, itself or through a copy the feed
+    hides under it: the subquery behind `matched_search`, `search_id` and the Search menu."""
+    from sqlalchemy import select, union_all
+    from sqlalchemy.orm import aliased
+    from backend.models.db import JobSighting
+    copy = aliased(Job)
+    own = select(JobSighting.job_id.label("job_id"), JobSighting.search_id.label("search_id")).where(
+        JobSighting.search_id.isnot(None))
+    hidden = (select(copy.duplicate_of, JobSighting.search_id).join(copy, copy.id == JobSighting.job_id)
+              .where(JobSighting.search_id.isnot(None), copy.duplicate_of.isnot(None), copy.status.in_(_COPIES)))
+    return union_all(own, hidden).subquery()
+
+
+def _found_by(search_ids):
+    """Jobs one of these searches found; every search when None."""
+    from sqlalchemy import select
+    seen = _seen_by()
+    ids = select(seen.c.job_id)
+    return Job.id.in_(ids if search_ids is None else ids.where(seen.c.search_id.in_(search_ids)))
+
+
+def _salary_state_case():
+    """posted | estimated | unknown as SQL; `_salary_state` is the same rule for one job."""
+    from sqlalchemy import and_, case
+    from backend.scraper._shared.job_facts import POSTED_SALARY_SOURCES
+    has_yearly = or_(Job.salary_min.isnot(None), Job.salary_max.isnot(None))
+    return case(
+        (or_(Job.pay_min.isnot(None), Job.pay_max.isnot(None),
+             and_(has_yearly, Job.salary_source.in_(POSTED_SALARY_SOURCES))), "posted"),
+        (and_(has_yearly, Job.salary_source == "lca_estimate"), "estimated"),
+        else_="unknown")
+
+
+def _salary_state(j) -> str:
+    from backend.scraper._shared.job_facts import POSTED_SALARY_SOURCES
+    yearly = j.salary_min is not None or j.salary_max is not None
+    if j.pay_min is not None or j.pay_max is not None or (yearly and j.salary_source in POSTED_SALARY_SOURCES):
+        return "posted"
+    return "estimated" if yearly and j.salary_source == "lca_estimate" else "unknown"
+
+
+# Runs that score the job they name; a sweep names none and holds its jobs in claimed_jobs().
+_SCORING_RUNS = ("analyze_job", "score_resume")
+
+
+def _being_scored() -> tuple:
+    """(job ids a run is scoring now, job ids a sweep has picked and may still be working on)."""
+    import backend.job_monitor as _mon
+    from backend.analyzer.cv_scorer import claimed_jobs
+    running = {r.target_job_id for r in _mon.visible_running()
+               if r.target_job_id is not None and r.job_type in _SCORING_RUNS}
+    return running, claimed_jobs()
+
+
+def _score_state_case():
+    """The score state as SQL, all but `stale`, which only a comparison of the texts can tell."""
+    from sqlalchemy import Text, case, cast
+    running, claimed = _being_scored()
+    whens = []
+    if running:
+        whens.append((Job.id.in_(running), "scoring"))
+    whens += [(Job.score_error.isnot(None), "failed"),
+              (Job.best_cv_score.isnot(None), "scored"),
+              (cast(Job.cv_scores, Text).like('%"\\_skipped"%', escape="\\"), "skipped")]
+    if claimed:
+        whens.append((Job.id.in_(claimed), "scoring"))
+    return case(*whens, else_="unscored")
+
+
+def _stale_reasons(db, jobs) -> dict:
+    """{job id: {score key: [reasons]}} for the scores whose résumé, posting or rubric changed
+    since; empty when that cannot be told."""
+    jobs = [j for j in jobs if j.score_meta]
+    if not jobs:
+        return {}
+    try:
+        from backend.analyzer.score_meta import stale_reasons_for
+    except ImportError:
+        return {}
+    return stale_reasons_for(db, jobs) or {}
+
+
+def _is_stale(j, reasons) -> bool:
+    """Whether the score the feed shows (the best résumé's) is out of date."""
+    if not reasons:
+        return False
+    return bool(reasons.get(j.best_cv)) if j.best_cv in (j.score_meta or {}) else any(reasons.values())
+
+
+def _stale_ids(q) -> list:
+    """The ids among `q`'s jobs whose score is stale: read in chunks, scored jobs only."""
+    db = q.session
+    ids = [i for (i,) in q.with_entities(Job.id).filter(Job.score_meta.isnot(None), Job.best_cv_score.isnot(None)).all()]
+    out = []
+    for i in range(0, len(ids), 200):
+        jobs = db.query(Job).filter(Job.id.in_(ids[i:i + 200])).all()
+        reasons = _stale_reasons(db, jobs)
+        out += [j.id for j in jobs if _is_stale(j, reasons.get(j.id))]
+    return out
+
+
+def _score_state_clause(q, raw, stale_ids=None):
+    """The jobs of `q` in one of the states. `stale` is worked out over q's own filters, so this
+    filter goes last; `stale_ids` when the caller has them already."""
+    picked = _picked(raw, SCORE_STATES, "score_state")
+    plain = [v for v in picked if v != "stale"]
+    clauses = [_score_state_case().in_(plain)] if plain else []
+    if "stale" in picked and "scored" not in picked:
+        ids = _stale_ids(q) if stale_ids is None else stale_ids
+        clauses.append(Job.id.in_(ids) & (_score_state_case() == "scored"))
+    return or_(*clauses)
+
+
+def _employment_clause(value):
+    if value == "unknown":
+        return Job.employment_type.is_(None)
+    return ("," + Job.employment_type + ",").like(f"%,{value},%")
+
+
+def _clearance_clause(value):
+    if value == "unknown":
+        return Job.clearance.is_(None)
+    if value == "any":
+        return Job.clearance.isnot(None) & (Job.clearance != "none_required")
+    return Job.clearance == value
+
+
+def _posted_clause(raw):
+    from datetime import datetime, timedelta, timezone
+    days, unknown = _posted_within(raw)
+    clauses = [Job.posted_at.is_(None)] if unknown else []
+    if days is not None:
+        clauses.append(Job.posted_at >= datetime.now(timezone.utc) - timedelta(days=days))
+    return or_(*clauses)
+
+
+def _possible_copy_clause():
+    """A job left in the feed that has the text of another one there (posting_links.py): the same
+    role again, or another opening of it. `_is_possible_copy` is the same rule for one job."""
+    from sqlalchemy import and_
+    return and_(Job.duplicate_of.isnot(None), func.coalesce(Job.status, "new").notin_(_COPIES),
+                func.coalesce(Job.copy_kind, "") != "link")
+
+
+def _is_possible_copy(j) -> bool:
+    return bool(j.duplicate_of) and (j.status or "new") not in _COPIES and j.copy_kind != "link"
+
+
 def _apply_common_filters(q, status=None, company=None, source=None, h1b_verdict=None,
                           min_score=None, saved=None, title_search=None, remote=None,
                           min_salary=None, max_salary=None, search_id=None,
-                          location=None, arrangement=None, link_kind=None, open_state=None):
+                          location=None, arrangement=None, link_kind=None, open_state=None,
+                          max_score=None, apply_ats=None, needs_account=None, salary_state=None,
+                          include_unknown_salary=False, employment_type=None, clearance=None,
+                          posted_within=None, score_state=None, matched_search=None, possible_copy=None,
+                          stale_ids=None):
     """Apply shared filter logic for job list and filter-list endpoints."""
     clause = _link_kind_clause(link_kind)
     if clause is not None:
@@ -383,18 +561,46 @@ def _apply_common_filters(q, status=None, company=None, source=None, h1b_verdict
         q = q.filter(Job.title.ilike(f"%{title_search}%"))
     if remote is not None:
         q = q.filter(Job.remote == remote)
-    if min_salary is not None:
-        q = q.filter(Job.salary_max >= min_salary)
-    if max_salary is not None:
-        q = q.filter(Job.salary_min <= max_salary)
+    # A posting may state one end only ("from $120,000"): that end is then both. A job without a
+    # yearly US figure (none, hourly, another currency) is left out unless it is asked to stay.
+    low, high = func.coalesce(Job.salary_min, Job.salary_max), func.coalesce(Job.salary_max, Job.salary_min)
+    fits = [c for c in (high >= min_salary if min_salary is not None else None,
+                        low <= max_salary if max_salary is not None else None) if c is not None]
+    for clause in fits:
+        q = q.filter(or_(clause, low.is_(None)) if include_unknown_salary else clause)
     if search_id:
-        q = q.filter(Job.search_id == uuid_filter(search_id, "search_id"))
+        sid = uuid_filter(search_id, "search_id")
+        q = q.filter(or_(Job.search_id == sid, _found_by([sid])))
     clause = _location_clause(location)
     if clause is not None:
         q = q.filter(clause)
     clause = _arrangement_clause(arrangement)
     if clause is not None:
         q = q.filter(clause)
+    if max_score is not None:
+        q = q.filter(Job.best_cv_score <= float(max_score))
+    if apply_ats:
+        vals = {v.strip() for v in apply_ats.split(",") if v.strip()}
+        named = Job.apply_ats.in_(vals - {"none"})
+        q = q.filter(or_(named, Job.apply_ats.is_(None)) if "none" in vals else named)
+    if needs_account is not None:
+        q = q.filter(Job.needs_account.is_(needs_account))
+    if salary_state:
+        q = q.filter(_salary_state_case().in_(_picked(salary_state, SALARY_STATES, "salary_state")))
+    if employment_type:
+        q = q.filter(or_(*(_employment_clause(v.strip().lower()) for v in employment_type.split(",") if v.strip())))
+    if clearance:
+        q = q.filter(or_(*(_clearance_clause(v.strip().lower()) for v in clearance.split(",") if v.strip())))
+    if posted_within:
+        q = q.filter(_posted_clause(posted_within))
+    if matched_search:
+        ids, none = _matched_searches(matched_search)
+        clauses = ([_found_by(ids)] if ids else []) + ([~_found_by(None)] if none else [])
+        q = q.filter(or_(*clauses))
+    if possible_copy is not None:
+        q = q.filter(_possible_copy_clause() if possible_copy else ~_possible_copy_clause())
+    if score_state:
+        q = q.filter(_score_state_clause(q, score_state, stale_ids))
     return q
 
 
@@ -440,6 +646,7 @@ def list_job_companies(
     max_salary: Optional[int] = None,
     search_id: Optional[str] = None,
     counts: Optional[bool] = None,
+    more: dict = Depends(_more_filters),
     db: Session = Depends(get_db),
 ):
     """Return distinct canonical company names from jobs matching current filters, sorted, with aliases collapsed to their parent (e.g. 'Audible' -> 'Amazon'); with ?counts=1, returns [{name, count}] sorted by open-role count."""
@@ -450,7 +657,7 @@ def list_job_companies(
         cq = _apply_common_filters(cq, status=status, source=source, h1b_verdict=h1b_verdict,
                                    min_score=min_score, saved=saved, title_search=title_search,
                                    remote=remote, location=location, arrangement=arrangement, link_kind=link_kind, open_state=open_state, min_salary=min_salary, max_salary=max_salary,
-                                   search_id=search_id).group_by(Job.company)
+                                   search_id=search_id, **more).group_by(Job.company)
         lookup = build_company_lookup(db)
         agg = {}
         for name, cnt in cq.all():
@@ -462,7 +669,7 @@ def list_job_companies(
     q = _apply_common_filters(q, status=status, source=source, h1b_verdict=h1b_verdict,
                               min_score=min_score, saved=saved, title_search=title_search,
                               remote=remote, location=location, arrangement=arrangement, link_kind=link_kind, open_state=open_state, min_salary=min_salary, max_salary=max_salary,
-                              search_id=search_id)
+                              search_id=search_id, **more)
     raw_names = [r[0] for r in q.all()]
     lookup = build_company_lookup(db)
     canonical = set()
@@ -489,6 +696,7 @@ def list_job_sources(
     min_salary: Optional[int] = None,
     max_salary: Optional[int] = None,
     search_id: Optional[str] = None,
+    more: dict = Depends(_more_filters),
     db: Session = Depends(get_db),
 ):
     """Return distinct source values from jobs matching current filters, sorted."""
@@ -498,7 +706,7 @@ def list_job_sources(
     q = _apply_common_filters(q, status=status, company=company, h1b_verdict=h1b_verdict,
                               min_score=min_score, saved=saved, title_search=title_search,
                               remote=remote, location=location, arrangement=arrangement, link_kind=link_kind, open_state=open_state, min_salary=min_salary, max_salary=max_salary,
-                              search_id=search_id)
+                              search_id=search_id, **more)
     if counts:
         return [{"name": r[0], "count": r[1]} for r in q.group_by(Job.source).order_by(Job.source).all()]
     rows = q.order_by(Job.source).all()
@@ -522,6 +730,7 @@ def list_job_verdicts(
     min_salary: Optional[int] = None,
     max_salary: Optional[int] = None,
     search_id: Optional[str] = None,
+    more: dict = Depends(_more_filters),
     db: Session = Depends(get_db),
 ):
     """Return distinct h1b_verdict values from jobs matching current filters."""
@@ -531,7 +740,7 @@ def list_job_verdicts(
     q = _apply_common_filters(q, status=status, company=company, source=source,
                               min_score=min_score, saved=saved, title_search=title_search,
                               remote=remote, location=location, arrangement=arrangement, link_kind=link_kind, open_state=open_state, min_salary=min_salary, max_salary=max_salary,
-                              search_id=search_id)
+                              search_id=search_id, **more)
     if counts:
         return [{"name": r[0], "count": r[1]} for r in q.group_by(Job.h1b_verdict).order_by(Job.h1b_verdict).all()]
     rows = q.order_by(Job.h1b_verdict).all()
@@ -541,6 +750,8 @@ def list_job_verdicts(
 # The Score menu's preset thresholds; `score_bands` answers "how many would each
 # of these leave?" over everything the other filters already narrowed to.
 _SCORE_BANDS = (70, 80, 90)
+# The posting ages the feed's Posted menu offers, in days.
+_POSTED_BANDS = ("1", "3", "7", "14", "30", "unknown")
 # The fixed order the feed's H-1B menu lists verdicts in.
 _VERDICT_ORDER = {"likely": 0, "possible": 1, "unlikely": 2, "unknown": 3}
 
@@ -562,6 +773,7 @@ def job_facets(
     min_salary: Optional[int] = None,
     max_salary: Optional[int] = None,
     search_id: Optional[str] = None,
+    more: dict = Depends(_more_filters),
     db: Session = Depends(get_db),
 ):
     """Every filter menu's options and counts in one answer, so the feed's menus
@@ -577,17 +789,22 @@ def job_facets(
     currently selected but no longer matches is still listed, with count 0, so the
     menu can show it as picked instead of dropping it silently.
 
-    Returns {companies, sources, h1b_verdicts, statuses, locations, score_bands},
-    each a list of {name, count}; `score_bands` names the threshold ("70") and
+    Returns {companies, sources, h1b_verdicts, statuses, locations, score_bands,
+    salary_states, employment_types, clearances, posted_bands, score_states, searches,
+    possible_copies, …}, each a list of {name, count}; `score_bands` names the threshold ("70") and
     counts the jobs at or above it with the score filter itself lifted.
     `locations` carries a `key` for the filter and a `level` (0 country, 1 region,
     2 city) for the menu's indentation, and a country's count includes every job
     under it.
     """
+    from backend.analyzer.posting_facts import CLEARANCE_LEVELS
     expanded = _expand_company_filter(db, company)
     base = dict(status=status, company=expanded, source=source, h1b_verdict=h1b_verdict,
                 min_score=min_score, saved=saved, title_search=title_search, remote=remote, location=location, arrangement=arrangement, link_kind=link_kind, open_state=open_state,
-                min_salary=min_salary, max_salary=max_salary, search_id=search_id)
+                min_salary=min_salary, max_salary=max_salary, search_id=search_id, **more)
+    if "stale" in (more["score_state"] or ""):
+        # one reading for all the menus below
+        base["stale_ids"] = _stale_ids(db.query(Job))
 
     def _counts(col, drop):
         """(value, count) rows for one column with that column's own filter lifted."""
@@ -605,12 +822,43 @@ def job_facets(
         total = int(_apply_common_filters(db.query(func.count(Job.id)), **kw).scalar() or 0)
         return [{"name": "open", "count": total - closed}, {"name": "closed", "count": closed}]
 
+    def _lifted(entity, drop):
+        """A query over the jobs the other filters leave, with `drop`'s own filter lifted."""
+        kw = dict(base)
+        kw[drop] = None
+        return _apply_common_filters(db.query(*entity), **kw)
+
+    def _case_counts(case_, drop, names):
+        found = dict(_lifted((case_, func.count(Job.id)), drop).group_by(case_).all())
+        return [{"name": n, "count": int(found.get(n, 0))} for n in names]
+
+    def _sums(drop, clauses: dict):
+        """One count per clause in one query: {name: jobs it would leave}."""
+        from sqlalchemy import case
+        row = _lifted([func.sum(case((c, 1), else_=0)) for c in clauses.values()], drop).one()
+        return [{"name": n, "count": int(v or 0)} for n, v in zip(clauses, row)]
+
+    def _search_counts():
+        """The searches that found the jobs, by id and name; "none" for the jobs no search did."""
+        from backend.models.db import Search
+        seen = _seen_by()
+        rows = (_lifted((seen.c.search_id, func.count(func.distinct(Job.id))), "matched_search")
+                .join(seen, seen.c.job_id == Job.id).group_by(seen.c.search_id).all())
+        names = dict(db.query(Search.id, Search.name).all())
+        count = {sid: int(n) for sid, n in rows if sid in names}
+        picked, _none = _matched_searches(more.get("matched_search"))
+        count.update({sid: 0 for sid in picked if sid in names and sid not in count})
+        out = [{"id": str(sid), "name": names[sid], "count": n}
+               for sid, n in sorted(count.items(), key=lambda kv: (-kv[1], (names[kv[0]] or "").lower()))]
+        nobody = _lifted((func.count(Job.id),), "matched_search").filter(~_found_by(None)).scalar()
+        return out + [{"id": "none", "name": "none", "count": int(nobody or 0)}]
+
     def _pad(rows, selected):
         """Keep a selected-but-now-empty value in the menu, at 0."""
         have = {name for name, _ in rows}
         return rows + [(v, 0) for v in selected if v not in have]
 
-    def _picked(raw):
+    def _selected(raw):
         return [v.strip() for v in (raw or "").split(",") if v.strip()]
 
     # companies — aliases collapse onto their parent, as in /jobs/companies/list
@@ -623,7 +871,7 @@ def job_facets(
         agg[cname] = agg.get(cname, 0) + cnt
     # the selection is checked against the names the UI shows (canonical), not the
     # alias-expanded list the query ran with
-    for picked in _picked(company):
+    for picked in _selected(company):
         co = lookup.get(picked.lower())
         cname = co.name if co else picked
         agg.setdefault(cname, 0)
@@ -631,13 +879,13 @@ def job_facets(
                  for n, c in sorted(agg.items(), key=lambda x: (-x[1], x[0].lower()))]
 
     sources = [{"name": n, "count": c}
-               for n, c in sorted(_pad(_counts(Job.source, "source"), _picked(source)),
+               for n, c in sorted(_pad(_counts(Job.source, "source"), _selected(source)),
                                   key=lambda x: x[0])]
     verdicts = [{"name": n, "count": c}
-                for n, c in sorted(_pad(_counts(Job.h1b_verdict, "h1b_verdict"), _picked(h1b_verdict)),
+                for n, c in sorted(_pad(_counts(Job.h1b_verdict, "h1b_verdict"), _selected(h1b_verdict)),
                                    key=lambda x: (_VERDICT_ORDER.get(x[0], 99), x[0]))]
     statuses = [{"name": n, "count": c}
-                for n, c in sorted(_pad(_counts(Job.status, "status"), _picked(status)),
+                for n, c in sorted(_pad(_counts(Job.status, "status"), _selected(status)),
                                    key=lambda x: x[0])]
 
     # locations — one row per resolved place, rolled up so a country carries the
@@ -674,7 +922,7 @@ def job_facets(
     with_region = {(c, city) for c, r, city in candidates if r and city}
     candidates = {(c, r, city) for c, r, city in candidates
                   if r or not city or (c, city) not in with_region}
-    candidates.update(split_key(k) for k in _picked(location))
+    candidates.update(split_key(k) for k in _selected(location))
 
     def _covers(key, row):
         kc, kr, kcity = key
@@ -754,17 +1002,55 @@ def job_facets(
         "locations": locations,
         "arrangements": arrangements,
         "score_bands": score_bands,
+        "salary_states": _case_counts(_salary_state_case(), "salary_state", SALARY_STATES),
+        "employment_types": _sums("employment_type", {v: _employment_clause(v) for v in EMPLOYMENT_TYPES + ("unknown",)}),
+        # `any` is the sum of the levels but none_required
+        "clearances": _sums("clearance", {v: _clearance_clause(v) for v in CLEARANCE_LEVELS + ("any", "unknown")}),
+        "posted_bands": _sums("posted_within", {v: _posted_clause(v) for v in _POSTED_BANDS}),
+        # Without `stale`: telling it apart reads every scored job, too much for a menu.
+        "score_states": _case_counts(_score_state_case(), "score_state", [v for v in SCORE_STATES if v != "stale"]),
+        "searches": _search_counts(),
+        "possible_copies": _sums("possible_copy", {"true": _possible_copy_clause()}),
         "open_states": _open_state_counts(),
         "link_kinds": [{"name": n, "count": c}
-                       for n, c in _pad(_counts(Job.link_kind, "link_kind"), _picked(link_kind))],
+                       for n, c in _pad(_counts(Job.link_kind, "link_kind"), _selected(link_kind))],
     }
 
 
+def _another_posting(url: str | None, row) -> bool:
+    """True when the link proves it is not the posting `row` is: another requisition number, or
+    another id in a job system `row` has an id in. A company posts one title under many
+    requisitions, so company + title alone says nothing then. A link that proves nothing (another
+    site, an unknown system) is False."""
+    from types import SimpleNamespace
+    from backend.scraper._shared.posting_links import distinct_requisitions, keys_of
+    from backend.scraper._shared.postings import posting_key, requisition_of_key
+    key = posting_key(url) if url else None
+    if not key:
+        return False
+    known = {k for k in [row.posting_key] + keys_of(row) if k}
+    if key in known:
+        return False
+    if requisition_of_key(key) and (row.requisition_id or any(map(requisition_of_key, known))):
+        return distinct_requisitions(SimpleNamespace(url=url, apply_url=None, posting_key=key), row)
+    return key.split(":")[0] in {k.split(":")[0] for k in known}
+
+
+def _posting_kept(db, row):
+    """The job a stored row stands for: the one it repeats, or itself when it is no copy or is an
+    opening of its own, in the feed under another requisition number."""
+    from backend.scraper._shared.posting_links import distinct_requisitions
+    original = db.query(Job).filter(Job.id == row.duplicate_of).first() if row.duplicate_of else None
+    if original is None or ((row.status or "new") not in _COPIES and distinct_requisitions(row, original)):
+        return row
+    return original
+
+
 def _known_posting(db, external_id: str, content_hash: str, url: str | None = None):
-    """The stored row a saved posting already is: the same URL (external_id), the same
-    company + title reached by another URL (content_hash), or the same posting under another
-    spelling of its link (posting_key, scraper/_shared/postings.py). A duplicate answers with
-    the posting it repeats.
+    """The stored row a saved posting already is: the same URL (external_id), the same posting
+    under another spelling of its link (posting_key, scraper/_shared/postings.py), or the same
+    company + title reached by another URL (content_hash) unless the link names another posting
+    (`_another_posting`). A duplicate answers with the posting it repeats (`_posting_kept`).
 
     An `ignored` row matches on its URL only (R30 S-10). It is a scraper's dedup memory of a
     job one search's filters dropped, and it must not refuse the user's own save of the same
@@ -772,17 +1058,39 @@ def _known_posting(db, external_id: str, content_hash: str, url: str | None = No
     status test covers the ones stored with a hash before that."""
     from backend.scraper._shared.postings import posting_key
     not_ignored = (Job.status.is_(None)) | (Job.status != "ignored")
-    row = db.query(Job).filter(
-        (Job.external_id == external_id)
-        | ((Job.content_hash == content_hash) & not_ignored)
-    ).first()
+    row = db.query(Job).filter(Job.external_id == external_id).first()
     key = posting_key(url) if url else None
     if row is None and key:
         row = (db.query(Job).filter(Job.posting_key == key, not_ignored)
                .order_by(Job.discovered_at.asc()).first())
-    if row is not None and row.duplicate_of:
-        row = db.query(Job).filter(Job.id == row.duplicate_of).first() or row
-    return row
+    if row is None:
+        same_title = (db.query(Job).filter(Job.content_hash == content_hash, not_ignored)
+                      .order_by(Job.discovered_at.asc()).all())
+        row = next((j for j in same_title if not _another_posting(url, j)), None)
+    return _posting_kept(db, row) if row is not None else None
+
+
+def _extension_rejection(db, ext_search, title: str, company: str) -> tuple:
+    """(log line, message for the user) when the Extension search's own title and company filters
+    drop this posting, else (None, None)."""
+    import re as _re
+    from backend.models.db import get_global_title_exclude
+    if ext_search is None:
+        return None, None
+    title_lower = title.lower()
+    include_kw = ext_search.title_include_keywords or []
+    exclude_kw = list(set((ext_search.title_exclude_keywords or []) + get_global_title_exclude(db)))
+    if include_kw and not any(include_hit(kw, title_lower) for kw in include_kw):
+        return (f"title-include miss: needed any of {include_kw}",
+                "title matches none of the required keywords (" + ", ".join(include_kw) + ")")
+    matched = [kw for kw in exclude_kw if _re.search(r'\b' + _re.escape(kw) + r'\b', title, _re.IGNORECASE)]
+    if matched:
+        return (f"title-exclude hit: {', '.join(matched)}",
+                "title excluded by " + ", ".join(f"'{kw}'" for kw in matched))
+    for excl in (ext_search.company_exclude or []):
+        if excl and excl.lower() == company.lower():
+            return f"company-exclude: {excl}", f"company excluded by '{excl}'"
+    return None, None
 
 
 @router.post("/save-from-extension")
@@ -791,7 +1099,6 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
     from backend.analyzer.h1b_checker import check_job_h1b
     from backend.models.db import Search
     import uuid as _uuid
-    import re as _re
 
     # str_field answers 400 for a wrongly typed value the same way the blank
     # checks below answer 400 for an empty one (R4-T1-20).
@@ -808,7 +1115,20 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
     external_id = make_external_id(company, title, url)
     content_hash = make_content_hash(company, title)
 
-    # Two-layer dedup: external_id (URL-based) first, falling back to content_hash
+    # Link to the hardcoded "Extension" search (manual Save-to-Job-Feed flow); "Extension LI"
+    # is reserved for passive LinkedIn-collections capture so the two flows can have independent configs.
+    ext_search = db.query(Search).filter(Search.search_mode == "extension").first()
+
+    # Apply per-search title + company filters (parity with linkedin_extension); rejected jobs
+    # are still saved as 'ignored' so dedup keys stick. reject_message is user-facing, filter_reject_reason is the log line.
+    filter_reject_reason, reject_message = _extension_rejection(db, ext_search, title, company)
+
+    def sighted(ext_id):
+        from backend.scraper._shared.sightings import Seen, report_sightings
+        report_sightings(db, [Seen(ext_id, "extension", url=url, description=description,
+                                   kept=not filter_reject_reason)], ext_search)
+
+    # Dedup: external_id (URL-based) first, then the posting its link names, then content_hash
     # (company+title) for cross-source catches where the same job was saved via a different URL.
     existing = _known_posting(db, external_id, content_hash, url)
     if existing:
@@ -822,16 +1142,18 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
             apply_salary_to_job(existing, (_hd or {}).get("median_salary"))
             apply_arrangement_to_job(existing)
             apply_location_to_job(existing)
+        # A row another search's filters dropped returns to the feed here (sightings.py).
+        db.flush()
+        sighted(existing.external_id)
         db.commit()
         # The text can prove the row a copy (posting_links.link_described_jobs): answer with
         # the posting the feed keeps, as _known_posting does for a copy found by its link.
-        if existing.duplicate_of:
-            original = db.query(Job).filter(Job.id == existing.duplicate_of).first()
-            if original is not None:
-                existing = original
-                if existing.status == "skip":
-                    existing.status = "new"
-                    db.commit()
+        kept = _posting_kept(db, existing)
+        if kept is not existing:
+            existing = kept
+            if existing.status == "skip":
+                existing.status = "new"
+                db.commit()
         # `saved` is the field the extension reads — a row sitting at `ignored` never
         # reaches the feed, and re-saving it will not change that.
         out = {"id": str(existing.id), "company": existing.company, "title": existing.title,
@@ -839,36 +1161,6 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
         if existing.status == "ignored":
             out["reason"] = "already saved earlier and filtered out then — it stays out of the feed"
         return out
-
-    # Link to the hardcoded "Extension" search (manual Save-to-Job-Feed flow); "Extension LI"
-    # is reserved for passive LinkedIn-collections capture so the two flows can have independent configs.
-    ext_search = db.query(Search).filter(Search.search_mode == "extension").first()
-
-    # Apply per-search title + company filters (parity with linkedin_extension); rejected jobs
-    # are still saved as 'ignored' so dedup keys stick. reject_message is user-facing, filter_reject_reason is the log line.
-    filter_reject_reason = None
-    reject_message = None
-    if ext_search is not None:
-        from backend.models.db import get_global_title_exclude
-        title_lower = title.lower()
-        include_kw = ext_search.title_include_keywords or []
-        exclude_kw = list(set((ext_search.title_exclude_keywords or []) + get_global_title_exclude(db)))
-        if include_kw and not any(include_hit(kw, title_lower) for kw in include_kw):
-            filter_reject_reason = f"title-include miss: needed any of {include_kw}"
-            reject_message = ("title matches none of the required keywords ("
-                              + ", ".join(include_kw) + ")")
-        if not filter_reject_reason and exclude_kw:
-            matched = [kw for kw in exclude_kw if _re.search(r'\b' + _re.escape(kw) + r'\b', title, _re.IGNORECASE)]
-            if matched:
-                filter_reject_reason = f"title-exclude hit: {', '.join(matched)}"
-                reject_message = "title excluded by " + ", ".join(f"'{kw}'" for kw in matched)
-        if not filter_reject_reason:
-            company_lower = company.lower()
-            for excl in (ext_search.company_exclude or []):
-                if excl and excl.lower() == company_lower:
-                    filter_reject_reason = f"company-exclude: {excl}"
-                    reject_message = f"company excluded by '{excl}'"
-                    break
 
     job = Job(
         external_id=external_id,
@@ -897,16 +1189,28 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
     # Skip flagged jobs OR jobs that hit the search-filter set.
     if filter_reject_reason:
         logger.info(f"save-from-extension: filtered — '{title}' @ '{company}' — {filter_reject_reason}")
-        mark_ignored(job)
+        mark_ignored(job, "filter")
     elif job.h1b_jd_flag:
         _phrase = getattr(job, "_h1b_matched_phrase", None) or "?"
         logger.info(f"save-from-extension: skipping (body exclusion) — '{title}' @ '{company}' — phrase: {_phrase!r}")
-        mark_ignored(job)
+        mark_ignored(job, "body")
         reject_message = f"description matched the excluded phrase '{_phrase}'"
 
     db.add(job)
+    db.flush()
+    sighted(external_id)
     db.commit()
     db.refresh(job)
+
+    if job.status == "ignored" and job.ignored_reason == "copy" and job.duplicate_of:
+        # Its text proved it a posting the feed has under another link: answer with that one.
+        original = db.query(Job).filter(Job.id == job.duplicate_of).first()
+        if original is not None:
+            if original.status == "skip":
+                original.status = "new"
+                db.commit()
+            return {"id": str(original.id), "company": original.company, "title": original.title,
+                    "new": False, "saved": True, "status": original.status}
 
     # Auto-score chain — fire only for kept jobs and only when the extension search
     # opted in via auto_scoring_depth. Same pattern as the LinkedIn import endpoint.
@@ -1091,6 +1395,7 @@ def get_job(job_id: str, db: Session = Depends(get_db)):
         also_on=_also_on(db, [job.id]).get(job.id, []),
         same_role_skipped=_skipped_roles(db, [job]).get(job.id),
         copy_of=_copy_origins(db, [job]).get(job.id),
+        facts=_feed_facts(db, [job])[job.id],
     )
 
 
@@ -1173,7 +1478,8 @@ async def update_job(job_id: str, updates: dict, background_tasks: BackgroundTas
     tailored = db.query(Resume.id).filter(
         Resume.job_id == job.id, Resume.is_base == False  # noqa: E712
     ).order_by(Resume.updated_at.desc()).first()
-    result = _job_to_dict(job, tailored_resume_id=tailored[0] if tailored else None)
+    result = _job_to_dict(job, tailored_resume_id=tailored[0] if tailored else None,
+                          facts=_feed_facts(db, [job])[job.id])
     result["created_application_id"] = created_application_id
     result["created_company_id"] = created_company_id
     return result
@@ -1371,6 +1677,91 @@ def _copy_origins(db, jobs) -> dict:
             for j in jobs if getattr(j, "duplicate_of", None) in found}
 
 
+def _matched_by(db, job_ids) -> dict:
+    """{job id: [{source, search_id, search_name, query, first_seen_at, last_seen_at, times_seen}]}:
+    the searches and terms that found each job, first one first, in one query. What found a copy the
+    feed hides counts for the job it repeats."""
+    if not job_ids:
+        return {}
+    from backend.models.db import JobSighting, Search
+    rows = (db.query(JobSighting.source, JobSighting.search_id, Search.name, JobSighting.query,
+                     JobSighting.first_seen_at, JobSighting.last_seen_at, JobSighting.times_seen,
+                     Job.id, Job.duplicate_of, Job.status)
+            .join(Job, Job.id == JobSighting.job_id)
+            .outerjoin(Search, Search.id == JobSighting.search_id)
+            .filter(or_(Job.id.in_(job_ids), Job.duplicate_of.in_(job_ids))).all())
+    wanted, out = set(job_ids), {}
+    for source, search_id, name, query, first, last, times, job_id, original, status in rows:
+        for target in {job_id, original if status in _COPIES else None} & wanted:
+            key = (source, search_id, query)
+            entry = out.setdefault(target, {}).get(key)
+            if entry is None:
+                out[target][key] = {"source": source, "search_id": str(search_id) if search_id else None,
+                                    "search_name": name, "query": query, "first_seen_at": first,
+                                    "last_seen_at": last, "times_seen": times or 1}
+                continue
+            entry["first_seen_at"] = min(filter(None, (entry["first_seen_at"], first)), default=None)
+            entry["last_seen_at"] = max(filter(None, (entry["last_seen_at"], last)), default=None)
+            entry["times_seen"] += times or 1
+    for target, entries in out.items():
+        ordered = sorted(entries.values(), key=lambda e: (e["first_seen_at"] is None, str(e["first_seen_at"]),
+                                                          e["source"] or "", e["query"] or ""))
+        out[target] = [{**e, "first_seen_at": _iso(e["first_seen_at"]), "last_seen_at": _iso(e["last_seen_at"])}
+                       for e in ordered]
+    return out
+
+
+def _possible_copies(db, jobs) -> dict:
+    """{job id: {"id", "title", "company", "location", "requisition_id", "status"}}: the job each
+    one may repeat (`_is_possible_copy`)."""
+    want = {j.duplicate_of for j in jobs if _is_possible_copy(j)}
+    if not want:
+        return {}
+    found = {o.id: {"id": str(o.id), "title": o.title, "company": o.company, "location": o.location,
+                    "requisition_id": o.requisition_id, "status": o.status}
+             for o in db.query(Job.id, Job.title, Job.company, Job.location, Job.requisition_id, Job.status)
+             .filter(Job.id.in_(list(want))).all()}
+    return {j.id: found[j.duplicate_of] for j in jobs if _is_possible_copy(j) and j.duplicate_of in found}
+
+
+def _feed_facts(db, jobs) -> dict:
+    """{job id: what `_job_to_dict` shows that is not on the row itself}: who found it, its score
+    state, the job it may repeat. A fixed number of queries for a page of any size."""
+    matched, copies, stale = _matched_by(db, [j.id for j in jobs]), _possible_copies(db, jobs), _stale_reasons(db, jobs)
+    scoring = _being_scored()
+    return {j.id: {"matched_by": matched.get(j.id, []), "possible_copy_of": copies.get(j.id),
+                   "score_state": _score_state(j, scoring, stale.get(j.id))} for j in jobs}
+
+
+def _score_state(j, scoring, stale=None) -> str:
+    """unscored | scoring | failed | scored | stale | skipped, as `_score_state_case` has it."""
+    running, claimed = scoring
+    if j.id in running:
+        return "scoring"
+    if j.score_error is not None:
+        return "failed"      # the last attempt; scores of an earlier one are still served
+    if j.best_cv_score is not None:
+        return "stale" if _is_stale(j, stale) else "scored"
+    if isinstance(j.cv_scores, dict) and "_skipped" in j.cv_scores:
+        return "skipped"     # nothing to score: the posting has no text
+    return "scoring" if j.id in claimed else "unscored"
+
+
+def _iso(when) -> Optional[str]:
+    return when.isoformat() if when else None
+
+
+def _pay(j) -> Optional[dict]:
+    """The pay as stated, in its own currency and period; an unknown part is null. Without one, the
+    yearly US dollars a source gave; never an estimate."""
+    if j.pay_min is None and j.pay_max is None:
+        if _salary_state(j) != "posted":
+            return None
+        return {"min": j.salary_min, "max": j.salary_max, "currency": "USD", "period": "year"}
+    whole = lambda v: int(v) if v is not None and float(v).is_integer() else v  # noqa: E731
+    return {"min": whole(j.pay_min), "max": whole(j.pay_max), "currency": j.pay_currency, "period": j.pay_period}
+
+
 def _skipped_roles(db, jobs) -> dict:
     """{job id: {"id", "location"}}: the job the user skipped that is the same role as this one
     in another place (posting_links.py `same_role_as`)."""
@@ -1385,9 +1776,9 @@ def _skipped_roles(db, jobs) -> dict:
 def _job_to_dict(j: Job, tailored_resume_id=None, in_flight: list[str] | None = None,
                  in_flight_detail: list[dict] | None = None, names: dict | None = None,
                  also_on: list | None = None, same_role_skipped: dict | None = None,
-                 copy_of: dict | None = None) -> dict:
+                 copy_of: dict | None = None, facts: dict | None = None) -> dict:
     """`names` is {résumé id: name} for the account (score_keys.resume_names), loaded once by a
-    list caller; a single job loads it itself."""
+    list caller; a single job loads it itself. `facts` is the job's entry of `_feed_facts`."""
     from backend.analyzer.score_keys import display, resume_names
     if names is None:
         from sqlalchemy.orm import object_session
@@ -1398,6 +1789,7 @@ def _job_to_dict(j: Job, tailored_resume_id=None, in_flight: list[str] | None = 
                                       j.cv_score_names, names)
     numeric_scores = [v for v in scores.values() if isinstance(v, (int, float))]
     best_score = max(numeric_scores) if numeric_scores else 0
+    facts = facts or {"matched_by": [], "possible_copy_of": None, "score_state": _score_state(j, (set(), set()))}
     return {
         "id": str(j.id),
         "external_id": j.external_id,
@@ -1416,12 +1808,18 @@ def _job_to_dict(j: Job, tailored_resume_id=None, in_flight: list[str] | None = 
         "open_checked_at": j.open_checked_at.isoformat() if j.open_checked_at else None,
         # where the application goes (link_kinds.apply_target; the open check adds apply_reason)
         "apply_ats": j.apply_ats,
+        "ats": j.apply_ats,
         "needs_account": j.needs_account,
         "needs_linkedin_session": j.apply_ats in ("linkedin_easy_apply", "linkedin_offsite"),
         "link": job_link(j),   # the employer's link when there is one: what Open opens
         "same_role_skipped": same_role_skipped,
         "copy_kind": j.copy_kind,
         "copy_of": copy_of,
+        # The feed keeps both when they may be two openings (another requisition number).
+        "possible_copy_of": facts["possible_copy_of"],
+        # The searches and terms that found it; `search_id` below is only the first.
+        "matched_by": facts["matched_by"],
+        "matched_by_count": len(facts["matched_by"]),
         "source": j.source,
         "search_id": str(j.search_id) if j.search_id else None,
         "description": j.description,
@@ -1434,6 +1832,15 @@ def _job_to_dict(j: Job, tailored_resume_id=None, in_flight: list[str] | None = 
         "salary_min": j.salary_min,
         "salary_max": j.salary_max,
         "salary_source": j.salary_source,
+        # posted | estimated | unknown: an H-1B filings median ("lca_estimate") is not posted pay
+        "salary_state": _salary_state(j),
+        "pay": _pay(j),
+        "employment_types": (j.employment_type or "").split(",") if j.employment_type else [],
+        "posted_at": _iso(j.posted_at),
+        "closes_at": _iso(j.closes_at),
+        "requisition_id": j.requisition_id,
+        "clearance": {"level": j.clearance, "evidence": j.clearance_evidence} if j.clearance else None,
+        "benefits_evidence": j.benefits_evidence,
         "h1b_company_lca_count": j.h1b_company_lca_count,
         "h1b_company_approval_rate": j.h1b_company_approval_rate,
         "h1b_jd_flag": j.h1b_jd_flag,
@@ -1443,6 +1850,8 @@ def _job_to_dict(j: Job, tailored_resume_id=None, in_flight: list[str] | None = 
         "best_cv": best_cv,
         "scoring_report": _normalize_report(report, best_cv),
         "best_score": best_score,
+        "score_state": facts["score_state"],
+        "score_error": j.score_error,
         "has_cached_page": bool(j.has_cached_page),
         "page_cached_at": j.page_cached_at.isoformat() if j.page_cached_at else None,
         "seen": j.seen,
