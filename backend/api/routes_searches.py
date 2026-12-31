@@ -221,9 +221,19 @@ def _validated_location(location, country) -> str:
     return location
 
 
+def _checked_direct_url(value) -> None:
+    """422 for an address no source may fetch (not http(s), or a private host)."""
+    from backend.scraper._shared.url_safety import UnsafeURLError, check_search_url_syntax
+    try:
+        check_search_url_syntax(value if value is None or isinstance(value, str) else str(value))
+    except UnsafeURLError as e:
+        raise HTTPException(status_code=422, detail=f"Search URL: {e}")
+
+
 @router.post("")
 def create_search(data: SearchCreate, db: Session = Depends(get_db)):
     payload = data.model_dump()
+    _checked_direct_url(payload.get("direct_url"))
     mode = _writable_mode(payload.get("search_mode") or "keyword")
     payload["search_mode"] = mode.key
     payload["country"] = _validated_country(payload["country"])
@@ -279,6 +289,9 @@ def update_search(search_id: str, updates: dict, db: Session = Depends(get_db)):
         "company_exclude", "exclude_active_companies", "max_pages", "min_fit_score",
         "require_salary", "auto_scoring_depth", "run_interval_minutes",
     }
+    # Only a changed address: a row saved before this check stays editable.
+    if "direct_url" in updates and updates["direct_url"] != search.direct_url:
+        _checked_direct_url(updates["direct_url"])
     if "country" in updates:
         updates["country"] = _validated_country(updates["country"])
     current = _modes.get_mode(search.search_mode)

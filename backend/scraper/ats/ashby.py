@@ -4,12 +4,11 @@ import logging
 import re
 from urllib.parse import parse_qs, urlparse
 
-import httpx
-
 from backend.scraper._shared.browser import _USER_AGENT
 from backend.scraper._shared.filters import _validate_job
 from backend.scraper._shared.errors import raise_if_board_gone
 from backend.scraper._shared.urls import host_matches
+from backend.scraper._shared.url_safety import public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.ashby")
 
@@ -62,7 +61,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
     jobs = []
     rejected = []
 
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with public_client(timeout=30) as client:
         resp = await client.get(api_url)
         if resp.status_code != 200:
             logger.warning(f"Ashby API returned {resp.status_code} for {company_slug}")

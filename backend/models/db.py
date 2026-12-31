@@ -537,9 +537,31 @@ def sanitize_text(value):
     return _CONTROL_CHARS_RE.sub("", value)
 
 
+# What a browser reads as "name a scheme", after dropping the whitespace it drops
+# (`java\tscript:` is `javascript:` to it). `host.name:8080/x` is a host and a port, not a scheme.
+_LINK_SCHEME_RE = re.compile(r"([a-z][a-z0-9+\-]*):", re.I)
+
+
+def is_web_link(value) -> bool:
+    """False for a link with a scheme other than http(s) (`javascript:`, `file:`, `data:`…).
+    A job's link is opened by the dashboard, embedded in its preview and fetched by the server,
+    and most of them come from pages we do not control. A link without a scheme passes."""
+    if not isinstance(value, str):
+        return True
+    m = _LINK_SCHEME_RE.match(re.sub(r"[\x00-\x20\x7f]", "", value))
+    return m is None or m.group(1).lower() in ("http", "https")
+
+
 @event.listens_for(Job.url, "set", retval=True)
 def _clean_job_url(target, value, oldvalue, initiator):
-    return Job.clean_url(sanitize_text(value))
+    value = sanitize_text(value)
+    return Job.clean_url(value) if is_web_link(value) else ""
+
+
+@event.listens_for(Job.apply_url, "set", retval=True)
+def _clean_apply_url(target, value, oldvalue, initiator):
+    value = sanitize_text(value)
+    return value if is_web_link(value) else None
 
 
 def _make_job_field_sanitizer():
@@ -552,10 +574,10 @@ def _make_job_field_sanitizer():
 # company, source, description, location, salary_source, h1b_jd_snippet,
 # h1b_verdict, best_cv, cache_error, external_id, content_hash,
 # linkedin_job_id, status, ...) so it applies generically, including to
-# columns added later — `url` is skipped since it already has its own
-# listener above (which also sanitises).
+# columns added later — `url` and `apply_url` are skipped since they have their own
+# listeners above (which also sanitise).
 for _col in Job.__table__.columns:
-    if _col.name == "url":
+    if _col.name in ("url", "apply_url"):
         continue
     if isinstance(_col.type, String):
         event.listen(getattr(Job, _col.name), "set", _make_job_field_sanitizer(), retval=True)

@@ -29,7 +29,7 @@ def _fake_api(monkeypatch, item):
 
         async def get(self, url):
             return _Resp(url, json.dumps({"items": [item]}))
-    monkeypatch.setattr(d.httpx, "AsyncClient", Client)
+    monkeypatch.setattr("httpx.AsyncClient", Client)
 
 
 @pytest.mark.asyncio

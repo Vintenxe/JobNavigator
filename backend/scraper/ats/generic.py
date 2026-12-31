@@ -5,7 +5,7 @@ import logging
 import re
 from urllib.parse import urlparse
 
-from backend.scraper._shared.browser import _get_browser, _new_page, _close_page
+from backend.scraper._shared.browser import _get_browser, _new_page, _close_page, guarded_goto
 from backend.scraper._shared.filters import _validate_job
 from backend.analyzer.location import CA_REGIONS, COUNTRY_NAMES, US_REGIONS, fold
 
@@ -599,7 +599,7 @@ async def scrape(url: str, browser=None, max_pages: int = 5, debug: bool = False
         page = await _new_page(browser)
         try:
             await _setup_route_blocks(page)
-            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            await guarded_goto(page, url, wait_until="domcontentloaded", timeout=30000)
             await _wait_for_content(page)
             result = await _extract_all_pages(page, url, max_pages=max_pages, debug=debug)
             return result

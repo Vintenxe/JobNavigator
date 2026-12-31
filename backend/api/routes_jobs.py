@@ -6,7 +6,7 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, asc, func, or_
 from backend.models.db import get_db, Job, find_company_by_name
-from backend.api._input import str_field, uuid_filter
+from backend.api._input import job_link_field, str_field, uuid_filter
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored
 from backend.analyzer.salary_extractor import apply_salary_to_job
 from backend.analyzer.work_arrangement import apply_arrangement_to_job
@@ -797,7 +797,7 @@ async def save_from_extension(body: dict, db: Session = Depends(get_db)):
     # checks below answer 400 for an empty one (R4-T1-20).
     title = str_field(body, "title")
     company = str_field(body, "company")
-    url = str_field(body, "url")
+    url = job_link_field(body)
     description = str_field(body, "description") or None
     if not title or not company or not url:
         raise HTTPException(status_code=400, detail="title, company, and url are required")
@@ -960,7 +960,7 @@ def create_manual_job(body: dict, background_tasks: BackgroundTasks, db: Session
     """Add one job to the feed by hand (Log-application modal, statuses new/saved), with no application attached; an already-known posting keeps the status it has and is returned with created=false."""
     title = str_field(body, "title")
     company = str_field(body, "company")
-    url = str_field(body, "url")
+    url = job_link_field(body)
     status = str_field(body, "status") or "new"
     if not title or not company or not url:
         raise HTTPException(status_code=400, detail="title, company, and url are required")

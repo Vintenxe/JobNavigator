@@ -2,6 +2,8 @@
 import logging
 from playwright.async_api import async_playwright
 
+from backend.scraper._shared import egress, url_safety
+
 logger = logging.getLogger("jobnavigator.scraper.browser")
 
 _STEALTH_ARGS = [
@@ -29,6 +31,7 @@ async def _get_browser():
         browser = await pw.chromium.launch(
             headless=True,
             args=_STEALTH_ARGS,
+            **await egress.launch_options(),   # public hosts only, redirects and subresources too
         )
     except BaseException:
         try:
@@ -47,6 +50,8 @@ async def _new_page(browser, viewport=None):
         locale="en-US",
         timezone_id="America/New_York",
     )
+    if egress.behind_operator_proxy():
+        await ctx.route("**/*", _check_request)
     page = await ctx.new_page()
     # Hide webdriver flag
     await page.add_init_script("""
@@ -66,3 +71,39 @@ async def _close_page(page):
             await ctx.close()
     except Exception:
         pass
+
+
+async def guarded_goto(page, url: str, **kwargs):
+    """`page.goto` for an address a user or a posting supplied: http(s) on a public host only,
+    and the page it ended on (after redirects) is checked too, before the caller reads it.
+    Raises UnsafeURLError. What the browser really connects to is decided in egress.py; this
+    check comes first so that a refused address is a clear message, and so that a scheme no
+    proxy sees (`file:`) never loads."""
+    await url_safety.assert_public_http_url_async(url)
+    response = await page.goto(url, **kwargs)
+    await assert_still_public(page, url)
+    return response
+
+
+async def assert_still_public(page, checked: str = None) -> None:
+    """Raise UnsafeURLError when the page is no longer on a public http(s) address. Call it right
+    before a screenshot or a read that happens some time after `guarded_goto`: the page's own
+    script may have navigated."""
+    landed = getattr(page, "url", None)
+    if isinstance(landed, str) and landed != checked:
+        await url_safety.assert_public_http_url_async(landed)
+
+
+async def _check_request(route) -> None:
+    """Request check for an install behind the operator's own proxy, where egress.py is not in the
+    path. Weaker than it: Playwright does not report redirected requests here, so a redirect to an
+    internal host is requested (if that proxy allows it) and refused only when the page is read."""
+    url = route.request.url
+    try:
+        if not url.startswith(("data:", "blob:", "about:")):
+            await url_safety.assert_public_http_url_async(url)
+    except url_safety.UnsafeURLError as e:
+        logger.warning(f"Blocked a browser request: {e}")
+        await route.abort()
+    else:
+        await route.fallback()   # to a handler the page set itself, else on to the network

@@ -29,7 +29,7 @@ def _fake_api(monkeypatch, asked):
             asked.append(url)
             ok = url == "https://boards-api.greenhouse.io/v1/boards/twitch/jobs/8843932002"
             return _Resp(url, 200 if ok else 404, json.dumps({"content": CONTENT}) if ok else "")
-    monkeypatch.setattr(d.httpx, "AsyncClient", Client)
+    monkeypatch.setattr("httpx.AsyncClient", Client)
 
 
 @pytest.mark.asyncio

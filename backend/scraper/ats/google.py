@@ -9,8 +9,9 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
-from backend.scraper._shared.browser import _USER_AGENT, _get_browser, _new_page, _close_page
+from backend.scraper._shared.browser import _USER_AGENT, _get_browser, _new_page, _close_page, guarded_goto
 from backend.scraper._shared.filters import _validate_job
+from backend.scraper._shared.urls import host_matches
 
 logger = logging.getLogger("jobnavigator.scraper.ats.google")
 
@@ -144,9 +145,8 @@ async def fetch_description(url: str) -> str | None:
 
 
 def is_google(url: str) -> bool:
-    """Check if URL is a Google Careers job search page (lenient substring match on
-    "google.com/about/careers" — may match anywhere in the URL, including query strings)."""
-    return "google.com/about/careers" in url.lower()
+    """Check if URL is a Google Careers job search page (google.com/about/careers…)."""
+    return host_matches(url, "google.com") and urlparse(url).path.lower().startswith("/about/careers")
 
 
 async def scrape(url: str, browser=None, max_pages: int | None = None, debug: bool = False) -> list[dict] | tuple:
@@ -163,7 +163,7 @@ async def scrape(url: str, browser=None, max_pages: int | None = None, debug: bo
     page = None
     try:
         page = await _new_page(browser)
-        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        await guarded_goto(page, url, wait_until="domcontentloaded", timeout=30000)
 
         try:
             await page.wait_for_selector("a[href*='jobs/results/']", timeout=15000)

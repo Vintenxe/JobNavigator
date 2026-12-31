@@ -777,7 +777,7 @@ def _fake_httpx(monkeypatch, module, status):
 
         async def post(self, url, **k):
             return _Resp(status_code=status, text="")
-    monkeypatch.setattr(module.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr("httpx.AsyncClient", _Client)
 
 
 @pytest.mark.asyncio

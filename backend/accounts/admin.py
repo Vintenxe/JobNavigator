@@ -520,7 +520,7 @@ def _write_json_array(zf, name, rows) -> int:
 def _export_settings(db, account_id, owner_id) -> list:
     """The account's own settings rows (the owner's are the install values), secrets
     redacted as GET /api/settings does, server-only keys left out."""
-    from backend.api.routes_settings import _HIDDEN_KEYS, _is_secret
+    from backend.api.routes_settings import _HIDDEN_KEYS, _MASKED_URL_KEYS, _is_secret, mask_url_credentials
     from backend.models.db import Setting
     q = (db.query(Setting).filter(Setting.account_id.is_(None)) if account_id == owner_id
          else db.query(Setting).filter(Setting.account_id == account_id))
@@ -529,6 +529,8 @@ def _export_settings(db, account_id, owner_id) -> list:
         if r.key in _HIDDEN_KEYS:
             continue
         value = ("" if not r.value else "•" * 6) if _is_secret(r.key) else r.value
+        if r.key in _MASKED_URL_KEYS:   # user:password@ inside a proxy or local model address
+            value = mask_url_credentials(value)
         out.append({"key": r.key, "value": value, "section": acct_settings.section_of(r.key)})
     return out
 
@@ -582,7 +584,8 @@ def build_export(db, account_id, owner_id) -> "tempfile.SpooledTemporaryFile":
                 "Résumés and cover letters are included as JSON (json_data) only: their PDFs are "
                 "rendered on demand and never stored, so there are no PDF files to include.",
                 "Secret settings (API keys, passwords, tokens) are redacted as in the Settings "
-                "screen; the owner's settings are the install values.",
+                "screen, and so is a login inside the proxy address; the owner's settings are the "
+                "install values.",
                 "CLI logins (Codex and Antigravity homes) are not included; the Claude Code "
                 "token is a secret setting and is redacted.",
             ],

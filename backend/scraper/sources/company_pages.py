@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from backend.models.db import (
     SessionLocal, Company, Job, ScrapeLog, get_existing_external_ids,
 )
-from backend.scraper._shared.browser import _get_browser, _new_page, _close_page
+from backend.scraper._shared.browser import _get_browser, _new_page, _close_page, guarded_goto
 from backend.scraper._shared.filters import _apply_company_filters
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored, _normalize_url
 from backend.scraper._shared.posting_links import counts_as_new
@@ -189,7 +189,7 @@ async def _fetch_postings(company, target_urls: list, browser) -> tuple[list, li
             else:
                 page = await _new_page(browser)
                 await generic._setup_route_blocks(page)
-                await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                await guarded_goto(page, target_url, wait_until="domcontentloaded", timeout=30000)
                 wait_sel = getattr(company, 'wait_for_selector', None)
                 await generic._wait_for_content(page, wait_sel)
                 page_jobs = await generic._extract_all_pages(

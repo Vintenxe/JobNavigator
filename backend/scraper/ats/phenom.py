@@ -5,9 +5,8 @@ import logging
 import re
 from urllib.parse import urlparse
 
-import httpx
-
 from backend.scraper._shared.filters import _validate_job
+from backend.scraper._shared.url_safety import public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.phenom")
 
@@ -114,10 +113,15 @@ async def scrape(raw_url: str, debug: bool = False) -> list[dict] | tuple:
         "Referer": f"{origin}/",
     }
 
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with public_client(timeout=30) as client:
         while True:
             base_payload["from"] = offset
             resp = await client.post(endpoint, json=base_payload, headers=headers)
+            if resp.status_code != 200:
+                if offset == 0:
+                    raise RuntimeError(f"Phenom answered HTTP {resp.status_code}")
+                logger.warning(f"Phenom answered HTTP {resp.status_code} at offset {offset}; keeping {len(jobs)} jobs")
+                break
             data = json.loads(resp.text)
 
             rs = data.get(ddo_key, {})
