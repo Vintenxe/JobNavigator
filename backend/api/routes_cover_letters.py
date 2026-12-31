@@ -14,6 +14,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from backend.accounts.owned import get_owned_or_404, get_persona, owned_id_or_404
 from backend.models.db import DEFAULT_COVER_LETTER_TEMPLATE, get_db, CoverLetter, Resume, Job, Persona, TracerLink, TracerClickEvent, SessionLocal
 from backend.accounts.settings import get_setting
+from backend.analyzer.letter_claims import CLAIMS_KEY, letter_claims, without_claims
 from backend.api._input import str_field, uuid_filter
 from backend.job_monitor import launch_background, JobAlreadyRunningError
 from backend.api.routes_resumes import _content_disposition, _header_name, _render_pdf, _rewrite_urls_with_tracers, _resolve_tailoring_jd  # shared with resumes
@@ -113,7 +114,8 @@ def _render_html(json_data: dict, template_name: str, page_format: str) -> str:
     content["header"]["name"] = _as_text(content["header"]["name"])
     # The templates print text as it is, so it is made safe here, as for a résumé: a "<" or "&"
     # typed or written by a model prints as that character and is never markup.
-    content = _html_safe(_render_safe_links({k: v for k, v in content.items() if k not in ("page_format", "fonts")}))
+    # "_" keys are the app's own (_claims, what to check before sending) and never letter content.
+    content = _html_safe(_render_safe_links({k: v for k, v in without_claims(content).items() if k not in ("page_format", "fonts")}))
     return template.render(**content, page_format=page_format, fonts=fonts)
 
 
@@ -528,6 +530,16 @@ async def _generate_inner(resume_id, job_id, voice, length, template, page_forma
         "signature": body["signature"] or header.get("name") or "",
     }
 
+    # The text stays as it was written; what nothing shows is listed for the user to check.
+    try:
+        unsupported = letter_claims(body["body_paragraphs"], resume_data, notes=resume_data.get("_tailor_notes") or "",
+                                    preferences=preferences, posting=job_description, job_title=job_title or "", company=job_company or "")
+    except Exception as e:   # a letter that was paid for is kept even when it cannot be checked
+        logger.error(f"Cover letter for job {job_id} was not checked: {type(e).__name__}")
+        unsupported = []
+    if unsupported:
+        json_data[CLAIMS_KEY] = unsupported
+
     job_label = f"{job_company} \u2014 {job_title}" if job_company else (job_title or "Job")
 
     # -- Phase 3: persist the letter -----------------------------------------
@@ -569,7 +581,9 @@ async def _generate_inner(resume_id, job_id, voice, length, template, page_forma
         db.refresh(cl)
         logger.info(f"Cover letter {cl.id} {action} for job {job_id} (voice={voice_id})")
         from backend.job_monitor import note_run_created
-        note_run_created(cover_letter_id=cl.id)
-        return f"{action.capitalize()} letter for {job_label} ({voice_id or 'default'} voice)"
+        note_run_created(cover_letter_id=cl.id, claims_to_check=len(unsupported))
+        n = len(unsupported)
+        return (f"{action.capitalize()} letter for {job_label} ({voice_id or 'default'} voice)"
+                + (f" - {n} claim{'s' if n > 1 else ''} to check" if n else ""))
     finally:
         db.close()

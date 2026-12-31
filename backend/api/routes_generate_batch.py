@@ -199,7 +199,8 @@ async def _generate_for_job(job_id: str, meta: dict, set_state) -> None:
         set_state(job_id, FAILED, step=COVER_LETTER, resume_id=resume_id,
                   error=letter["error"] or "The run created no cover letter")
         return
-    set_state(job_id, DONE, resume_id=resume_id, cover_letter_id=letter_id)
+    to_check = int(letter["created"].get("claims_to_check") or 0)
+    set_state(job_id, DONE, resume_id=resume_id, cover_letter_id=letter_id, **({"claims_to_check": to_check} if to_check else {}))
 
 
 async def _step(launch) -> dict:
@@ -258,7 +259,8 @@ def _batch_run(db: Session, batch_id: str) -> JobRun:
 @router.get("/{batch_id}")
 def get_batch(batch_id: str, state: Optional[str] = None, db: Session = Depends(get_db)):
     """The batch: status, counts for each state, and the jobs (`state=failed` keeps the jobs
-    in that state; `state=none` leaves the jobs out). `stopped` tells that a stop request
+    in that state; `state=none` leaves the jobs out). A job whose letter says things the résumé does
+    not show has their number in `claims_to_check`; the letter's editor lists them. `stopped` tells that a stop request
     cancelled its queue. When the batch is not `running`, a job that is not `done` or
     `skipped` got no result from it."""
     if state is not None and state != "none" and state not in STATES:

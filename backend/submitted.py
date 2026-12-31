@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend import resume_versions
+from backend.analyzer.letter_claims import without_claims
 from backend.models.db import Application, CoverLetter, Job, Resume, ResumeVersion, utcnow
 
 
@@ -43,7 +44,7 @@ def record(db, app: Application, resume=None) -> None:
     if letter is not None:
         app.submitted_letter = {
             "name": letter.name, "template": letter.template, "page_format": letter.page_format,
-            "json_data": copy.deepcopy(letter.json_data or {}), "at": utcnow().isoformat()}
+            "json_data": copy.deepcopy(without_claims(letter.json_data)), "at": utcnow().isoformat()}
         flag_modified(app, "submitted_letter")
 
 

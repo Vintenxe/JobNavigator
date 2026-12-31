@@ -293,7 +293,49 @@ def test_a_bullet_may_begin_with_a_word_of_the_job_title():
     data, review = merge_tailored(ANA, {"experience": [ANA["experience"][0], {**ANA["experience"][1], "bullets": [text, "Maintained the menu"]}]},
                                   posting="Travel is required.", job_title="Build Engineer")
     assert (data["experience"][1]["bullets"][0], review) == (text, [])
-    assert merge_tailored(ANA, {"summary": "Build engineer with 4 years."}, posting="Travel is required.", job_title="Build Engineer")[1]
+    assert merge_tailored(ANA, {"summary": "Build engineer with 4 years."}, posting="Travel is required.", job_title="Build Engineer")[1] == []
+    assert merge_tailored(ANA, {"summary": "Pega engineer with 4 years."}, posting="Travel is required.", job_title="Pega Engineer")[1]
+
+
+@pytest.mark.parametrize("title,company,posting,summary,said", [
+    ("Barista", "", "As a barista you make coffee.", "Barista with 4 years in shops.", ""),         # not on the list, but the posting writes it small
+    ("Epic Analyst", "", "This is an epic chance.", "Epic Analyst with 4 years.", "Epic is not"),     # a product all the same
+    ("Zwiebel Analyst", "", "Join us.", "Zwiebel Analyst with 4 years.", "Zwiebel is not"),           # a name nobody knows
+    ("Solutions Clerk", "Acme Solutions", "", "Solutions Clerk with 4 years.", ""),
+    ("Field Clerk", "Field Inc.", "", "Field Clerk with 4 years.", "Field is not"),                   # the employer's name
+    ("AI Engineer", "", "", "Engineer with 4 years of AI work.", "AI is not"),                        # a field, outside the title
+    ("AI Engineer", "", "", "AI Engineer with 4 years.", ""),
+    ("DevOps Engineer", "", "", "DevOps Engineer with 4 years.", ""),
+    ("Data Scientist", "", "", "Data Scientist with 4 years.", ""),
+    ("Data Scientist", "", "", "Data Scientist with 4 years in data science.", "data science"),
+    ("Data Analyst", "", "", "Data Scientist with 4 years.", "Data Scientist"),
+    ("Power BI Developer", "", "", "Power BI Developer with 4 years.", "Power"),
+    ("Electrician II", "", "", "Electrician II with 4 years.", "Electrician is not"),
+    ("Social Worker", "", "we help social workers", "Social Worker with 4 years.", "Social Worker is not"),
+    ("Clerk, Tier 2", "", "", "Clerk (Tier 2) with 4 years.", ""), ("Clerk 3", "", "", "Clerk 3 with 4 years.", ""),
+    ("Clerk 3", "", "", "Clerk with 4 years and 3 awards.", "3"),                                     # only the mark itself
+    ("Clerk II", "", "", "Clerk III with 4 years.", "III"),
+    ("Senior Clerk", "", "", "Senior Clerk with 4 years.", "Senior"),
+    ("Clerk", "", "", "", "")])
+def test_what_a_summary_may_take_from_the_title_of_the_job(title, company, posting, summary, said):
+    kept, review = merge_tailored(ANA, {"summary": summary}, posting=posting, job_title=title, company=company)
+    assert bool(review) is bool(said) and said in (review[0]["reason"] if review else ""), review
+
+
+@pytest.mark.parametrize("own,title,used", [
+    ("Director of Operations", "Operations Manager", True), ("Head of Support", "Senior Support Specialist", True),
+    ("Product Manager", "Senior Support Specialist", False), ("Assistant to the Director", "Operations Manager", False),
+    ("Principal Engineer", "Director of Engineering", False), ("Team Lead", "Team Supervisor", False)])
+def test_a_rank_below_the_users_own_may_be_used(own, title, used):
+    base = {"summary": "Office professional with 6 years.", "experience": [{"company": "Shop", "title": own, "date": "2018 - 2024", "bullets": ["Ran the office"]}]}
+    assert (merge_tailored(base, {"summary": f"{title} with 6 years."}, job_title=title)[1] == []) is used
+
+
+def test_a_certificate_may_be_named_by_the_short_name_of_its_issuer():
+    base = {**ANA, "custom_sections": [{"id": "custom:certs0001", "title": "Certifications", "items": [
+        {"id": "a", "type": "text", "text": "Solutions Architect - Associate, Amazon Web Services"}]}]}
+    assert merge_tailored(base, {"summary": "Clerk with 4 years and an AWS certification."})[1] == []
+    assert merge_tailored(base, {"summary": "Clerk with 4 years and an Azure certification."})[1]
 
 
 def test_a_word_that_is_only_alike_is_not_said_to_be_in_the_resume():
@@ -337,7 +379,9 @@ def test_the_time_grows_with_the_length_only():
 
 @pytest.mark.parametrize("text,amounts", [
     ("three hundred users", {300}), ("twenty-five and thirty", {25, 30}), ("two dozen shops, one hundred staff", {24, 100}),
-    ("two to three days", {2, 3}), ("hundreds of users", {100}), ("two thousand five hundred", {2000, 500}), ("one user", set())])
+    ("two to three days", {2, 3}), ("$1M-5M", {10**6, 5 * 10**6}), ("10K-50K rows", {10_000, 50_000}), ("$1.5MM-2MM", {1_500_000, 2 * 10**6}),
+    ("K-12, COVID-19, S3, 3M-8210 and B2B-5", {3 * 10**6}), ("$1M-$5M", {10**6, 5 * 10**6}), ("5-10", {5, 10}),
+    ("hundreds of users", {100}), ("two thousand five hundred", {2000, 500}), ("one user", set())])
 def test_numbers_in_words(text, amounts):
     from backend.analyzer.tailor_merge import _quantities
     assert _quantities(text) == {(float(a), "") for a in amounts}
