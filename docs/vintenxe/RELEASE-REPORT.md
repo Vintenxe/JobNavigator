@@ -42,7 +42,7 @@ Run in a Linux container: Python 3.12, Node 22, PostgreSQL 16, Chromium. Outside
 | Check | Baseline | Candidate |
 |---|---|---|
 | Backend, one process per file, PostgreSQL and Chromium on | 5,649 passed, 8 failed, 69 skipped, 11 expected failures (PostgreSQL tests did not exist) | **8,589 passed, 0 failed**, 77 skipped, 11 expected failures |
-| Backend in CI's order, SQLite only: `pytest backend/tests/` | 5,656 passed, 1 failed (needs DNS) | @NATURAL@ |
+| Backend in CI's order, SQLite only: `pytest backend/tests/` | 5,656 passed, 1 failed (needs DNS) | **8,543 passed, 0 failed**, 123 skipped, 11 expected failures |
 | PostgreSQL 16: `JN_TEST_PG_URL=… pytest backend/tests/test_pg_*.py backend/tests/test_demonstration.py` | none | pass, part of the first row |
 | Real PDFs, 8 templates × 4 documents: `pytest backend/tests/test_resume_sections_render.py` with a browser | none | 106 passed, order, page count and hidden text read back from the PDF |
 | Frontend: `npx vitest run` | 418 passed | **748 passed** |
