@@ -91,7 +91,7 @@ export default function ResumeEditor() {
   // Safe unconditionally: menu items call setHeadMenu(false) before opening a modal, so they never race for one keypress.
   useEscape(() => setHeadMenu(false), headMenu)
 
-  const { toasts, push: pushToast, dismiss: dismissToast } = useToasts()
+  const { toasts, push: pushToast, dismiss: dismissToast, dropUndo } = useToasts()
 
   // Background tailoring: watches the launched run on /monitor/active by scope key
   // `{base}:{job|freeform}` (routes_resumes.py) and reports when it's gone — matched by scope rather than parent_id+job_id, since a persona tailor has parent_id null and a freeform one has no job at all.
@@ -190,9 +190,14 @@ export default function ResumeEditor() {
 
   useEffect(() => {
     let alive = true
+    // Opened again with an edit that is not stored yet: the screen shows the edit, not the older
+    // text, because the edit is still sent with the next change.
+    const before = saver.pending(id)
     api.get(`/resumes/${id}`).then(({ data: d }) => {
       if (!alive) return
-      setDoc(d); setData(d.json_data || EMPTY); setTemplate(d.template || ''); setFormat(d.page_format || 'letter'); setSavedAt(d.updated_at)
+      const now = { ...d, ...before, ...saver.pending(id) }
+      setDoc(d); setData(now.json_data || EMPTY); setTemplate(now.template || ''); setFormat(now.page_format || 'letter'); setSavedAt(d.updated_at)
+      dropUndo()
     }).catch((e) => {
       // A missing/deleted/malformed id lands on the shelf silently otherwise, indistinguishable from pressing "‹ Résumés".
       // This screen unmounts, so the message is handed to the shelf instead of pushed here.
@@ -200,6 +205,7 @@ export default function ResumeEditor() {
       navigate('/resumes')
     })
     return () => { alive = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, navigate])
 
   // The preview toolbar's pickers wait on this list so the Template trigger doesn't paint
@@ -450,7 +456,7 @@ export default function ResumeEditor() {
     await flushSave()   // the version kept is the stored text, so the last edit has to be stored first
     if (docIdRef.current !== rid) { setApplying(false); return }
     const next = applyReview(baseData, data || EMPTY, choices)
-    setData(next)
+    setData(next); dropUndo()
     saver.save(rid, { json_data: next, snapshot: true, reason: 'review' })
     const ok = await flushSave()
     setApplying(false)
@@ -458,8 +464,10 @@ export default function ResumeEditor() {
     setReviewOpen(false); setChoices(NO_CHOICES)
     markReviewed(rid); setReviewed(true)   // the diff survives; the acknowledgement is what advances the stage
     if (ok) pushToast({ kind: 'success', msg: 'Review finished. The copy as it was is under Earlier versions.' })
-  }, [baseData, data, choices, saver, flushSave, pushToast])
+  }, [baseData, data, choices, saver, flushSave, pushToast, dropUndo])
+  const beforeVersions = () => { dropUndo(); return flushSave() }
   const restored = (r) => {
+    saver.forget(String(r.id)); setUnsaved(false)   // what was put back replaces any edit not sent yet
     setDoc(r); setData(r.json_data || EMPTY); setTemplate(r.template || ''); setFormat(r.page_format || 'letter'); setSavedAt(r.updated_at)
     forgetReviewed(String(r.id)); setReviewed(false); setChoices(NO_CHOICES)
     setVersionsOpen(false)
@@ -690,7 +698,7 @@ export default function ResumeEditor() {
         ? <RetailorModal doc={doc} job={jobData} chain={tailorChain} onClose={() => setTailorOpen(false)} onRun={runRetailor} pushToast={pushToast} />
         : <TailorModal doc={doc} chain={tailorChain} onClose={() => setTailorOpen(false)} onRun={runTailor} pushToast={pushToast} />)}
       {reviewOpen && <ReviewModal changes={changes} choices={choices} onChoices={setChoices} busy={applying} onClose={() => setReviewOpen(false)} onApply={finishReview} />}
-      {versionsOpen && <VersionsModal id={id} templates={templates} beforeAction={flushSave} onRestored={restored} onClose={() => setVersionsOpen(false)} />}
+      {versionsOpen && <VersionsModal id={id} templates={templates} beforeAction={beforeVersions} onRestored={restored} onClose={() => setVersionsOpen(false)} />}
       {confirm && <ConfirmDialog {...confirm} onCancel={() => setConfirm(null)} />}
 
       <ToastStack toasts={toasts} onClose={dismissToast} />

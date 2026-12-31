@@ -107,6 +107,49 @@ describe('a failed save and a newer one', () => {
   })
 })
 
+describe('forget: something else has replaced the row', () => {
+  const failed = async (patch) => {
+    const send = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue()
+    const s = createSaver({ send })
+    s.save('r', patch); await s.flush()
+    return { s, send }
+  }
+  it('drops a save that failed, and one that is waiting', async () => {
+    const { s, send } = await failed({ doc: 'old' })
+    s.save('r', { doc: 'older still' })
+    expect(s.forget('r')).toEqual({ doc: 'older still' })
+    await tick(1000); await s.flush()
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(s.pending('r')).toEqual({})
+  })
+  it('drops only the fields that were replaced, and no other row', async () => {
+    const { s, send } = await failed({ doc: 'old', template: 'inter' })
+    s.save('other', { doc: 'o' })
+    s.forget('r', 'doc'); await s.flush()
+    expect(send.mock.calls.slice(1)).toEqual([['r', { template: 'inter' }], ['other', { doc: 'o' }]])
+  })
+  it('does not send one still in line, nor owe again one that fails afterwards', async () => {
+    let fail
+    const send = vi.fn(() => new Promise((_, no) => { fail = () => no(new Error('502')) }))
+    const onError = vi.fn()
+    const s = createSaver({ send, onError })
+    s.save('r', { doc: 1 }); s.flush(); await tick(0)
+    s.save('r', { doc: 2 }); const done = s.flush()
+    expect(s.pending('r')).toEqual({ doc: 2 })
+    s.forget('r'); fail()
+    expect(await done).toBe(true)
+    await s.flush()
+    expect(send).toHaveBeenCalledTimes(1); expect(onError).not.toHaveBeenCalled()
+  })
+  it('leaves nothing for the page to send when it closes', async () => {
+    const fetch = vi.fn(); vi.stubGlobal('fetch', fetch)
+    const s = createSaver({ send: () => new Promise(() => {}) })
+    s.save('r', { doc: 1 }); s.flush(); await tick(0)
+    s.forget('r')
+    expect(s.unload((id) => `/resumes/${id}`)).toBe(true); expect(fetch).not.toHaveBeenCalled()
+  })
+})
+
 describe('closing the page', () => {
   const path = (id) => `/resumes/${id}`
   it('sends what is owed and what has not been answered, once', async () => {

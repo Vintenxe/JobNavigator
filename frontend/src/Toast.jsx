@@ -36,7 +36,10 @@ export function useToasts() {
     return id
   }, [dismiss])
 
-  return { toasts, push, dismiss }
+  // The document on screen was replaced: an Undo would put a piece of the old one into the new.
+  const dropUndo = useCallback(() => setToasts((p) => p.filter((t) => t.kind !== 'undo')), [])
+
+  return { toasts, push, dismiss, dropUndo }
 }
 
 function Toast({ t, onClose }) {
