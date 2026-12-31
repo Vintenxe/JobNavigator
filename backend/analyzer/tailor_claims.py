@@ -84,6 +84,57 @@ administrator admin advisor agent analyst architect assistant associate consulta
 expert generalist intern officer operator planner professional programmer representative researcher scientist specialist
 strategist technician technologist tester trainee trainer writer
 """.split())
+# The ordinary words of job titles. A summary may take them from the title of the job, because they
+# name a kind of work. No tool, product, credential, licensed profession or rank belongs here.
+_TITLE_WORDS = frozenset("""
+academic access accounting acquisition activities actuarial administration administrative admissions advertising aerospace
+agriculture animal area art assembly assistance attendant auditor auto automotive bakery bank banking bar barista bartender
+benefits bilingual biomedical bookkeeper bookkeeping branch brand build building buyer call camp caregiver carpenter case cashier
+catering center centre chain channel chat chemical child childcare city civil claims cleaner cleaning clerical clerk clinical
+collections commerce commercial community companion computer configuration construction controls conversion cook copywriter
+corporate cost counter courier creative credit crew custodian cyber cybersecurity day delivery demand demonstrator dental
+department desktop dining dispatcher distribution district diversity document documents driver ecommerce editor editorial
+education electrical electronic electronics email embedded employee employment energy entry environment environmental equipment
+equity estate events evening event executive expansion export fabrication facilities facility family farm fashion field file
+fitness fleet floor food forklift foundation freight front fulfillment functional fund fundraising furniture game games garden
+generation graphic grant grants grocery grounds groundskeeper guest handler health healthcare helper help home hospitality host
+hostess hotel household housekeeper housekeeping housing human immigration implementation import inbound industrial information
+injection innovation inside insight insights inspection inspector installation installer instructional insurance integrations
+interior investment investments janitor janitorial junior kitchen lab labor laboratory laborer labour landscape language laundry
+leasing learning legal lending liaison library licensing life line load loan loss loyalty machine machinist maintainer
+manufacturing material materials mechanic mechanical media medical member membership merchandise merchandiser merchandising
+methods mortgage motion museum music natural night nutrition office online optical order orders outbound outdoor outreach
+outside overnight packaging packer painter parking part partner partners partnerships parts patient payroll people personal
+personnel physical picker plant pre prep presales press prevention pricing private process producer production professional
+programs promotions property proposal public publishing quantitative reader real receiver receiving reception receptionist
+records recovery recruiter recruitment referral refrigeration regional rehabilitation relationship relationships relations remote
+renewable renewals rental repair research reservations residential resource resources respiratory restaurant retail retention
+returns robotics route safety scheduler school science seasonal secretary secured sensor server servers setter shift shipping
+shop signal simulation social solutions sound sourcing spa space special stock stockroom store storage structural student
+studio success supply surgical survey sustainability tax teller telecom territory test textile theater therapy time title tooling
+trade traffic transaction transcriptionist transit translation translator transportation travel treasury truck underwriter
+underwriting university utilities utility validation value vehicle verification video virtual visual visitor waiter waitress
+warranty waste water weekend wealth welder welding wholesale wildlife wind window wireless women wood worker workforce workplace
+workshop writing youth
+""".split())
+# A field of work that is a claim by itself and not in the name of a role: "AI Engineer with 6 years in retail".
+_TITLE_FIELDS = frozenset("ai ml bi nlp hvac it hr pr ar vr rf qa ux ui devops devsecops mlops seo sem machine learning data".split())
+# Ordinary words that are products as well. The posting writing one in lower case does not make it ordinary.
+_PRODUCT_WORDS = frozenset("""
+epic unity monday drift stripe square segment sage zoom box canvas unreal cursor blender maya outlook word gusto lever workable
+rippling expensify pega informatica amplitude mixpanel braze iterable klaviyo gong toast clover procore relativity
+""".split())
+_LICENSED_RE = re.compile(
+    r"\b(?:registered [a-z]+|licensed(?: [a-z]+)*|certified(?: [a-z]+)*|chartered(?: [a-z]+)*|(?:social|case) worker|nurses?|nursing assistant"
+    r"|midwife|physician(?:'s)?(?: assistant)?|doctor|surgeon|dentist|hygienist|pharmacist|pharmacy technician|psychologist|psychiatrist"
+    r"|therapist|counsell?or|veterinar\w+|paramedic|radiograph\w+|sonographer|phlebotomist|optometrist|optician|chiropractor"
+    r"|attorney|lawyer|solicitor|barrister|paralegal|notary|judge|electrician|plumber|teacher|pilot|broker|realtor|barber|cosmetologist"
+    r"|esthetician|surveyor|embalmer)\b", re.IGNORECASE)
+# "Software Engineer II", "Backend Engineer (L4)", "Help Desk Analyst Tier 2": the employer's own scale, which says nothing to a reader.
+_LEVEL_MARK_RE = re.compile(r"\b(?:(?:[Tt]ier|[Ll]evel|[Gg]rade|[Bb]and|TIER|LEVEL|GRADE|BAND)[ -]?(?:[1-9]|I{1,3}|I?V)|(?:L|T|E|P|IC)[1-9]|I{1,3}|I?V)\b")
+_NUMBERED_RE = re.compile(r"\b([A-Za-z]+) ([1-5])(?=\s*(?:$|[,(/|–-]))")
+_RANK_LEVELS = {"senior": 1, "sr": 1, "lead": 2, "supervisor": 2, "foreman": 2, "staff": 2, "manager": 3, "principal": 3, "head": 4,
+                "director": 4, "vp": 5, "vice president": 5, "president": 6, "chief": 6}
 
 # Two ways to write one thing. The résumé showing either one shows the other.
 _SAME = [frozenset(g.split("|")) for g in (
@@ -338,6 +389,54 @@ def posting_names(posting: str, title: str = "", company: str = "") -> frozenset
     return frozenset(f for f in found if f not in usual and f not in _PLAIN and f not in _ROLE_NOUNS and f not in _RANK)
 
 
+class JobTitle:
+    """What a summary may take from the title of the job it is written for, without the résumé showing it."""
+
+    def __init__(self, title: str = "", company: str = "", posting: str = "", own_titles=()):
+        """`own_titles`: the titles the user has had, for the rank."""
+        title, posting = str(title or ""), str(posting or "")[:60_000]
+        marks = [rf"\b{re.escape(m.group())}\b".replace("\\ ", "[ -]?").replace("\\-", "[ -]?") for m in _LEVEL_MARK_RE.finditer(title)]
+        marks += [rf"(?<=\b{word} ){number}\b(?![%.]\d)" for word, number in _NUMBERED_RE.findall(title)]
+        self._marks = re.compile("|".join(sorted(marks, key=len, reverse=True))) if marks else None
+        found = {_low(t) for t in _TOKEN_RE.findall(title)} - {""}
+        barred = {w for m in _LICENSED_RE.finditer(title) for w in map(_low, _TOKEN_RE.findall(m.group()))}
+        # Claims, also where the posting writes them small, at the start of the summary too.
+        self.names = frozenset(barred | found & _PRODUCT_WORDS)
+        # A name of one word is the employer's whatever it means; "Acme Solutions" does not take "Solutions".
+        name = [_low(t) for t in _TOKEN_RE.findall(re.sub(r"\b(?:inc|corp|ltd|llc|gmbh|plc|co)\b\.?|\bthe\b", "", str(company or ""), flags=re.IGNORECASE))]
+        barred |= set(name) if len(name) == 1 else {n for n in name if n not in _TITLE_WORDS and n not in _PLAIN}
+        ranks = self._ranks(title)
+        barred |= _RANK - {"executive", "staff"} | {"manager", "foreman", "leader"} | ranks
+        if re.search(r"\blead generation\b", title, re.IGNORECASE):
+            barred.discard("lead")
+        usual = set(re.findall(r"(?<![^\W_])[a-z][\w+#.&]*", posting))
+        products = _TOOLS | TOOL_WORDS | _CREDENTIALS | _VENDORS | _PRODUCT_WORDS | {"google", "microsoft"}
+        self.words = frozenset(w for w in found - barred if w in _TITLE_WORDS or w in _PLAIN or w in _ROLE_NOUNS or w == "staff"
+                               or (w in usual and w not in products))
+        self.fields = frozenset(w for w in found - barred if w in _TITLE_FIELDS)
+        own = max((_RANK_LEVELS.get(r, 0) for t in own_titles if not re.search(r"\bassistant\b|\bassociate\b", str(t), re.IGNORECASE)
+                   for r in self._ranks(str(t)) if r != "manager"), default=0)
+        self.ranks = frozenset(r for r in ranks if _RANK_LEVELS.get(r, 9) < own)   # a director may be called a manager
+
+    @staticmethod
+    def _ranks(title: str) -> set:
+        return {m.group(m.lastindex).lower() for m in _RANK_RE.finditer(title)}
+
+    def without_marks(self, text: str) -> str:
+        return self._marks.sub("", text) if self._marks else text
+
+    def allows(self, text: str, start: int, end: int, claim: bool = False) -> bool:
+        """Whether the words at `start` are only the kind of work the title names. A field, such as AI,
+        and what is a `claim` by itself, such as data science, only in the name of the role: "AI
+        Engineer", and not "6 years of AI"."""
+        said = [_low(t) for t in _TOKEN_RE.findall(text[start:end])]
+        if said and not claim and all(w in self.words or w in self.ranks for w in said):
+            return True
+        role = r"\s*(?:[/&-]\s*)?(?:[^\W\d_]+\s+)?(?:" + "|".join(_ROLE_NOUNS) + r")\b"
+        return (bool(said) and all(w in self.fields or w in self.words or w in _ROLE_NOUNS for w in said)
+                and (said[-1] in _ROLE_NOUNS or re.match(role, text[end:], re.IGNORECASE) is not None))
+
+
 # ── What the résumé shows ────────────────────────────────────────────────────
 
 _BECAME_RE = re.compile(r"\bpromoted\b|\b(?:acted|acting|served|worked) as\b", re.IGNORECASE)
@@ -585,15 +684,18 @@ def _joined(text: str, spans: list) -> list:
 
 def problems(text: str, near: list, everywhere: list, pending: dict, *, source: str | None = None,
              used: list | None = None,
-             summary: bool = False, german: bool = False, foreign=frozenset(), numbers: list = ()) -> str:
+             summary: bool = False, german: bool = False, foreign=frozenset(), numbers: list = (),
+             title: JobTitle | None = None) -> str:
     """Why `text` cannot stand, for the user to read, or "" when nothing speaks against it.
 
     `near` is the evidence for this text (its own role and the sections about the person as a
     whole), `used` the part of it that can show a tool, when that is less, and `everywhere` all of the résumé and the notes. `source` is the text it rewrites, and
     `numbers` the quantities already found to be new. `german`: the résumé is. A summary may open
-    with the title of the job it is written for (the prompt asks for that): it may call the user an
-    engineer or an analyst, but the rank, the tools and the names of that title need the résumé."""
-    text = _written_out(text).replace("’", "'")
+    with the `title` of the job it is written for (the prompt asks for that): the kind of work it names
+    needs no proof, but its tools, credentials, licensed professions and names do, and so does a rank
+    above the user's own."""
+    title = title or JobTitle()
+    text = title.without_marks(_written_out(text).replace("’", "'"))
     loose = (_capitals_mean_nothing(source or "") or (german and not _is_english(text))
              or (_capitals_mean_nothing(text) and len(_GERMAN & set(text.lower().split())) >= 2))
     where_used = near if used is None else used
@@ -612,7 +714,7 @@ def problems(text: str, near: list, everywhere: list, pending: dict, *, source: 
             continue
         if low in TOOL_WORDS and position[start] + 1 < len(words) and any(e.phrase(f"{low} {words[position[start] + 1][1]}") for e in near):
             continue   # "Spring Gala" where the résumé has "the spring gala"
-        if any(e.shows(token) for e in proof) or (summary and low in _ROLE_NOUNS) or _abbreviated(words, position.get(start), near):
+        if any(e.shows(token) for e in proof) or (summary and low in _ROLE_NOUNS) or title.allows(text, start, end) or _abbreviated(words, position.get(start), near):
             continue
         (elsewhere if any(e.shows(token, loosely=False) for e in everywhere) else absent).append((start, end))
     gone = set(absent)
@@ -625,7 +727,8 @@ def problems(text: str, near: list, everywhere: list, pending: dict, *, source: 
 
     lines = [line for e in near for line in e.lines]
     for claim, shown in _CLAIMS:
-        absent += [m.span() for m in claim.finditer(text)][:1] if claim.search(text) and not any(shown.search(x) for x in lines) else []
+        said = [m.span() for m in claim.finditer(text) if not title.allows(text, *m.span(), claim=True)]
+        absent += said[:1] if said and not any(shown.search(x) for x in lines) else []
     for short, written_out in _LONG_FORMS.items():
         m = re.search(written_out, text, re.IGNORECASE)
         if m and not any(e.phrase(short) or e.phrase(written_out) for e in near):
@@ -640,7 +743,7 @@ def problems(text: str, near: list, everywhere: list, pending: dict, *, source: 
     if summary:
         for rank, m in {m.group(m.lastindex).lower(): m for m in _RANK_RE.finditer(text)}.items():
             shown = {"senior", "sr"} if rank in ("senior", "sr") else {rank}
-            if not (any(_WAS_LEAD_RE.search(x) for x in lines) if rank == "lead" else any(e.titled(r) for e in near for r in shown)):
+            if rank not in title.ranks and not (any(_WAS_LEAD_RE.search(x) for x in lines) if rank == "lead" else any(e.titled(r) for e in near for r in shown)):
                 absent.append(m.span(m.lastindex))
         for name, m in {m.group().lower(): m for m in _PROFESSION_RE.finditer(text)}.items():
             if not any(e.titled(n) for e in near for n in _PROFESSIONS[name]):
@@ -705,7 +808,10 @@ def _certified_without_proof(text: str, named: list, lines: list) -> list:
             if start >= at and _LISTED_RE.fullmatch(text[at:start]):
                 claimed.append((token, f"{m.group()}{of.group()}{token}"))
                 at = end
-    held = {_low(t) for line in lines if _CREDENTIAL_RE.search(line) for t in _TOKEN_RE.findall(line)} if claimed else ()
+    proof = [line for line in lines if _CREDENTIAL_RE.search(line)] if claimed else []
+    held = {_low(t) for line in proof for t in _TOKEN_RE.findall(line)}
+    held |= {name for group in _SAME for name in group if any(re.search(rf"(?<!\w){re.escape(other)}(?!\w)", line.lower())
+                                                              for other in group if " " in other for line in proof)}
     for what, said in claimed:
         low = _low(what)
         if low in _CREDENTIALS or low in ("a", "the", "is", "was", "fully", "and", "in", "professional", "professionals", "ssl", "tls", "x.509"):

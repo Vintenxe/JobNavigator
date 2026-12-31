@@ -76,6 +76,8 @@ _HALF = ("half", "halved", "halving")
 _NUMBER_RE = re.compile(
     r"(?<![A-Za-z\d.])(?<!(?-i:[A-Z])-)(\d+(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*"
     r"(%|percent\b|(?:thousand|million|billion|mm|mn|bn|[kmbx])(?![A-Za-z\d]))?", re.IGNORECASE)
+# In "$1M-5M" and "10K-50K" the hyphen stands between two amounts.
+_RANGE_RE = re.compile(r"(?<![A-Za-z\d.,])(\d[\d.,]*\s?(?:mm|mn|bn|[kmbx]))-(?=\d[\d.,]*\s?(?:mm|mn|bn|[kmbx])(?![A-Za-z\d]))", re.IGNORECASE)
 _WORD_RE = re.compile(r"[a-z]+")
 _TENURE_RE = re.compile(rf"\b(\d{{1,2}}|{'|'.join(_WORDS)})\s*\+?\s*(?:-\s*)?(?:years?|yrs?)\b", re.IGNORECASE)
 
@@ -88,7 +90,7 @@ def _quantities(text) -> set:
     found = set()
     for number in _TENURE_RE.findall(text):
         found.add((float(number if number.isdigit() else _WORDS[number.lower()]), " years"))
-    text = _TENURE_RE.sub(" ", text)
+    text = _RANGE_RE.sub(r"\1 - ", _TENURE_RE.sub(" ", text))
     for number, unit in _NUMBER_RE.findall(text):
         value, unit = float(number.replace(",", "")), unit.lower()
         if unit in ("%", "percent"):
@@ -246,11 +248,12 @@ class _Check:
         title = job_title or next((line.strip() for line in str(posting or "").splitlines() if line.strip()), "")[:120]
         self.foreign = claims.posting_names(posting, company=company)
         # Only the summary opens with the title. A bullet may well begin with "Build" for a Build Engineer.
-        self.aimed_at = claims.posting_names(posting, title, company)
+        self.title = claims.JobTitle(title, company, posting, [e.get("title") for e in roles])
+        self.aimed_at = claims.posting_names(posting, title, company) | self.title.names
 
     def summary(self, text: str, numbers: set) -> str:
         return claims.problems(text, self.everywhere, self.everywhere, self.pending, summary=True, german=self.german,
-                               foreign=self.aimed_at, numbers=_spell(numbers))
+                               foreign=self.aimed_at, numbers=_spell(numbers), title=self.title)
 
     def role(self, role: dict, text: str, numbers: set, source: str) -> str:
         """What the résumé says about the person as a whole (summary, skills, education, added
@@ -310,7 +313,7 @@ def merge_tailored(base: dict, reply, notes: str | None = None, *, posting: str 
     summary = reply.get("summary")
     if "summary" in visible and isinstance(summary, str) and summary.strip():
         span = _years_shown(doc.get("experience") or [])
-        new = {q for q in _quantities(summary) - everywhere if not (q[1] == " years" and q[0] <= span)}
+        new = {q for q in _quantities(check.title.without_marks(summary)) - everywhere if not (q[1] == " years" and q[0] <= span)}
         problem = check.summary(summary, new)
         if problem:
             flag("summary", "Summary", summary, data.get("summary") or "", problem)

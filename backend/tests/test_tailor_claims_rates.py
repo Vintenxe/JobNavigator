@@ -42,5 +42,5 @@ def test_the_rate_of_honest_rewordings():
     lost = {text for text, review in results if review}
     assert lost == NOT_KEPT and len(lost) <= 0.1 * len(results)
     for name, (base, title, posting, rows) in HONEST.items():      # and in no trade or language much worse than that
-        kept = sum(not _review(base, where, text, title, posting) for where, text in rows)
+        kept = sum(not _review(base, where, text, own[0] if own else title, posting) for where, text, *own in rows)
         assert kept >= 0.75 * len(rows), name

@@ -158,8 +158,56 @@ RECEPTIONIST = {
              "Scheduled visits for four physicians and registered nurses",
              "Reported to the office manager and the director of nursing")]}
 
+DEVELOPER = {
+    "summary": "Full-stack developer with 6 years of experience.",
+    "skills": {"Languages": "JavaScript, TypeScript, Python, Go", "Tools": "React, Node.js, PostgreSQL, AWS, Docker, Kubernetes, Terraform"},
+    "experience": [
+        role("Nimbus", "Software Engineer", "2020 - Present", "Built customer dashboards in React and Node.js",
+             "Maintained the Kubernetes clusters and wrote Terraform modules", "Supported clients with revenue of $1M-5M"),
+        role("Corp", "Junior Developer", "2017 - 2020", "Maintained a Django app", "Ran 10K-50K row imports")]}
+IT_SUPPORT = {
+    "summary": "Support specialist with 6 years of experience helping customers.",
+    "skills": {"Tools": "Zendesk, Jira, Excel, Active Directory"},
+    "experience": [
+        role("Nimbus", "IT Support Technician", "2018 - Present", "Resolved 40 tickets a week in Zendesk for 300 users",
+             "Set up laptops and reset accounts in Active Directory", "Wrote help articles"),
+        role("Corp", "Customer Service Rep", "2016 - 2018", "Answered phones and emails from customers")]}
+ADMIN = {
+    "summary": "Office professional with 6 years of experience.", "skills": {"Tools": "Excel, Outlook"},
+    "experience": [
+        role("Corp", "Office Assistant", "2018 - Present", "Answered phones and scheduled meetings for two managers",
+             "Entered orders in Excel and filed records", "Greeted visitors at the front desk"),
+        role("Shop", "Cashier", "2016 - 2018", "Handled cash and helped customers")]}
+
+
+def _titles(rest, *titles):
+    """A summary that opens with the title of the job it is for."""
+    return [("summary", f"{title} with 6 years of experience {rest}.", title) for title in titles]
+
+
+_JOIN_US = "We need someone to join our team and do great work with customers and services."
+
 # (résumé, job title, posting, rows)
 HONEST = {
+    "the title of the job, developer": (DEVELOPER, "", _JOIN_US, _titles(
+        "in software", "Software Engineer II", "Software Engineer III", "Software Developer II", "Software Development Engineer II",
+        "Backend Software Engineer (L4)", "Full Stack Engineer II", "Web Developer", "Python Developer", "AI Engineer", "UI Engineer",
+        "Application Developer", "Software Engineer, Infrastructure", "Cloud Engineer", "Solutions Engineer", "Systems Engineer II",
+        "Mobile Engineer", "Integration Engineer")),
+    "the title of the job, support": (IT_SUPPORT, "", _JOIN_US, _titles(
+        "in customer support", "IT Support Specialist II", "Help Desk Technician", "Help Desk Analyst Tier 2", "Technical Support Engineer",
+        "Desktop Support Technician II", "Service Desk Analyst", "Customer Support Specialist", "Systems Administrator I",
+        "IT Support Specialist III", "Customer Success Specialist", "Field Service Technician", "Network Technician",
+        "Customer Care Representative", "Implementation Specialist", "Call Center Representative")),
+    "the title of the job, office": (ADMIN, "", "We need someone to join our team.", _titles(
+        "in busy offices", "Administrative Assistant", "Data Entry Clerk", "Receptionist", "Executive Assistant", "Office Coordinator",
+        "Medical Receptionist", "Customer Service Associate", "Office Clerk")),
+    "ranges": (DEVELOPER, "Software Engineer", "", [
+        ((0, 2), "Supported clients with revenue up to $5M"),
+        ((0, 2), "Supported clients with $1M-$5M in revenue"),
+        ((1, 1), "Ran imports of up to 50K rows"),
+        ((1, 1), "Ran imports of 10,000 to 50,000 rows"),
+    ]),
     "backend": (BACKEND, "Senior Backend Engineer", "We are looking for a Senior Backend Engineer. You will build APIs in Python and work with Kafka.", [
         ("summary", "Backend engineer with 7 years of experience designing and running payment platforms in Python and Go."),
         ("summary", "Software Engineer specializing in high-volume payment APIs, with 7 years in Python, Go and AWS."),
@@ -385,11 +433,19 @@ NOT_KEPT = {
     "Designed RESTful claims services in Spring Boot backed by an Oracle database",
     "Entwicklung von REST-Schnittstellen für das Kundenportal",
     "Improved email open rates by 8 points, from 18% to 26%",
-    "Medical receptionist with 5 years of front-desk experience.",
 }
 
 _CRM_POSTING = "We use Kafka and Vue here, and you will work with Guidewire. Stripe is great."
 INVENTED = {
+    "the title of the job, with what the résumé lacks": (IT_SUPPORT, "", _JOIN_US, _titles(
+        "in customer support", "Java Developer", "Senior Support Engineer", "Support Manager", "Pharmacy Technician", "Licensed Electrician",
+        "CISSP Security Analyst", "Zuora Billing Specialist", "Director of Support")),
+    "ranges": (DEVELOPER, "Software Engineer", "", [
+        ((0, 2), "Supported clients with revenue of $1M-50M"),
+        ((0, 2), "Supported clients with revenue of $1M-$50M"),
+        ((0, 1), "Maintained the Kubernetes clusters, a $20M-90M estate, and wrote Terraform modules"),
+        ((1, 1), "Ran 10K-500K row imports"),
+    ]),
     "a tool from the title of the job": (BACKEND, "", "", [
         ("summary", "Kubernetes Engineer with 7 years building payment systems in Python and Go.", "Kubernetes Engineer"),
         ("summary", "React developer with 7 years building payment systems.", "Senior React Developer"),
