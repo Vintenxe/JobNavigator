@@ -16,6 +16,7 @@ import {
 } from './SettingsAccounts'
 import '../theme.css'
 import RunnerStatus from './RunnerStatus'
+import ConfigPanel from './ConfigPanel'
 import { loadDemo } from '../demoHooks'
 
 // QA F7 / R6-06: a locked row stays in the accessibility tree (read-only, aria-disabled);
@@ -532,6 +533,8 @@ export default function Settings() {
     // the (i) line that says why a provider row is showing: which model settings below use it
     const usedLine = (prov) => { const s = usedBy(prov); return s.length ? ` Model settings using ${(PROVIDER_LABEL[prov] || prov).replace(/\s*\(.*\)$/, '')}: ${s.join(', ')}.` : '' }
     const primaryProv = val('llm_provider', 'claude_api')
+    // not rows either: the searches and settings as a page and as a file (ConfigPanel.jsx)
+    const config = [['config', '', 'Configuration', 'read, download or import', [], 'config']]
     return [
       ...people,
       // Appearance and Theme live in this browser's localStorage (theme.js): no `key`, never PATCH /settings.
@@ -779,6 +782,7 @@ export default function Settings() {
         { kind: 'apikey', label: 'Dashboard API key', help: 'Saving refreshes the session cookie so iframes keep working.' },
         BT('DB backup', 'DB snapshot now, outside the cron.', 'Run backup', () => api.post('/db/backup'), { ownerOnly: true }),
       ]],
+      ...config,
       ['updates', '', 'Updates', '', [
         SEL('Check for updates', 'Compares this install with GitHub. It only reports; it never updates the install.', 'update_check_mode',
           [['off', 'Off'], ['release', 'New releases'], ['commit', 'New commits on main']], { w: '260px', dflt: 'off',
@@ -967,6 +971,7 @@ export default function Settings() {
                 </div>
                 {block === 'accounts' && <AccountsTable data={acctData} me={me} onAdd={() => setAdding(true)} onChanged={accountsChanged} push={push}
                   {...(multi && isOwner && sidx ? { policyFor, onPolicyFor: setPolicyFor, policies, idx: sidx } : null)} />}
+                {block === 'config' && <ConfigPanel push={push} onChanged={load} />}
                 {block === 'account' && <YourAccount data={acctData} me={me} onChanged={accountsChanged} push={push} />}
                 {rows.filter((r) => !(r.hide && r.hide())).map((r0) => {
                   // QA F5 (R6-02): the owner's addresses and secrets reach a member only as

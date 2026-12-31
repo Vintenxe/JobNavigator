@@ -297,8 +297,9 @@ def _group_fields(updates: dict, mode, search=None) -> None:
             updates[listed] = None
 
 
-@router.post("")
-def create_search(data: SearchCreate, db: Session = Depends(get_db)):
+def checked_payload(data: SearchCreate) -> dict:
+    """The columns of a new search, or an HTTPException that says what is wrong with it. Shared by
+    the form and the configuration import (routes_config.py)."""
     payload = data.model_dump()
     _checked_direct_url(payload.get("direct_url"))
     mode = _writable_mode(payload.get("search_mode") or "keyword")
@@ -319,7 +320,12 @@ def create_search(data: SearchCreate, db: Session = Depends(get_db)):
         # A paid source starts paused unless the client asked for an active search, so
         # nothing bills before the user has looked at the boards and Results wanted.
         payload["active"] = False
-    search = Search(**payload)
+    return payload
+
+
+@router.post("")
+def create_search(data: SearchCreate, db: Session = Depends(get_db)):
+    search = Search(**checked_payload(data))
     db.add(search)
     db.commit()
     return _search_to_dict(search)
