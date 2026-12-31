@@ -9,19 +9,19 @@ job board was used.
 |---|---|
 | Repository | `Vintenxe/JobNavigator`, branch `claude/adoring-brown-1lhhnr`, draft pull request #1 into the fork's `main` |
 | Base | `2754a8572f6ac991580a1a237645566d1b1bf085` (the pinned baseline; no newer upstream commit was taken) |
-| Candidate | the head of the pull request |
+| Code tested | `6bb2115` (later commits on the branch change documents only) |
 | Proposed name | `3.1-vx.1`: app version still `3.1`, database schema revision `2` (shown on `/health`) |
-| Size | @SIZE@ |
+| Size | 281 files changed, 36094 insertions(+), 3060 deletions(-); without tests and documents: 157 files, 17915 insertions(+), 2948 deletions(-) |
 
 ## 1. What was asked and what is there
 
 | Brief | State | Where to look |
 |---|---|---|
 | §0 baseline, plan | done | `IMPLEMENTATION-PLAN.md` |
-| §1 search groups (P0) | done | `query_plan.py`, `jobspy.py`, `TermsEditor.jsx` |
-| §2 identity, facts, feed (P0) | done; company pages give no dates or job types | `sightings.py`, `job_facts.py`, `posting_facts.py` |
-| §3 scoring and profile (P0) | done; the optional "upgrade to Full above N" rule was left out, because it spends money on its own and one click does the same | `scoring_context.py`, `score_validate.py`, `score_meta.py` |
-| §4 résumé sections, tailoring (P0) | done; margin and spacing controls were left out: the templates' print layout and its tests fix them, and Word has its own | `resume_document.py`, `tailor_merge.py`, `tailor_claims.py`, `SectionList.jsx` |
+| §1 search groups (P0) | done, but for the clause in section 7 | `query_plan.py`, `jobspy.py`, `TermsEditor.jsx` |
+| §2 identity, facts, feed (P0) | done, but for the clauses in section 7; company pages give no dates or job types | `sightings.py`, `job_facts.py`, `posting_facts.py` |
+| §3 scoring and profile (P0) | done, but for the clauses in section 7; the optional "upgrade to Full above N" rule was left out, because it spends money on its own and one click does the same | `scoring_context.py`, `score_validate.py`, `score_meta.py` |
+| §4 résumé sections, tailoring (P0) | done, but for the clause in section 7; margin and spacing controls were left out: the templates' print layout and its tests fix them, and Word has its own | `resume_document.py`, `tailor_merge.py`, `tailor_claims.py`, `SectionList.jsx` |
 | §5 security, migrations (P0) | done for verified findings; Chromium sandbox and session cookie left for r3 | section 4 |
 | §6 USAJOBS (P1) | built, **never run against the live API** | `USAJOBS.md` |
 | §7 tracker, configuration, efficiency (P1) | partly: see "Not done" in section 7 | `routes_config.py`, `submitted.py` |
@@ -41,10 +41,20 @@ Run in a Linux container: Python 3.12, Node 22, PostgreSQL 16, Chromium. Outside
 
 | Check | Baseline | Candidate |
 |---|---|---|
-@TESTS@
+| Backend, one process per file, PostgreSQL and Chromium on | 5,649 passed, 8 failed, 69 skipped, 11 expected failures (PostgreSQL tests did not exist) | **8,589 passed, 0 failed**, 77 skipped, 11 expected failures |
+| Backend in CI's order, SQLite only: `pytest backend/tests/` | 5,656 passed, 1 failed (needs DNS) | @NATURAL@ |
+| PostgreSQL 16: `JN_TEST_PG_URL=… pytest backend/tests/test_pg_*.py backend/tests/test_demonstration.py` | none | pass, part of the first row |
+| Real PDFs, 8 templates × 4 documents: `pytest backend/tests/test_resume_sections_render.py` with a browser | none | 106 passed, order, page count and hidden text read back from the PDF |
+| Frontend: `npx vitest run` | 418 passed | **748 passed** |
+| Frontend build, `tests/tools/stylelint.py`, `ruff` (CI's rules) | pass | pass |
+| Browser suite `tests/e2e`, 33 cases (32 before) | 23 pass, 2 fail, 7 skipped | 25 pass, 1 fail, 7 skipped |
+| Upgrade, backup and restore, rollback and forward again, on PostgreSQL | – | done, below |
+| `pip-audit` / `npm audit --omit=dev` | 1 known / 0 | the same |
 
-`mt-switch` and `mt-flows` fail in this environment on the untouched baseline as well; `mt-flows` needs an
-account that already has applications, the cause of `mt-switch` was not established. The seven backend tests
+The failing browser case, `mt-flows`, fails two checks on the baseline as well: they need an account that
+already has applications. It and `mt-switch` sometimes also stumble at the step that types the owner's PIN, on
+the baseline and on the candidate; the cause was not established. The 77 skipped tests need a live site, a
+running install or Playwright's own browser build; the PDF ones among them were run separately (106). The seven backend tests
 that failed on the baseline when their file ran alone (they left a stub of a library behind) were repaired
 without changing what they check.
 
@@ -139,7 +149,10 @@ checked the fixes.
 - Audit of the brief, clause by clause, against code and tests: it found this report too generous. Résumés per
   search, cost per run, a code check on pending certifications, claims in cover letters and the remaining
   HTTP clients were then done; what stays open is in section 7.
-- @LAST@
+- Check of what the audit had added: 8 defects, then 4 more in their fixes, all reproduced and fixed. The worst:
+  after an upgrade, overlapping searches would have started paid scoring of old jobs. The rule now was compared
+  with the baseline's on 480 generated jobs: nothing older than a week is scored that the baseline would not score.
+- The number of defects fell from round to round, but no round found none. Expect a few more in staging.
 
 ## 6. What needs a person
 
