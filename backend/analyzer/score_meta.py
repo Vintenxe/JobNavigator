@@ -14,16 +14,20 @@ the user scores again.
         "report_current"   the stored report comes from the run that set the score
         "scored_at", "provider", "model", "run_id", "truncated", "validation", "notes"
         "resume_id", "resume_name", "resume_hash"
+        "authorization_raised"  the posting asked about work authorization or clearance, so the
+                           prompt carried those answers (absent: read as true)
         "context_hash", "posting_hash", "rubric_hash", "schema_hash"
     }
 
 A score without an entry was made before this existed: its provenance is unknown, not stale.
-The hashes hold no text and cannot be turned back into any.
+The hashes hold no text and cannot be turned back into any. `jobs.posting_hash` holds the
+posting's current one (`keep_posting_hash`), so asking which of thousands of scores are out of
+date reads no texts.
 """
 import hashlib
 import json
+import logging
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from typing import Optional
 
 from sqlalchemy.orm.attributes import flag_modified
@@ -33,6 +37,8 @@ from backend.analyzer.score_keys import (
 )
 from backend.analyzer.scoring_context import RULES_VERSION
 from backend.redact import scrub
+
+logger = logging.getLogger("jobnavigator.score_meta")
 
 SKIPPED = "_skipped"      # the no-text sentinel kept in cv_scores
 
@@ -49,26 +55,61 @@ def resume_hash(text: str) -> str:
     return _hash(text or "")
 
 
-def context_hash(candidate: Optional[dict]) -> str:
-    """Of every candidate fact scoring may use, whether or not a posting asks for it. Nothing
-    filled in and context turned off are the same thing here."""
-    return _hash(candidate or {})
+def context_hash(candidate: Optional[dict], raised: bool = True) -> str:
+    """Of the candidate facts a prompt may carry. Work authorization and clearance count only when
+    the posting `raised` them: they are not sent otherwise, so a change to them leaves such a
+    prompt as it was. Nothing filled in and context turned off are the same thing here."""
+    facts = candidate or {}
+    if not raised:
+        profile = {k: v for k, v in (facts.get("profile") or {}).items() if k != "clearance"}
+        facts = {k: v for k, v in {**facts, "profile": profile, "work_auth": None}.items() if v}
+    return _hash(facts)
 
 
-def posting_hash(job, text: str) -> str:
-    """Of the posting's text and the facts that weigh in a score. Dates and an LCA estimate are
-    left out: they are filled in later and say nothing new about the job itself."""
+# The columns posting_hash reads.
+POSTING_COLUMNS = ("description", "cached_page_text", "url", "apply_url", "title", "company", "location",
+                   "arr_remote", "arr_hybrid", "arr_onsite", "employment_type", "pay_min", "pay_max",
+                   "pay_currency", "pay_period", "salary_min", "salary_max", "salary_source")
+NO_TEXT = "none"
+
+
+def posting_hash(job) -> str:
+    """Of the posting as stored: "<source>.<text>.<a short hash of each fact that weighs in a score>",
+    NO_TEXT when a run would find nothing to score. `source` is "text" (the description) or "page"
+    (the cached page). An unknown fact is "-". Dates and an LCA estimate are left out: they are
+    filled in later and say nothing new about the job itself."""
+    from backend.analyzer.cv_scorer import stored_job_text
+    text, cached = stored_job_text(job)
+    if not text:
+        return NO_TEXT
+
     def g(name):
         return getattr(job, name, None)
     stated = g("salary_source") in ("posting", "levels_fyi")
-    return _hash({
-        "text": " ".join((text or "").split()),
-        "title": g("title"), "company": g("company"), "location": g("location"),
-        "arrangement": [bool(g("arr_remote")), bool(g("arr_hybrid")), bool(g("arr_onsite"))],
-        "employment": g("employment_type"),
-        "pay": [_plain(g("pay_min")), _plain(g("pay_max")), g("pay_currency"), g("pay_period")],
-        "salary": [_plain(g("salary_min")), _plain(g("salary_max"))] if stated else None,
-    })
+    facts = (
+        [g("title")], [g("company")], [g("location")],
+        [bool(g("arr_remote")), bool(g("arr_hybrid")), bool(g("arr_onsite"))],
+        [g("employment_type")],
+        [_plain(g("pay_min")), _plain(g("pay_max")), g("pay_currency"), g("pay_period")],
+        [_plain(g("salary_min")), _plain(g("salary_max"))] if stated else [],
+    )
+    return ".".join(["page" if cached else "text", _hash(" ".join(text.split()))]
+                    + [_hash(f)[:8] if any(f) else "-" for f in facts])
+
+
+def posting_changed(then: Optional[str], now: Optional[str]) -> bool:
+    """Whether two posting hashes are of different postings. When the text comes from the other
+    source (a job scored from its cached page has a description since), the texts differ although
+    the posting may not have, and facts read out of the new copy were only unknown before: then
+    only a fact that was known counts. Without a text on either side nothing can be said."""
+    if then == now:
+        return False
+    a, b = (then or "").split("."), (now or "").split(".")
+    if len(a) < 2 or len(a) != len(b):
+        return False
+    if a[0] == b[0]:
+        return a != b
+    return any(x != y and x != "-" for x, y in zip(a[2:], b[2:]))
 
 
 def _plain(n):
@@ -176,11 +217,42 @@ def note_failure(job, reason: Optional[str]) -> None:
 
 # ── Is it still true? ────────────────────────────────────────────────────────
 
+def keep_posting_hash(session, flush_context=None, instances=None) -> None:
+    """before_flush: write `jobs.posting_hash` of a scored job whose posting changes. A job without
+    a score has nothing to compare, so storing a new posting costs nothing here; its first scoring
+    writes the hash, and each later one writes it anew, whatever an older release left there."""
+    from sqlalchemy import inspect
+    from backend.models.db import Job
+    todo = [o for o in session.new if isinstance(o, Job)]
+    for o in session.dirty:
+        if isinstance(o, Job):
+            attrs = inspect(o).attrs
+            if any(attrs[c].history.has_changes() for c in ("score_meta", *POSTING_COLUMNS)):
+                todo.append(o)
+    if not todo:
+        return
+    with session.no_autoflush:
+        for job in todo:
+            try:
+                if job.score_meta:
+                    job.posting_hash = posting_hash(job)
+            except Exception as e:      # NULL is worked out on read; the job itself must be stored
+                job.posting_hash = None
+                logger.warning("Posting hash skipped for job %s: %s", job.id, type(e).__name__)
+
+
+def install_posting_hash() -> None:
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+    event.listen(Session, "before_flush", keep_posting_hash)
+
+
 def stale_reasons_for(db, jobs) -> dict:
     """{job.id: {stored key: [reasons]}} for every score with provenance; an empty list means it
     still holds. Reasons: resume_changed, resume_deleted, context_changed, posting_changed,
-    rubric_changed. Reads the résumés, the Persona, the settings and any cached page text once
-    for the whole list."""
+    rubric_changed. `jobs` need only `id`, `score_meta` and `posting_hash`. Reads the résumés, the
+    Persona and the settings once for the whole list, and a posting's text only while its
+    `posting_hash` is NULL."""
     rows = {j.id: (j, {k: e for k, e in j.score_meta.items() if isinstance(e, dict)})
             for j in jobs if isinstance(getattr(j, "score_meta", None), dict) and j.score_meta}
     if not rows:
@@ -190,14 +262,15 @@ def stale_reasons_for(db, jobs) -> dict:
     from backend.analyzer.cv_scorer import scoring_text
     from backend.analyzer.scoring_context import load_candidate
 
-    context_now = context_hash(load_candidate(db))
+    candidate = load_candidate(db)
+    context_now = {raised: context_hash(candidate, raised) for raised in (True, False)}
     rubric_now = rubric_hash(get_setting(db, "scoring_rubric") or "")
     schema_now = {d: schema_hash(get_setting(db, f"scoring_output_{d}") or "") for d in ("light", "full")}
     resumes_now = _resume_hashes(db, [e for _j, entries in rows.values() for e in entries.values()])
     if any(PERSONA in entries for _j, entries in rows.values()):
         persona = get_persona(db, create=False)
         resumes_now[PERSONA] = resume_hash(scoring_text((persona.resume_content if persona else None) or {}))
-    texts = _posting_texts(db, [j for j, _e in rows.values()])
+    postings = _posting_hashes(db, [j for j, _e in rows.values()])
 
     def reasons(job, key, e):
         out = []
@@ -207,10 +280,9 @@ def stale_reasons_for(db, jobs) -> dict:
                 out.append("resume_deleted")
             elif _differs(e.get("resume_hash"), resumes_now[rid]):
                 out.append("resume_changed")
-        if _differs(e.get("context_hash"), context_now):
+        if _differs(e.get("context_hash"), context_now[e.get("authorization_raised") is not False]):
             out.append("context_changed")
-        # No text at hand (a cached page that was cleaned up) says nothing about the posting.
-        if texts.get(job.id) and _differs(e.get("posting_hash"), posting_hash(job, texts[job.id])):
+        if posting_changed(e.get("posting_hash"), postings.get(job.id)):
             out.append("posting_changed")
         if (_differs(e.get("rubric_hash"), rubric_now)
                 or _differs(e.get("schema_hash"), schema_now.get(e.get("run_depth")))):
@@ -228,30 +300,21 @@ def _resume_hashes(db, entries) -> dict:
     import uuid
     from backend.analyzer.cv_scorer import scoring_text
     from backend.models.db import Resume
-    ids = {uuid.UUID(str(e["resume_id"])) for e in entries if is_resume_key(e.get("resume_id"))}
+    ids = {uuid.UUID(str(i)) for i in {e.get("resume_id") for e in entries} if is_resume_key(i)}
     if not ids:
         return {}
     return {str(rid): resume_hash(scoring_text(data or {}))
             for rid, data in db.query(Resume.id, Resume.json_data).filter(Resume.id.in_(ids)).all()}
 
 
-def _posting_texts(db, jobs) -> dict:
-    """{job.id: the text a run would score now}. A description the caller already loaded is used
-    as it is; the rest, and the deferred cached pages, come in one query."""
-    from sqlalchemy import inspect
-    from backend.analyzer.cv_scorer import stored_job_text
+def _posting_hashes(db, jobs) -> dict:
+    """{job.id: the hash of its posting now}: the column, or worked out from the row while it is NULL."""
     from backend.models.db import Job
-    out, missing = {}, []
-    for j in jobs:
-        state = inspect(j, raiseerr=False)
-        loaded = state is None or "description" not in state.unloaded
-        if loaded and len((j.description or "").strip()) > 50:
-            out[j.id] = stored_job_text(j)[0]
-        else:
-            missing.append(j.id)
-    if missing:
-        for row in db.query(Job.id, Job.description, Job.cached_page_text, Job.url, Job.apply_url).filter(Job.id.in_(missing)):
-            out[row.id] = stored_job_text(SimpleNamespace(**row._mapping))[0]
+    out = {j.id: j.posting_hash for j in jobs}
+    missing = [jid for jid, stored in out.items() if stored is None]
+    for i in range(0, len(missing), 200):
+        rows = db.query(Job.id, *(getattr(Job, c) for c in POSTING_COLUMNS)).filter(Job.id.in_(missing[i:i + 200]))
+        out.update((row.id, posting_hash(row)) for row in rows)
     return out
 
 

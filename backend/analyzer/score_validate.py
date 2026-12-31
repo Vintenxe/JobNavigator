@@ -1,6 +1,6 @@
 """Check a scoring reply before anything of it is stored.
 
-`check(result, labels, depth, standard)` returns the cleaned reply or raises ReplyInvalid with
+`check(result, labels, depth, standard, schema)` returns the cleaned reply or raises ReplyInvalid with
 every problem, worded so the same list can go back to the model for its one correction and to
 the user as the reason. The wording never quotes the reply: raw model output stays out of logs,
 errors and prompts.
@@ -8,10 +8,12 @@ errors and prompts.
 The five 0-20 categories that add up to the total are a rule of the shipped Full schema, not of
 scoring. They are enforced only while the configured schema still asks for exactly them
 (`is_standard`); with a schema the user rewrote only the shape and the 0-100 range are checked,
-and the result is marked "custom".
+and the result is marked "custom". Report fields follow the configured schema too: one that it does
+not write as an array is kept in the form the user asked for (`list_keys`).
 """
 import math
 import re
+from typing import Optional
 
 BREAKDOWN_KEYS = ("skills", "experience", "domain", "role", "requirements")
 STATUSES = ("met", "partial", "not_met", "unverified")
@@ -24,6 +26,8 @@ STANDARD, CUSTOM = "standard", "custom"
 INVALID_REPLY = "The model's reply"
 
 _LISTS = ("requirement_mapping", "matched_keywords", "missing_keywords", "hard_blockers", "to_verify", "preference_notes")
+# What scoring_context.report_addendum asks for beside a schema with requirement_mapping.
+_ADDED_LISTS = ("hard_blockers", "to_verify", "preference_notes")
 
 
 class ReplyInvalid(ValueError):
@@ -41,6 +45,20 @@ def is_standard(full_schema: str) -> bool:
     fields = re.findall(r'"([^"]+)"\s*:\s*([^,]*)', m.group(1))
     return ({k for k, _ in fields} == set(BREAKDOWN_KEYS)
             and all(re.fullmatch(r"0\s*[-–]\s*20", v.strip()) for _, v in fields))
+
+
+def list_keys(schema: str) -> tuple:
+    """The report fields the prompt asks for as an array: those `schema` writes as one, and those
+    only the addendum names. A schema that wants "hard_blockers": "one sentence" gets a sentence."""
+    schema = schema or ""
+    return tuple(k for k in _LISTS if re.search(rf'"{k}"\s*:\s*\[', schema)
+                 or (k in _ADDED_LISTS and f'"{k}"' not in schema and "requirement_mapping" in schema))
+
+
+def has_requirement_rows(schema: str) -> bool:
+    """False when `schema` clearly wants something else than one object per requirement: text rows,
+    a sentence, an object by topic."""
+    return not re.search(r'"requirement_mapping"\s*:\s*(?:"|\{|\[\s*")', schema or "")
 
 
 def _number(v):
@@ -64,9 +82,10 @@ def _match_labels(answered, labels) -> dict:
     return out
 
 
-def check(result, labels, depth: str, standard: bool) -> dict:
+def check(result, labels, depth: str, standard: bool, schema: Optional[str] = None) -> dict:
     """The reply with only known labels and clean numbers, `best_cv` settled and, for a Full run,
-    its report fields normalized. `_notes` lists what was corrected. Raises ReplyInvalid."""
+    its report fields normalized. `schema` is the configured Full schema (None: the shipped form of
+    the report). `_notes` lists what was corrected. Raises ReplyInvalid."""
     labels = list(labels)
     if not isinstance(result, dict):
         raise ReplyInvalid(["the JSON is not an object"])
@@ -109,15 +128,19 @@ def check(result, labels, depth: str, standard: bool) -> dict:
     if depth == "full":
         if standard:
             problems += _check_breakdown(result.get("breakdown"), scores[best], out)
-        for key in _LISTS:
+        for key in _LISTS if schema is None else list_keys(schema):
             if key in result and result[key] is None:
                 out[key] = []
             elif key in result and not isinstance(result[key], list):
                 problems.append(f'"{key}" is not a list')
         if problems:
             raise ReplyInvalid(problems)
-        if "requirement_mapping" in out:
-            out["requirement_mapping"] = [_requirement(r) for r in out["requirement_mapping"] if isinstance(r, dict)]
+        rows = out.get("requirement_mapping")
+        if isinstance(rows, list):
+            # Rows the user's schema wants as plain text become the one field every reader shows.
+            as_text = schema is not None and not has_requirement_rows(schema)
+            rows = [{"requirement": r.strip()} if as_text and isinstance(r, str) and r.strip() else r for r in rows]
+            out["requirement_mapping"] = [_requirement(r) for r in rows if isinstance(r, dict)]
     return out
 
 

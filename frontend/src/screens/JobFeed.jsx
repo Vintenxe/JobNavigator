@@ -12,7 +12,7 @@ import { ANALYZE, NO_BASES_HINT, SCORE_RESUME, TAILOR, activityText, noScoreSour
 import { PICK_KEY, clickMods, clickSelection } from './rowSelect'
 import { useApifyBoards, apifySourceLabel } from '../apifyBoards'
 import { payLabel } from '../jobFacts'
-import { requirementCounts, requirementSummary, scoreState, staleText, SCORE_STATES } from '../scoreView'
+import { keywords, requirementCounts, requirementSummary, scoreState, staleText, SCORE_STATES } from '../scoreView'
 import { FILTER_DEFAULTS as DEFAULTS, SALARY_STATES, cleanFilters, filterParams, hiddenUnknowns, moreCount, onlyStatus } from '../feedFilters'
 import { addView, deleteView, loadViews, renameView, storeViews } from '../savedViews'
 import { Check, Drop, HiddenUnknowns, MoreFilters, ViewsMenu } from './FeedFilters'
@@ -1063,10 +1063,11 @@ export default function V2JobFeed() {
   const best = reports[0]
   const active = reports[Math.min(reportTab, Math.max(0, reports.length - 1))]
   const rpt = active?.rpt
-  const reqRows = rpt?.requirement_mapping || []
+  const reqRows = Array.isArray(rpt?.requirement_mapping) ? rpt.requirement_mapping : []
+  const matchedWords = keywords(rpt?.matched_keywords), missingWords = keywords(rpt?.missing_keywords)
   const coverage = rpt?.keyword_coverage_pct
   // the collapsed band header is one résumé's story — the best one
-  const bandReq = best?.rpt?.requirement_mapping || []
+  const bandReq = Array.isArray(best?.rpt?.requirement_mapping) ? best.rpt.requirement_mapping : []
   const bandCounts = requirementCounts(bandReq)
   const bandCov = best?.rpt?.keyword_coverage_pct
   // What is in flight for the open job, and what it is working on (feedActivity.js).
@@ -1704,13 +1705,13 @@ export default function V2JobFeed() {
                               <>
                                 <Meter value={coverage / 100} height={4} tone={coverage >= 75 ? 'good' : coverage >= 50 ? 'warn' : 'bad'} />
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingTop: 3 }}>
-                                  <Helper>{(rpt.matched_keywords || []).length} matched · {(rpt.missing_keywords || []).length} missing</Helper>
-                                  {(rpt.matched_keywords || []).length > 0 && <Link onClick={() => setShowMatched((v) => !v)}>{showMatched ? 'Hide matched' : 'Show matched'}</Link>}
+                                  <Helper>{matchedWords.length} matched · {missingWords.length} missing</Helper>
+                                  {matchedWords.length > 0 && <Link onClick={() => setShowMatched((v) => !v)}>{showMatched ? 'Hide matched' : 'Show matched'}</Link>}
                                 </div>
                                 {/* ui: keep — mono keyword tags (Tag role), not controls */}
-                                {showMatched && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, paddingTop: 2 }}>{(rpt.matched_keywords || []).map((w, k) => <span key={k} style={{ fontFamily: 'var(--mono)', fontSize: 10.5, padding: '3px 7px', borderRadius: 'var(--radius-control)', background: 'var(--accent-soft)', color: 'var(--good)' }}>{w}</span>)}</div>}
+                                {showMatched && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, paddingTop: 2 }}>{matchedWords.map((w, k) => <span key={k} style={{ fontFamily: 'var(--mono)', fontSize: 10.5, padding: '3px 7px', borderRadius: 'var(--radius-control)', background: 'var(--accent-soft)', color: 'var(--good)' }}>{w}</span>)}</div>}
                                 {/* ui: keep — mono keyword tags (Tag role), not controls */}
-                                {(rpt.missing_keywords || []).length > 0 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, paddingTop: 2 }}>{(rpt.missing_keywords || []).map((w, k) => <span key={k} style={{ fontFamily: 'var(--mono)', fontSize: 10.5, padding: '3px 7px', borderRadius: 'var(--radius-control)', background: 'var(--bad-soft)', color: 'var(--bad)' }}>{w}</span>)}</div>}
+                                {missingWords.length > 0 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, paddingTop: 2 }}>{missingWords.map((w, k) => <span key={k} style={{ fontFamily: 'var(--mono)', fontSize: 10.5, padding: '3px 7px', borderRadius: 'var(--radius-control)', background: 'var(--bad-soft)', color: 'var(--bad)' }}>{w}</span>)}</div>}
                               </>
                             )}
                           </div>

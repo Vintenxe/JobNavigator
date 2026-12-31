@@ -697,7 +697,7 @@ REQUIRED_COLUMN_STATEMENTS = [f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c}" fo
     ("searches", "priority INTEGER"), ("searches", "source_options JSONB"),
     ("scrape_log", "query_breakdown JSONB"),
     ("jobs", "score_meta JSONB"), ("jobs", "score_error VARCHAR"),
-    ("jobs", "score_error_at TIMESTAMPTZ"),
+    ("jobs", "score_error_at TIMESTAMPTZ"), ("jobs", "posting_hash VARCHAR(120)"),
     ("jobs", "pay_min FLOAT"), ("jobs", "pay_max FLOAT"),
     ("jobs", "pay_currency VARCHAR(3)"), ("jobs", "pay_period VARCHAR(10)"),
     ("jobs", "employment_type VARCHAR(60)"),
@@ -1718,8 +1718,9 @@ def migrate_job_facts(db, batch: int = 500) -> int:
             if values:
                 updates.setdefault(tuple(sorted(values)), []).append({"b_id": row.id, **values})
         for names, params in updates.items():
+            # No listener runs here, so the hash that covers the pay goes back to "not worked out".
             db.execute(update(table).where(table.c.id == bindparam("b_id"))
-                       .values({n: bindparam(n) for n in names}), params)
+                       .values({**{n: bindparam(n) for n in names}, "posting_hash": None}), params)
             changed += len(params)
         db.commit()
         last = rows[-1].id
@@ -1728,6 +1729,28 @@ def migrate_job_facts(db, batch: int = 500) -> int:
     if changed or unread:
         logger.info("Read the facts of %d stored jobs from their links and texts (%d could not be read)", changed, unread)
     return changed
+
+
+def fill_posting_hashes(db, batch: int = 500) -> int:
+    """On start: `posting_hash` of scored jobs that have none, so the "Out of date" filter need not
+    read their texts on every request. Usually finds nothing: scoring a job writes it. Safe to
+    repeat or stop: only NULLs are filled, a batch at a time. Returns the jobs filled."""
+    from backend.analyzer.score_meta import POSTING_COLUMNS, posting_hash
+    from backend.models.db import Job
+    from sqlalchemy import bindparam, update
+    table, done, last = Job.__table__, 0, None
+    while True:
+        q = (db.query(Job.id, *(getattr(Job, c) for c in POSTING_COLUMNS))
+             .filter(Job.score_meta.isnot(None), Job.posting_hash.is_(None)))
+        if last is not None:
+            q = q.filter(Job.id > last)
+        rows = q.order_by(Job.id).limit(batch).all()
+        if not rows:
+            return done
+        db.execute(update(table).where(table.c.id == bindparam("b_id"))
+                   .values(posting_hash=bindparam("hash")), [{"b_id": r.id, "hash": posting_hash(r)} for r in rows])
+        db.commit()
+        done, last = done + len(rows), rows[-1].id
 
 
 SEED_SEARCHES = [
@@ -2175,6 +2198,7 @@ def run_seeds():
             migrate_apply_targets(db)
             migrate_job_sightings(db)
             migrate_job_facts(db)
+            fill_posting_hashes(db)
             migrate_cv_terminology(db)
             migrate_h1b_to_visa_cache(db)
     finally:

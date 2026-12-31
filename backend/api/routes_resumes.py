@@ -2119,7 +2119,7 @@ async def _score_resume_impl(resume_id: str, depth: str):
     from types import SimpleNamespace
     from backend.analyzer.cv_scorer import locked_job, record_failure, score_job_sync
     from backend.analyzer.score_keys import TAILORED, ScoringSet
-    from backend.analyzer.score_meta import apply_score_result, meta_entry, note_failure
+    from backend.analyzer.score_meta import apply_score_result, meta_entry, note_failure, posting_hash
     from backend.analyzer.scoring_context import detach_job, load_candidate
 
     # -- Phase 1: read the copy and its job, then release -------------------
@@ -2150,6 +2150,7 @@ async def _score_resume_impl(resume_id: str, depth: str):
                 return "No linked job or saved job description"
             stand_in = SimpleNamespace(id=None, company=None, title=None, description=jd_text,
                                        candidate=load_candidate(db))
+            stand_in.posting_hash = posting_hash(stand_in)
 
         resume_text = _resume_to_score_text(resume.json_data or {})
         if len(resume_text) < 50:
@@ -2163,8 +2164,10 @@ async def _score_resume_impl(resume_id: str, depth: str):
 
     # -- Phase 2: the LLM call, with no connection held ---------------------
     if job_ref is not None:
-        from backend.analyzer.cv_scorer import _job_text_from_row, _fetch_job_text
-        job_text = _job_text_from_row(job_ref) or await _fetch_job_text(job_ref.id, job_ref.url)
+        from backend.analyzer.cv_scorer import _job_text_from_row, fetch_text_for
+        job_text = _job_text_from_row(job_ref)
+        if not job_text:
+            job_ref, job_text = await fetch_text_for(job_ref, job_ref.url)
         if not job_text:
             logger.error(f"Score: job {job_ref.id} has no text to score against")
             record_failure(job_ref.id, "The posting has no text to score")

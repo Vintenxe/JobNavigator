@@ -42,6 +42,7 @@ def test_new_columns_arrive_empty_so_old_rows_keep_their_meaning(pg_upgraded):
     assert all(s["title_exclude_keywords"] == ["intern", "junior", "associate"] for s in legacy)
     job = _rows(pg_upgraded, "jobs")[0]
     assert job["score_meta"] is None and job["ignored_reason"] is None and job["pay_min"] is None
+    assert job["posting_hash"] is None      # nothing was scored under this release yet
 
 
 def test_a_second_and_third_boot_change_nothing(pg_upgraded):

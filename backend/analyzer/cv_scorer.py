@@ -43,7 +43,7 @@ def _flatten_resume(json_data: dict, contact: bool = True) -> str:
 
 from backend.analyzer.score_keys import PERSONA, TAILORED, ScoringSet  # noqa: E402
 from backend.analyzer.score_meta import (  # noqa: E402
-    SKIPPED, apply_score_result, context_hash, note_failure, posting_hash, rubric_hash, run_best, schema_hash,
+    SKIPPED, apply_score_result, context_hash, note_failure, rubric_hash, run_best, schema_hash,
 )
 
 # Reserved id used in selected_resume_ids / default_resume_id to mean
@@ -262,6 +262,25 @@ async def _fetch_job_text(job_id, url: str) -> str | None:
     return None
 
 
+async def fetch_text_for(job_ref, url: str) -> tuple:
+    """(job_ref, text) for a detached job without text, fetched live. The fetch may store facts read
+    out of the text (its pay), so the copy is made anew from the row: the prompt then names them,
+    and the score's posting hash is of the job as it was scored."""
+    text = await _fetch_job_text(job_ref.id, url)
+    if not text:
+        return job_ref, None
+    db = SessionLocal()
+    try:
+        row = db.query(Job).filter(Job.id == job_ref.id).first()
+        if row is not None:
+            job_ref = scoring_context.detach_job(row, job_ref.candidate)
+    except Exception as e:      # the text is there: score with the facts known before
+        logger.warning(f"Job {job_ref.id}: could not read the job again after its fetch: {e}")
+    finally:
+        db.close()
+    return job_ref, text
+
+
 async def _get_job_text(job: Job, db=None) -> str | None:
     """Job text from description, cached page, or a live fetch; None if nothing is available.
 
@@ -284,7 +303,7 @@ async def _get_job_text(job: Job, db=None) -> str | None:
 
 
 # The answer only; the client adds room for reasoning where a model needs it. Full has a status and
-# evidence for each requirement (scoring_context.REPORT_ADDENDUM), which 2000 could cut off.
+# evidence for each requirement (scoring_context.report_addendum), which 2000 could cut off.
 MAX_TOKENS = {"light": 600, "full": 4000}
 
 REPORT_KEYS = ("summary", "breakdown", "requirement_mapping", "keyword_coverage_pct",
@@ -340,8 +359,9 @@ def _prompt_parts(job, cv_texts: dict, job_text: str, cfg) -> tuple:
         schema = schema.replace('"CV_NAME"', " | ".join(json.dumps(name, ensure_ascii=False) for name in labels))
     if cfg.depth == "full" and cfg.standard:
         schema += "\n\n" + scoring_context.SUM_RULE
-    if cfg.depth == "full" and "requirement_mapping" in cfg.schema:
-        schema += "\n\n" + scoring_context.REPORT_ADDENDUM
+    addendum = scoring_context.report_addendum(cfg.schema) if cfg.depth == "full" else ""
+    if addendum:
+        schema += "\n\n" + addendum
 
     # CACHEABLE PREFIX: rubric + rules + CV sections + schema. Invariant across jobs scored
     # against the same CV set. Anthropic ephemeral cache TTL = 5 min.
@@ -369,7 +389,7 @@ def _read_reply(resp, labels, cfg) -> dict:
         if resp.get("truncated"):
             raise score_validate.ReplyInvalid(["it was cut off at the output limit; answer more briefly"], CUT_OFF_MESSAGE)
         raise score_validate.ReplyInvalid(["it was not a valid JSON object"], UNPARSEABLE_MESSAGE)
-    return score_validate.check(parsed, labels, cfg.depth, cfg.standard)
+    return score_validate.check(parsed, labels, cfg.depth, cfg.standard, cfg.schema)
 
 
 async def _assess(job, cv_texts: dict, job_text: str, cfg) -> dict:
@@ -379,6 +399,7 @@ async def _assess(job, cv_texts: dict, job_text: str, cfg) -> dict:
     system_msg = ("You are a senior tech recruiter evaluating candidate-job fit. Score precisely using the rubric "
                   "provided. Return ONLY valid JSON, no markdown." + scoring_context.SYSTEM_NOTE)
     prefix, prompt, cut = _prompt_parts(job, cv_texts, job_text, cfg)
+    raised = scoring_context.authorization_raised(job_text, job)
     max_tokens = MAX_TOKENS[cfg.depth]
     correction = ""
 
@@ -432,8 +453,9 @@ async def _assess(job, cv_texts: dict, job_text: str, cfg) -> dict:
                 "provider": provider, "model": model, "run_id": current_run_id(),
                 "truncated": cut["truncated"],
                 "validation": score_validate.STANDARD if cfg.standard else score_validate.CUSTOM,
-                "context_hash": context_hash(getattr(job, "candidate", None)),
-                "posting_hash": posting_hash(job, job_text),
+                "authorization_raised": raised,
+                "context_hash": context_hash(getattr(job, "candidate", None), raised),
+                "posting_hash": getattr(job, "posting_hash", None),
                 "rubric_hash": rubric_hash(cfg.rubric), "schema_hash": schema_hash(cfg.schema),
             }
             if reply["_notes"]:
@@ -764,7 +786,7 @@ async def _analyze_unscored_jobs(status: str, attempted: set):
         if needs_fetch:
             no_text_ids = []
             for (job_ref, cv_texts, depth, url) in needs_fetch:
-                fetched = await _fetch_job_text(job_ref.id, url)
+                job_ref, fetched = await fetch_text_for(job_ref, url)
                 if fetched:
                     to_score.append((job_ref, cv_texts, depth, fetched))
                 else:
@@ -894,7 +916,7 @@ async def score_single_job(job_id: str, cv_ids: list = None, depth: str = "full"
 
     # ── Phase 1b: live page fetch, with the connection already released ──
     if not job_text:
-        job_text = await _fetch_job_text(job_id, job_url)
+        job_ref, job_text = await fetch_text_for(job_ref, job_url)
     if not job_text:
         logger.warning(f"Job {job_id} has no text, skipping scoring")
         record_failure(job_id, "The posting has no text to score")

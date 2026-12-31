@@ -96,15 +96,16 @@ def _evidence(sentence: str, word: str = "") -> str:
 _CLEARANCE_WORD = re.compile(
     r"\b(?:clearances?|clearable|secret|public\s{1,3}trust|ts\s?[/-]\s?sci)\b", re.I)
 
-# Words that look like a clearance and are not one. Taken out of the sentence before it is read.
-_NOT_CLEARANCE = re.compile(
+# Words that look like a clearance and are not one. Taken out of the sentence before it is read
+# (scoring_context reads it too).
+NOT_CLEARANCE = re.compile(
     r"\btrade[\s-]secrets?\b|\bvictoria['’]?s\s+secret\b|\bsecret\s+(?:sauce|recipe|ingredient|weapon|menu|santa"
     r"|shoppers?|service|manager|management|key|store|code|life|garden|society|formula|to(?!\s+(?:ts|top)))\b"
     r"|\b(?:top[\s-]secret)\s+(?:recipes?|sauce|formula|ingredients?|menu)\b"
     r"|\b(?:client|api|shared|kubernetes|k8s|open|dirty|best[\s-]kept|little|big)\s+secret\b"
     # clearance as in a shop, a warehouse, a hospital, an airport, a licence
     r"|\bclearance\s+(?:sales?|items?|racks?|events?|cent(?:er|re)|merchandise|sections?|prices?|pricing|aisles?"
-    r"|stores?|goods|stock|products?|bins?|outlets?|markdowns?|rates?|heights?|procedures?\s+for\s+customs)\b"
+    r"|stores?|goods|stock|inventory|products?|bins?|outlets?|markdowns?|rates?|heights?|procedures?\s+for\s+customs)\b"
     r"|\b(?:customs?|import|export|cargo|freight|border|medical|health|physical|drug|toxicology|tb|immunization"
     r"|fingerprint|doj|fbi|child\s+abuse|criminal|background(?:\s+check)?|police|pre-?employment|act\s+\d{2,3}"
     r"|state|teacher|credential(?:ing)?|legal|rights|music|copyright|trademark|patent|script|talent|image|fda"
@@ -180,7 +181,7 @@ def _mentions(s: str) -> list:
 def _sentence_level(s: str) -> Optional[tuple]:
     """(weight, level) of one sentence: 3 = it asks for the clearance, 2 = it says none is
     needed, 1 = a mention, 0 = only a preference. None when it names no clearance."""
-    s = _NOT_CLEARANCE.sub(" ; ", s)
+    s = NOT_CLEARANCE.sub(" ; ", s)
     named = _mentions(s)
     none = bool(_NONE.search(s))
     if not named:
