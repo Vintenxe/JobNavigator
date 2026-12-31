@@ -380,8 +380,8 @@ def extract_salary(description: str, h1b_median_salary: int = None, explicit_usd
 
 def apply_salary_to_job(job, company_h1b_median: int = None) -> None:
     """Extract salary from job description and update job fields; only updates if no salary is already set from the scraper."""
-    if job.salary_min and job.salary_source == "posting":
-        return  # Already have salary from scraper
+    if (job.salary_min or job.salary_max) and job.salary_source in ("posting", "levels_fyi"):
+        return  # Already have salary from the source, whose own field beats a figure in its text
 
     result = extract_salary(job.description or "", company_h1b_median)
     job.salary_min = result["salary_min"]

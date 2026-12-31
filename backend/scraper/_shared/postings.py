@@ -447,6 +447,18 @@ def posting_key(url) -> Optional[str]:
     return None
 
 
+# Systems whose posting id IS the employer's requisition number: Workday's "_JR-12345" and the id
+# in an Oracle Recruiting link. Every other id here (Greenhouse, Lever, iCIMS, …) is the system's
+# own number for one listing, and says nothing about the requisition behind it.
+_REQUISITION_KEYS = re.compile(r"^(?:workday|oracle):[^:]*:(.+)$")
+
+
+def requisition_of_key(key) -> Optional[str]:
+    """The requisition number a posting key holds ("workday:acme:R-12345" -> "R-12345"), or None."""
+    m = _REQUISITION_KEYS.match(key or "")
+    return m.group(1) if m else None
+
+
 def is_employer_key(key) -> bool:
     """True for a key from the employer's own system, False for a job board listing or None."""
     return bool(key) and not key.startswith(BOARD_KEY_PREFIXES)
