@@ -480,7 +480,7 @@ export default function Applications() {
       dot: STAGE[t.to]?.dot || 'var(--line-strong)',
     }))
     if (d.last_email_received) h.push({ what: 'Reply detected in Gmail', at: d.last_email_received, dot: 'var(--line-strong)' })
-    if (d.applied_at) h.push({ what: `Applied with ${d.submitted_resume?.name || d.tailored_resume_name || d.cv_version_used || d.best_cv || 'unknown résumé'}`, at: d.applied_at, dot: 'var(--line-strong)' })
+    if (d.applied_at) h.push({ what: `Applied with ${d.submitted_resume?.name || d.tailored_resume_name || d.cv_version_used || 'a résumé that was not recorded'}`, at: d.applied_at, dot: 'var(--line-strong)' })
     if (d.discovered_at) h.push({ what: `Discovered via ${srcLabel(d.source, apifyBoards)}`, at: d.discovered_at, dot: 'var(--line-strong)' })
     return h.sort((a, b) => new Date(b.at) - new Date(a.at))
   }, [d])
@@ -744,7 +744,7 @@ function Detail({ d, history, menuOpen, setMenuOpen, onPatch, onRecordSent, push
                   editIv, setEditIv, ivDraft, setIvDraft, openIvEdit, saveInterview,
                   addInterview, canAddInterview, delInterview, toggleInterview, openPrep }) {
   const meta = [payLabel(d, { sep: '–' }).text, d.location].filter(Boolean).join(' · ')
-  const cv = d.submitted_resume?.name || d.tailored_resume_name || d.cv_version_used || 'unknown résumé'
+  const cv = d.submitted_resume?.name || d.tailored_resume_name || d.cv_version_used || 'a résumé that was not recorded'
   const ivs = d.interviews || []
 
   return (

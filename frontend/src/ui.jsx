@@ -1350,6 +1350,15 @@ export function CheckGlyph({ size = 12, title, style, className }) {
     </svg>
   )
 }
+// Six dots: the handle a row is dragged by.
+export function GripGlyph({ size = 14, title, style, className }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 14 14" fill="currentColor" aria-hidden={title ? undefined : 'true'}
+      role={title ? 'img' : undefined} aria-label={title} className={className} style={{ display: 'block', flex: '0 0 auto', ...style }}>
+      {[3, 7, 11].map((y) => <React.Fragment key={y}><circle cx="5" cy={y} r="1.1" /><circle cx="9" cy={y} r="1.1" /></React.Fragment>)}
+    </svg>
+  )
+}
 export function CrossGlyph({ size = 12, title, style, className }) {
   return (
     <svg width={size} height={size} viewBox="0 0 12 12" className={className}
@@ -1941,18 +1950,22 @@ export function NavLink({ pad, onClick, title, ariaLabel, children, style, class
 // glyph a single row carries. Both are muted at rest and swing to --hover-bad-*
 // on hover (`v2-hover-bad` washes the box, `v2-hover-bad-text` the ink).
 export const RemoveLink = ({ onClick, children = 'Remove' }) => (
-  <span {...act(onClick, false)} className="v2-hover-bad v2-hover-bad-text"
+  <span {...act(onClick, false)} className="v2-hover-bad v2-hover-bad-text v2-tight"
     style={{ fontSize: 'var(--t-11-5)', lineHeight: '17px', color: 'var(--helper-ink)', cursor: 'pointer', whiteSpace: 'nowrap' }}>{children}</span>
 )
 export const RemoveX = ({ onClick, title = 'Remove', size = 11, lh }) => (
-  <span {...act(onClick, false)} title={title} aria-label={title} className="v2-hover-bad v2-hover-bad-text"
+  <span {...act(onClick, false)} title={title} aria-label={title} className="v2-hover-bad v2-hover-bad-text v2-tight"
     style={{ flex: '0 0 auto', color: 'var(--helper-ink)', fontSize: size, cursor: 'pointer', lineHeight: lh }}>✕</span>
 )
 // The reorder pair: an 8px ▲▼ column at --helper-ink, each arrow a `v2-navlink`.
 // `upOff` / `downOff` dim an end of the list to 0.35 and take the hover and pointer away.
-export function MoveArrows({ onUp, onDown, upOff, downOff, style, className }) {
-  const arrow = (fn, off, title, glyph) => (
-    <span {...act(fn, off)} title={title} aria-disabled={off || undefined} className={off ? undefined : 'v2-navlink'}
+// `label` says what moves ("Skills", "bullet 2"), so that a page of these pairs does not read as
+// "Move up, Move down" over and over. `moveId` marks the two arrows for a list that puts the
+// focus back on them after a move (ResumeSections.jsx `useMoves`).
+export function MoveArrows({ onUp, onDown, upOff, downOff, label, moveId, style, className }) {
+  const arrow = (fn, off, dir, glyph) => (
+    <span {...act(fn, off)} title={`Move ${dir}`} aria-label={label ? `Move ${label} ${dir}` : undefined}
+      data-move={moveId ? `${moveId}:${dir}` : undefined} aria-disabled={off || undefined} className={off ? undefined : 'v2-navlink v2-tight'}
       style={{ opacity: off ? 0.35 : 1, cursor: off ? 'default' : 'pointer' }}>{glyph}</span>
   )
   return (
@@ -1960,8 +1973,8 @@ export function MoveArrows({ onUp, onDown, upOff, downOff, style, className }) {
       flex: '0 0 auto', display: 'flex', flexDirection: 'column', gap: 1,
       color: 'var(--helper-ink)', fontSize: 8, ...style,
     }}>
-      {arrow(onUp, upOff, 'Move up', '▲')}
-      {arrow(onDown, downOff, 'Move down', '▼')}
+      {arrow(onUp, upOff, 'up', '▲')}
+      {arrow(onDown, downOff, 'down', '▼')}
     </span>
   )
 }
