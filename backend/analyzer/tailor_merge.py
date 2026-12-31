@@ -39,6 +39,11 @@ def without_run_state(data) -> dict:
     return out
 
 
+# What a role is made of. Anything else on an entry (a reference's phone number, the app's own "_"
+# keys) is in no prompt.
+_ROLE_FIELDS = ("company", "title", "date", "dates", "location", "description", "bullets")
+
+
 def prompt_sections(base: dict) -> tuple[dict, str]:
     """(the sections the model may rewrite, the custom sections as text for context), both from
     the visible document only."""
@@ -46,7 +51,8 @@ def prompt_sections(base: dict) -> tuple[dict, str]:
     skills = doc.get("skills") or {}
     sections = {
         "summary": doc.get("summary", ""),
-        "experience": list(doc.get("experience") or []),
+        "experience": [{k: v for k, v in e.items() if k in _ROLE_FIELDS} if isinstance(e, dict) else e
+                       for e in doc.get("experience") or []],
         "skills": skills if isinstance(skills, dict) else dict(skill_rows(skills)),
     }
     return sections, _custom_text(doc)

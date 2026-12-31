@@ -24,6 +24,7 @@ from backend.api._input import str_field, uuid_filter
 from backend.analyzer.model_json import UNPARSEABLE_MESSAGE, ModelReplyError, parse_model_json
 from backend.analyzer.tailor_merge import merge_tailored, prompt_sections, without_run_state
 from backend.job_monitor import launch_background, JobAlreadyRunningError
+from backend.redact import scrub
 from backend.resume_backup import (
     BackupError, MAX_BYTES as BACKUP_MAX_BYTES, MAX_RESUMES as BACKUP_MAX_RESUMES, export_document, import_document,
 )
@@ -1264,7 +1265,7 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                     _tracker.record(_resp)
                     raw = _resp["text"]
             except Exception as e:
-                logger.error(f"Tailor LLM failed for base={base_resume_id} job={job_id}: {e}")
+                logger.error(f"Tailor LLM failed for base={base_resume_id} job={job_id}: {scrub(e)}")
                 raise
 
             try:
