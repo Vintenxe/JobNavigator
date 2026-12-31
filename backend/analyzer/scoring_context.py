@@ -411,11 +411,14 @@ JOB_FIELDS = (
 
 def detach_job(job, candidate: Optional[dict] = None, **extra) -> SimpleNamespace:
     """A copy of the job's facts that outlives the session, for the phases that hold none.
-    `candidate` (load_candidate) travels with it to the prompt."""
+    `candidate` (load_candidate) travels with it to the prompt, and the hash of the posting as it is
+    stored now to the score's provenance."""
+    from backend.analyzer.score_meta import posting_hash
     ref = SimpleNamespace(**{f: getattr(job, f, None) for f in JOB_FIELDS})
     ref.places = [", ".join(x for x in ((p.city or "").title(), p.region, p.country) if x)
                   for p in getattr(job, "locations", None) or []]
     ref.candidate = candidate
+    ref.posting_hash = posting_hash(job)
     ref.scoring_error = None      # set by the scorer when it returns None
     for k, v in extra.items():
         setattr(ref, k, v)

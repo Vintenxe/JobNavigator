@@ -369,6 +369,9 @@ class Job(AccountScoped, Base):
     # time, model, and the hashes a later read compares to say the score is stale. A score with
     # no entry was made before this existed: its provenance is unknown, not stale.
     score_meta = Column(JSON, nullable=True)
+    # Hash of the posting as stored now (score_meta.keep_posting_hash), compared with the one in
+    # score_meta. Kept for scored jobs only; NULL is worked out from the row when it is needed.
+    posting_hash = Column(String(120), nullable=True)
     # The last scoring attempt failed (retryable); cleared by the next success. The scores of
     # an earlier success stay as they are.
     score_error = Column(String, nullable=True)
@@ -1020,6 +1023,10 @@ install_job_facts()
 # After the posting links: a job outside the account's allowed countries is stored as ignored.
 from backend.scraper._shared.country_filter import install_country_filter  # noqa: E402
 install_country_filter()
+
+# Last: the others may fill facts (pay read from a new description) that this one hashes.
+from backend.analyzer.score_meta import install_posting_hash  # noqa: E402
+install_posting_hash()
 
 
 # ── Uncommitted writes (S2-01) ───────────────────────────────────────────────

@@ -463,27 +463,31 @@ def _is_stale(j, reasons) -> bool:
     return bool(reasons.get(j.best_cv)) if j.best_cv in (j.score_meta or {}) else any(reasons.values())
 
 
-def _stale_ids(q) -> list:
-    """The ids among `q`'s jobs whose score is stale: read in chunks, scored jobs only."""
-    db = q.session
-    ids = [i for (i,) in q.with_entities(Job.id).filter(Job.score_meta.isnot(None), Job.best_cv_score.isnot(None)).all()]
-    out = []
-    for i in range(0, len(ids), 200):
-        jobs = db.query(Job).filter(Job.id.in_(ids[i:i + 200])).all()
-        reasons = _stale_reasons(db, jobs)
-        out += [j.id for j in jobs if _is_stale(j, reasons.get(j.id))]
-    return out
+def _stale_clause(q):
+    """SQL: the jobs of `q` whose score is stale. Reads what the comparison needs and no more: whole
+    rows, with their texts, took seconds on a large feed."""
+    # By a subquery: `q` may be a SELECT DISTINCT, which PostgreSQL refuses over a JSON column.
+    has_meta = Job.score_meta.isnot(None) & Job.best_cv_score.isnot(None)
+    scored = q.with_entities(Job.id).filter(has_meta)
+    rows = (q.session.query(Job.id, Job.best_cv, Job.score_meta, Job.posting_hash)
+            .filter(Job.id.in_(scored)).all())
+    reasons = _stale_reasons(q.session, rows)
+    stale, fresh = [], []
+    for r in rows:
+        (stale if _is_stale(r, reasons.get(r.id)) else fresh).append(r.id)
+    # Name the shorter list: after a change of the rubric every score of a large feed is stale, and
+    # the facets put this clause into a query per menu.
+    return Job.id.in_(stale) if len(stale) <= len(fresh) else has_meta & Job.id.notin_(fresh)
 
 
-def _score_state_clause(q, raw, stale_ids=None):
+def _score_state_clause(q, raw, stale=None):
     """The jobs of `q` in one of the states. `stale` is worked out over q's own filters, so this
-    filter goes last; `stale_ids` when the caller has them already."""
+    filter goes last; `stale` (a _stale_clause) when the caller has it already."""
     picked = _picked(raw, SCORE_STATES, "score_state")
     plain = [v for v in picked if v != "stale"]
     clauses = [_score_state_case().in_(plain)] if plain else []
     if "stale" in picked and "scored" not in picked:
-        ids = _stale_ids(q) if stale_ids is None else stale_ids
-        clauses.append(Job.id.in_(ids) & (_score_state_case() == "scored"))
+        clauses.append((_stale_clause(q) if stale is None else stale) & (_score_state_case() == "scored"))
     return or_(*clauses)
 
 
@@ -529,7 +533,7 @@ def _apply_common_filters(q, status=None, company=None, source=None, h1b_verdict
                           max_score=None, apply_ats=None, needs_account=None, salary_state=None,
                           include_unknown_salary=False, employment_type=None, clearance=None,
                           posted_within=None, score_state=None, matched_search=None, possible_copy=None,
-                          stale_ids=None):
+                          stale=None):
     """Apply shared filter logic for job list and filter-list endpoints."""
     clause = _link_kind_clause(link_kind)
     if clause is not None:
@@ -597,7 +601,7 @@ def _apply_common_filters(q, status=None, company=None, source=None, h1b_verdict
     if possible_copy is not None:
         q = q.filter(_possible_copy_clause() if possible_copy else ~_possible_copy_clause())
     if score_state:
-        q = q.filter(_score_state_clause(q, score_state, stale_ids))
+        q = q.filter(_score_state_clause(q, score_state, stale))
     return q
 
 
@@ -801,7 +805,7 @@ def job_facets(
                 min_salary=min_salary, max_salary=max_salary, search_id=search_id, **more)
     if "stale" in (more["score_state"] or ""):
         # one reading for all the menus below
-        base["stale_ids"] = _stale_ids(db.query(Job))
+        base["stale"] = _stale_clause(db.query(Job))
 
     def _counts(col, drop):
         """(value, count) rows for one column with that column's own filter lifted."""

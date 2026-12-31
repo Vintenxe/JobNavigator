@@ -504,7 +504,7 @@ async def test_a_fresh_score_is_not_stale_and_a_rename_or_new_phone_changes_noth
     (lambda db, r, j: setattr(r, "json_data", _resume("Something else")), "resume_changed"),
     (lambda db, r, j: db.delete(r), "resume_deleted"),
     (lambda db, r, j: setattr(make_persona(db), "scoring_profile", {"min_compensation": 90000}), "context_changed"),
-    (lambda db, r, j: setattr(make_persona(db), "work_auth", {"authorized_us": True}), "context_changed"),
+    (lambda db, r, j: setattr(make_persona(db), "scoring_profile", {"objectives": "Radio"}), "context_changed"),
     (lambda db, r, j: setattr(db.query(Job).get(j.id), "description", JD + "Now with a pager."), "posting_changed"),
     (lambda db, r, j: setattr(db.query(Job).get(j.id), "pay_min", 45.0), "posting_changed"),
     (lambda db, r, j: set_setting(db, "scoring_rubric", "My own rubric"), "rubric_changed"),
@@ -520,6 +520,194 @@ async def test_a_change_names_its_reason_and_starts_no_run(test_db, llm, change,
     make_resume(test_db, name="Still one", json_data=_resume())
     await analyze_unscored_jobs(status="saved")
     assert len(llm.calls) == 1      # stale is a label: only an explicit rescore spends anything
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    {"work_auth": {"authorized_us": True}}, {"scoring_profile": {"clearance": {"level": "secret", "status": "active"}}}])
+@pytest.mark.parametrize("asks, reasons", [("", []), ("Must be a US citizen.", ["context_changed"])])
+async def test_an_authorization_answer_concerns_only_postings_that_ask(test_db, llm, change, asks, reasons):
+    make_persona(test_db)
+    r, job = make_resume(test_db, name="Net", json_data=_resume()), make_job(test_db, description=JD + asks)
+    llm.replies += [_full({"Net": 80})] * 2
+    await _score(job, r)
+    for node, value in change.items():
+        setattr(make_persona(test_db), node, value)
+    test_db.commit()
+    assert _reasons(test_db, job) == reasons
+    await _score(job, r)
+    assert (llm.calls[0] == llm.calls[1]) is (not reasons)      # not stale: a rescore would send the same prompt
+    assert _reasons(test_db, job) == []
+
+
+@pytest.mark.asyncio
+async def test_an_entry_without_the_flag_counts_every_fact(test_db, llm):
+    r, job = await _scored(test_db, llm)
+    row = _row(test_db, job)
+    row.score_meta = {k: {n: v for n, v in e.items() if n != "authorization_raised"} for k, e in row.score_meta.items()}
+    make_persona(test_db).work_auth = {"authorized_us": True}
+    test_db.commit()
+    assert _reasons(test_db, job) == ["context_changed"]
+
+
+# ── Our own copy of the text ─────────────────────────────────────────────────
+
+PAY_LINE = "\nThe salary range for this role is $150,000 - $180,000 per year."
+
+
+def _levels_job(db, monkeypatch, **kw):
+    from backend.scraper._shared import levels_jobs
+
+    async def fetch(url):
+        return {"description": JD + PAY_LINE, "application_url": "https://e.example.com/a"}
+    monkeypatch.setattr(levels_jobs, "fetch_job", fetch)
+    return make_job(db, description=None, url="https://www.levels.fyi/jobs?jobId=123456", **kw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["by hand", "sweep", "tailored copy"])
+async def test_a_job_whose_text_the_scorer_fetched_is_fresh_and_its_pay_is_sent(test_db, llm, monkeypatch, how):
+    from backend.api.routes_resumes import _score_resume_impl
+    make_persona(test_db)
+    job = _levels_job(test_db, monkeypatch, saved=True)
+    r = make_resume(test_db, name="Net", json_data=_resume())
+    if how == "tailored copy":
+        copy = make_resume(test_db, name="Copy", is_base=False, json_data=_resume(), job_id=job.id)
+        llm.replies.append(_full({"Tailored": 80}))
+        await _score_resume_impl(str(copy.id), "full")
+    else:
+        llm.replies.append(_full({"Net": 80}))
+        await (_score(job, r) if how == "by hand" else analyze_unscored_jobs(status="saved"))
+    row = _row(test_db, job)
+    assert row.pay_min == 150000 and row.cv_scores
+    assert "150,000 to 180,000 USD per year" in llm.calls[0]["prompt"]
+    assert _reasons(test_db, job) == []
+
+
+async def _scored_from_its_page(db, llm, monkeypatch, fetched, **kw):
+    """A job scored from its cached page, whose description the tailoring fetches afterwards."""
+    from backend.api.routes_resumes import _resolve_tailoring_jd
+    from backend.scraper.ats import _descriptions
+    make_persona(db)
+    r = make_resume(db, name="Net", json_data=_resume())
+    job = make_job(db, description=None, cached_page_text="Home Jobs About\n" + JD + PAY_LINE, **kw)
+    llm.replies.append(_full({"Net": 80}))
+    await _score(job, r)
+    assert _reasons(db, job) == []
+
+    async def fetch(url):
+        return fetched
+    monkeypatch.setattr(_descriptions, "_fetch_job_description", fetch)
+    assert await _resolve_tailoring_jd(_row(db, job), db) == fetched
+    return job
+
+
+@pytest.mark.asyncio
+async def test_our_own_copy_of_the_text_is_not_a_changed_posting(test_db, llm, monkeypatch):
+    job = await _scored_from_its_page(test_db, llm, monkeypatch, JD + PAY_LINE)
+    assert _row(test_db, job).pay_min == 150000      # read out of the new copy: it was unknown, not different
+    assert _reasons(test_db, job) == []
+
+
+@pytest.mark.asyncio
+async def test_a_known_fact_that_changes_with_the_copy_still_counts(test_db, llm, monkeypatch):
+    job = await _scored_from_its_page(test_db, llm, monkeypatch, JD, location="Denver, CO")
+    _row(test_db, job).location = "Austin, TX"
+    test_db.commit()
+    assert _reasons(test_db, job) == ["posting_changed"]
+
+
+# ── The posting hash on the row ──────────────────────────────────────────────
+
+def _entries(job, *keys):
+    return {k: {"depth": "light", "run_depth": "light", "posting_hash": M.posting_hash(job)} for k in keys}
+
+
+def test_the_row_keeps_the_hash_of_its_posting_once_it_is_scored(test_db):
+    job = make_job(test_db, description=JD)
+    assert _row(test_db, job).posting_hash is None      # nothing to compare it with yet
+    row = _row(test_db, job)
+    row.score_meta = _entries(row, "a")
+    test_db.commit()
+    first = _row(test_db, job).posting_hash
+    assert first == M.posting_hash(_row(test_db, job)) and first.startswith("text.") and len(first) <= 120
+    for change in ({"description": JD + "Now with a pager."}, {"title": "Other"}, {"pay_min": 45.0}, {"arr_remote": True},
+                   {"description": None}, {"cached_page_text": "A cached page. " * 9}):
+        before = _row(test_db, job).posting_hash
+        row = _row(test_db, job)
+        for k, v in change.items():
+            setattr(row, k, v)
+        test_db.commit()
+        now = _row(test_db, job)
+        assert now.posting_hash == M.posting_hash(now) != before, change
+    before = now.posting_hash
+    now.seen, now.status = True, "saved"
+    test_db.commit()
+    assert _row(test_db, job).posting_hash == before
+
+
+def test_a_hash_that_cannot_be_made_never_stops_a_write(test_db, monkeypatch):
+    job = make_job(test_db, title="Engineer", description=JD)
+
+    def broken(_job):
+        raise ValueError("odd text")
+    entries = _entries(job, "a")
+    monkeypatch.setattr(M, "posting_hash", broken)
+    row = _row(test_db, job)
+    row.score_meta, row.title = entries, "Stored"
+    test_db.commit()
+    monkeypatch.undo()
+    row = _row(test_db, job)
+    assert row.title == "Stored" and row.posting_hash is None
+    test_db.query(Job).filter(Job.id == job.id).update({"title": "Engineer"})
+    test_db.commit()
+    assert M.stale_reasons_for(test_db, [_row(test_db, job)]) == {job.id: {"a": []}}      # worked out on read
+
+
+def test_a_posting_is_hashed_at_most_once_for_all_its_scores(test_db, monkeypatch):
+    job = make_job(test_db, description=JD)
+    row = _row(test_db, job)
+    row.score_meta = _entries(row, "a", "b", "c")
+    test_db.commit()
+    made, real = [], M.posting_hash
+    monkeypatch.setattr(M, "posting_hash", lambda j: made.append(1) or real(j))
+    assert M.stale_reasons_for(test_db, [_row(test_db, job)])[job.id] == {"a": [], "b": [], "c": []} and made == []
+    test_db.query(Job).filter(Job.id == job.id).update({"posting_hash": None})      # as an older row has it
+    test_db.commit()
+    M.stale_reasons_for(test_db, [_row(test_db, job)])
+    assert made == [1]
+
+
+def test_the_stale_filter_reads_no_texts(test_db, api_client):
+    from sqlalchemy import event
+    from backend.api.routes_jobs import _stale_clause
+    for i in range(5):
+        job = make_job(test_db, description=JD + str(i), best_cv="a", best_cv_score=70, cv_scores={"a": 70})
+        job.score_meta = _entries(job, "a")
+        test_db.commit()
+    job.description = "Another posting altogether. " * 9
+    test_db.commit()
+    seen, engine = [], test_db.get_bind()
+
+    def note(conn, cur, statement, *a):
+        seen.append(statement)
+    event.listen(engine, "before_cursor_execute", note)
+    try:
+        _stale_clause(test_db.query(Job))
+    finally:
+        event.remove(engine, "before_cursor_execute", note)
+    assert seen and not [q for q in seen if "jobs.description" in q or "jobs.cached_page_text" in q]
+    assert api_client.get("/api/jobs?score_state=stale").json()["total"] == 1
+    # most scores stale: the clause names the fresh ones instead, with the same answer
+    set_setting(test_db, "scoring_rubric", "Another rubric")
+    for row in test_db.query(Job).order_by(Job.id).limit(4):
+        row.score_meta = {"a": {**row.score_meta["a"], "rubric_hash": "0" * 16}}
+    make_job(test_db, description=JD)      # not scored: never stale
+    test_db.commit()
+    stale = {str(j.id) for j in test_db.query(Job) if j.score_meta
+             and any(M.stale_reasons_for(test_db, [j])[j.id].values())}
+    got = {j["id"] for j in api_client.get("/api/jobs?score_state=stale").json()["jobs"]}
+    assert len(stale) >= 4 and got == stale
 
 
 @pytest.mark.asyncio

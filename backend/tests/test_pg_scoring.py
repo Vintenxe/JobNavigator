@@ -73,6 +73,45 @@ def test_two_runs_of_one_job_both_keep_their_scores(owner):
     db.close()
 
 
+@pytest.mark.parametrize("others", [0, 3])
+def test_every_list_takes_the_stale_filter(owner, others):
+    """The lists select DISTINCT values, which PostgreSQL refuses over a JSON column; `others` fresh
+    jobs decide whether the clause names the stale ones or the fresh ones."""
+    from fastapi.testclient import TestClient
+    import backend.main as main
+    entry = {"depth": "light", "run_depth": "light", "posting_hash": "text." + "0" * 16 + ".-" * 7}
+    old = _job(external_id="old", company="Old Co", source="x", score_meta={"a": entry}, best_cv="a", best_cv_score=70)
+    for i in range(others):
+        _job(external_id=f"f{i}", company="New Co", source="y", score_meta={"a": {"depth": "light"}}, best_cv="a", best_cv_score=70)
+    _job(external_id="unscored", company="None Co", source="z")
+    client = TestClient(main.app)
+
+    def get(path):
+        r = client.get(f"/api/jobs{path}score_state=stale")
+        assert r.status_code == 200, r.text
+        return r.json()
+    assert [j["id"] for j in get("?")["jobs"]] == [str(old)]
+    assert get("/companies/list?") == ["Old Co"] and get("/sources/list?") == ["x"]
+    assert get("/companies/list?counts=1&") == [{"name": "Old Co", "count": 1}]
+    assert [(r["name"], r["count"]) for r in get("/facets?")["sources"]] == [("x", 1)]
+
+
+def test_a_start_fills_the_posting_hashes_that_are_missing_once(owner):
+    from sqlalchemy import text
+    from backend.seed import fill_posting_hashes
+    ids = [_job(external_id=f"h{i}", score_meta={"a": {"depth": "light"}}) for i in range(5)]
+    unscored = _job(external_id="plain")
+    db = m.SessionLocal()
+    want = {j.id: j.posting_hash for j in db.query(m.Job)}
+    assert want[unscored] is None and all(want[i] for i in ids)
+    db.execute(text("update jobs set posting_hash = null"))
+    db.commit()
+    assert fill_posting_hashes(db, batch=2) == 5 and fill_posting_hashes(db) == 0
+    db.expire_all()
+    assert {j.id: j.posting_hash for j in db.query(m.Job)} == want
+    db.close()
+
+
 def test_the_sweep_query_runs_and_waits_only_for_rejected_replies(owner):
     now = datetime.now(timezone.utc)
     never = _job(external_id="a")

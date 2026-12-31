@@ -267,7 +267,7 @@ def test_a_stale_score(api_client, test_db, monkeypatch):
 
     def reasons(_db, rows):
         calls.append(len(rows))
-        return {j.id: {"r": ["posting_changed"]} for j in rows if j.title == "posted"}
+        return {j.id: {"r": ["posting_changed"]} for j in rows if j.id == jobs["posted"].id}
     monkeypatch.setattr("backend.analyzer.score_meta.stale_reasons_for", reasons)
     states = {j["title"]: j["score_state"] for j in api_client.get("/api/jobs").json()["jobs"]}
     assert (states["posted"], states["levels"]) == ("stale", "scored") and calls == [2]
