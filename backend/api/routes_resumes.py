@@ -1181,13 +1181,14 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                 base_id_for_parent = base.id
 
             jd_text = job_description_override or ""
-            job_name = ""
+            job_name = job_title = ""
             job_ref = None
             if job_id:
                 job = db.query(Job).filter(Job.id == job_id).first()
                 if not job:
                     logger.error(f"Tailor: job {job_id} missing at execution time")
                     raise RuntimeError(f"Tailor: job {job_id} missing at execution time")
+                job_title = job.title or ""
                 job_name = f"{job.company} \u2014 {job.title}" if job.company else (job.title or "")
                 job_ref = SimpleNamespace(id=job.id, description=job.description,
                                           url=job_link(job), cached_page_text=job.cached_page_text)
@@ -1275,7 +1276,7 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                     raise ModelReplyError(UNPARSEABLE_MESSAGE)
 
         # The reply rewrites text; the facts stay the résumé's own (tailor_merge). base_data is not changed.
-        tailored_data, review = merge_tailored(base_data, llm_result, notes)
+        tailored_data, review = merge_tailored(base_data, llm_result, notes, posting=jd_text, job_title=job_title)
         if review:
             logger.info("Tailor: %d claim(s) of the reply need the user's confirmation", len(review))
 

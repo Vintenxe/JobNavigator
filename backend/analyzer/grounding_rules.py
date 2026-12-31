@@ -23,7 +23,11 @@ TAILOR_GROUNDING = (
     "wording, not the meaning ('post-mortem action items' must not become "
     "'failure-mode findings'). Naming the same work with the job's own term is wording "
     "('identity checks' may become 'ID&V' when the job says ID&V).\n"
-    "- Add no tools, systems or domains that the source resume does not name.\n"
+    "- Add no tools, systems or domains that the source resume does not name, and name a tool only in "
+    "the role it was used in.\n"
+    "- Claim no certification, clearance, degree or rank (senior, lead, principal) that the source "
+    "resume does not state. When the job title has such a rank, leave the rank out. What the resume "
+    "calls in progress, expired, inactive or basic stays so in your text.\n"
     "- If the job asks for something the resume lacks, leave it out."
 )
 

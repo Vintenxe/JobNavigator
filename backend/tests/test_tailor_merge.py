@@ -92,7 +92,6 @@ def test_an_entry_without_a_name_goes_by_position():
     ("Cut p95 latency for fourteen services", True),
     ("Cut p95 latency for twenty services", False),
     ("Doubled throughput while cutting p95 latency", False),
-    ("Cut p95 latency on S3 and B2B traffic", True),          # digits in a name are not a quantity
     ("Cut p95 latency, saving $2.5M", False),
     ("Cut p95 latency for 1.2K merchants", False),            # Contoso's number, not this role's
 ])
@@ -105,6 +104,13 @@ def test_a_number_the_role_does_not_show_reverts_the_bullet(bullet, supported):
         assert review[0]["kind"] == "bullet" and review[0]["proposed"] == bullet and review[0]["kept"] == kept
         assert review[0]["where"] == "Experience · Northwind Traders · Senior Engineer"
         assert "is not in the résumé or your notes" in review[0]["reason"]
+
+
+def test_digits_in_a_name_are_not_a_quantity():
+    base = {"experience": [{**NORTHWIND, "bullets": ["Cut p95 latency for B2B clients, with files on S3"]}]}
+    text = "Cut p95 latency on S3 and B2B traffic"
+    data, review = merge({"experience": [{**NORTHWIND, "bullets": [text]}]}, base)
+    assert data["experience"][0]["bullets"] == [text] and review == []
 
 
 def test_the_same_quantity_may_be_written_another_way():
@@ -218,7 +224,9 @@ def test_hidden_sections_are_neither_sent_nor_rewritten():
                           "experience": [{**NORTHWIND, "bullets": ["Cut p95 latency by 38%", "Used Kafka"]}]}, HIDDEN)
     assert data["summary"] == BASE["summary"] and data["skills"] == BASE["skills"]
     assert data["section_layout"] == HIDDEN["section_layout"] and data["custom_sections"] == HIDDEN["custom_sections"]
-    assert review == []
+    # Kafka stands in the hidden section only, so nothing the reader sees shows it.
+    assert [(r["proposed"], r["kept"], r["reason"]) for r in review] == [
+        ("Used Kafka", BASE["experience"][0]["bullets"][1], "Kafka is not in the résumé or your notes")]
 
 
 def test_a_list_of_skills_reaches_the_prompt():
@@ -275,6 +283,22 @@ async def test_a_run_makes_a_guarded_copy_and_leaves_the_base_alone(test_db, mon
         page = rr._render_html(made.json_data, template, "letter")
         assert "9,999" not in page and "Any Kubernetes work?" not in page and "SECRET" not in page
     assert "9,999" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("summary,used", [
+    ("Billing Analyst with 9 years on payment systems.", True),               # the title of the job it is for
+    ("Billing Analyst with 9 years on payment systems and Zuora.", False), ("PMP-certified Billing Analyst.", False)])
+async def test_a_summary_may_name_the_job_but_not_what_the_job_asks_for(test_db, monkeypatch, summary, used):
+    base, job = _setup(test_db)
+    job.title, job.description = "Billing Analyst", "You are PMP-certified and work with Zuora."
+    test_db.commit()
+    _reply(monkeypatch, {"summary": summary})
+    await rr._tailor_impl(str(base.id), str(job.id), None)
+    test_db.expire_all()
+    data = test_db.query(Resume).filter(Resume.is_base.is_(False)).one().json_data
+    assert data["summary"] == (summary if used else BASE["summary"])
+    assert [(r["kind"], r["proposed"]) for r in data.get("_tailor_review", [])] == ([] if used else [("summary", summary)])
 
 
 @pytest.mark.asyncio
