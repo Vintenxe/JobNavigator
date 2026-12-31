@@ -1,10 +1,12 @@
 import React from 'react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, act, waitFor, cleanup } from '@testing-library/react'
 
-vi.mock('../api', () => ({ default: { get: vi.fn(), post: vi.fn() } }))
+vi.mock('../api', () => ({ default: { get: vi.fn(), post: vi.fn(), patch: vi.fn() } }))
+import { MemoryRouter } from 'react-router-dom'
 import api from '../api'
 import { NextStep, Preparation, SentFiles } from '../screens/ApplicationTracking'
+import Applications from '../screens/Applications'
 import { daysUntil, dueFilter, dueOf, isOverdue } from '../screens/applicationDue'
 
 const NOW = new Date(2027, 0, 10, 23, 30)
@@ -68,6 +70,62 @@ describe('next action', () => {
     expect(onPatch).toHaveBeenLastCalledWith({ next_action: null, next_action_date: null })
     pushToast.mock.calls[0][0].onAction()
     expect(onPatch).toHaveBeenLastCalledWith({ next_action: 'Call', next_action_date: '2027-02-01' })
+  })
+})
+
+// On the real screen: patch() is what reports a failure and reads the stored rows again.
+describe('a next action the server did not take', () => {
+  const row = app({ title: 'Engineer', company: 'Acme', next_action: null, next_action_date: null, status_transitions: [] })
+  const wait = (ms = 20) => act(() => new Promise((r) => setTimeout(r, ms)))
+  const answers = []
+  const open = async () => {
+    answers.length = 0
+    api.get.mockImplementation(async (url) => ({ data: url === '/applications' ? { applications: [row], total: 1 } : [] }))
+    api.patch.mockReset().mockImplementation((url, body) => new Promise((ok, no) => answers.push({ body, ok: (more) => ok({ data: { ...row, ...body, ...more } }), fail: () => no(new Error('502')) })))
+    render(<MemoryRouter><Applications /></MemoryRouter>)
+    return { box: await screen.findByLabelText('Next action', { selector: 'input' }), date: screen.getByLabelText('Due date of the next action') }
+  }
+  const type = (el, value) => { fireEvent.change(el, { target: { value } }); fireEvent.blur(el) }
+  const answer = async (i, how) => { answers[i][how](); await wait() }
+  const TOAST = /Could not save that change/
+
+  it('stays in the box, is reported, and goes again on the next blur', async () => {
+    const { box } = await open()
+    type(box, 'Call Jane'); await answer(0, 'fail')
+    expect(document.body.textContent).toMatch(TOAST)
+    expect(box.value).toBe('Call Jane')
+    fireEvent.blur(box)
+    expect(answers.map((a) => a.body)).toEqual([{ next_action: 'Call Jane' }, { next_action: 'Call Jane' }])
+  })
+  it('the same behind a newer save of the date, whichever is answered first', async () => {
+    for (const order of [[[0, 'fail'], [1, 'ok']], [[1, 'ok'], [0, 'fail']]]) {
+      const { box, date } = await open()
+      type(box, 'Call Jane'); type(date, '2027-02-01')
+      for (const [i, how] of order) await answer(i, how)
+      expect(document.body.textContent).toMatch(TOAST)
+      expect(box.value).toBe('Call Jane')
+      expect(date.value).toBe('2027-02-01')
+      cleanup()
+    }
+  })
+  it('an older text is not sent again once a newer one is stored', async () => {
+    const { box } = await open()
+    type(box, 'Old'); type(box, 'New')
+    await answer(1, 'ok'); await answer(0, 'fail')
+    fireEvent.blur(box); cleanup()
+    expect(answers.map((a) => a.body.next_action)).toEqual(['Old', 'New'])
+  })
+  it('Mark done empties the box while a save is still unanswered', async () => {
+    const { box } = await open()
+    type(box, 'Call Jane')
+    fireEvent.click(screen.getByText('Mark done'))
+    expect(box.value).toBe('')
+    await answer(1, 'ok'); await answer(0, 'fail')
+    fireEvent.blur(box)
+    expect(box.value).toBe('')
+    expect(answers).toHaveLength(2)
+    fireEvent.click(screen.getByText('Undo'))
+    expect(box.value).toBe('Call Jane')
   })
 })
 

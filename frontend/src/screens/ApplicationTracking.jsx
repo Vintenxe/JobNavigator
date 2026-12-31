@@ -12,27 +12,37 @@ const COLUMN = { display: 'flex', flexDirection: 'column', gap: 6 }
 
 // Saves on blur or Enter, and a moment after the last change. A date is sent only when it is
 // complete: while a year is typed the browser reports years like 0002, and an unfinished date as ''.
+// `save` answers false when it failed: the text stays, and goes again on the next blur or edit.
 function useAutosave(stored, save, usable = () => true) {
   const [value, setValue] = useState(stored)
   const live = useRef(value), sent = useRef(stored), timer = useRef(null)
+  const waiting = useRef(0)                      // saves of this field without an answer yet
   const saver = useRef(save); saver.current = save
   const flush = () => {
     clearTimeout(timer.current)
     const next = live.current.trim()
     if (next === sent.current || !usable(next)) return
+    const was = sent.current
     sent.current = next
-    saver.current(next)
+    waiting.current += 1
+    Promise.resolve(saver.current(next)).then((ok) => {
+      waiting.current -= 1
+      if (ok === false && sent.current === next) sent.current = was
+    })
   }
   const last = useRef(flush); last.current = flush
   useEffect(() => () => last.current(), [])      // another row opened within the wait
   // The server's value (an undo, a trimmed text) replaces the box unless the user is ahead of it.
+  // Until this field's own save is answered, a row that another save brings back can be the older one.
   useEffect(() => {
-    if (stored === sent.current) return
+    if (stored === sent.current || waiting.current) return
     if (live.current.trim() === sent.current) { live.current = stored; setValue(stored) }
     sent.current = stored
   }, [stored])
   const change = (v) => { live.current = v; setValue(v); clearTimeout(timer.current); timer.current = setTimeout(flush, SAVE_AFTER) }
-  return { value, change, flush }
+  // A value that is saved by someone else, together with other fields.
+  const put = (v) => { clearTimeout(timer.current); live.current = v; sent.current = v; setValue(v) }
+  return { value, change, flush, put }
 }
 const wholeDate = (v) => v === '' || (/^\d{4}-\d{2}-\d{2}$/.test(v) && Number(v.slice(0, 4)) >= 2000)
 
@@ -43,10 +53,11 @@ export function NextStep({ app, onPatch, pushToast }) {
   const date = useAutosave(app.next_action_date || '', (v) => onPatch({ next_action_date: v || null }), (v) => wholeDate(v) && !(v === '' && badInput()))
   const mark = dueOf(app)
   const left = daysUntil(app.closes_at)
+  const patchBoth = (both) => { action.put(both.next_action || ''); date.put(both.next_action_date || ''); onPatch(both) }
   const done = () => {
     const was = { next_action: app.next_action || null, next_action_date: app.next_action_date || null }
-    onPatch({ next_action: null, next_action_date: null })
-    pushToast({ kind: 'undo', msg: 'Next action done.', action: 'Undo', onAction: () => onPatch(was) })
+    patchBoth({ next_action: null, next_action_date: null })
+    pushToast({ kind: 'undo', msg: 'Next action done.', action: 'Undo', onAction: () => patchBoth(was) })
   }
   return (
     <section aria-label="Next action" style={COLUMN}>
