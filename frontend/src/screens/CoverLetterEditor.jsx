@@ -6,6 +6,7 @@ import api from '../api'
 import { track, voiceId } from '../telemetry'
 import { downloadErrorReason, downloadName } from '../download'
 import { useFlushBeforeSwitch } from '../accounts'
+import { createSaver } from '../autosave'
 import { Picker, VoicePicker, LengthPicker, LENGTHS, STAGE_CLASS } from './CoverLetters'
 import ConfirmDialog from '../ConfirmDialog'
 // the undo-removal helper and the band rule are shared with the résumé editors
@@ -94,8 +95,6 @@ export default function CoverLetterEditor() {
   const [letterOpen, setLetterOpen] = useState(() => loadUI().letterOpen ?? true)
   useEffect(() => { try { localStorage.setItem(UI_KEY, JSON.stringify({ headOpen, recipOpen, letterOpen })) } catch {} }, [headOpen, recipOpen, letterOpen])
 
-  const saveTimer = useRef(null)
-  const pendingPatch = useRef({})
   const pdfTimer = useRef(null)
   const prevBlob = useRef(null)
   const loaded = useRef(false)
@@ -128,26 +127,26 @@ export default function CoverLetterEditor() {
     }).catch((e) => { console.error(e); pushToast({ kind: 'error', msg: 'Could not load the voice presets — the voice picker is empty.' }) }),
   ])
 
-  useEffect(() => () => { clearTimeout(saveTimer.current); clearTimeout(pdfTimer.current) }, [])
+  useEffect(() => () => { clearTimeout(pdfTimer.current) }, [])
   useEffect(() => () => { if (prevBlob.current) URL.revokeObjectURL(prevBlob.current) }, [])
 
-  // autosave (debounced) — header says "autosaves", so no save button.
-  // One timer serves every patch kind; pending patches MERGE so a {template} pick within 500ms of a keystroke isn't dropped.
-  const persist = useCallback((patch) => {
-    if (!loaded.current) return
-    pendingPatch.current = { ...pendingPatch.current, ...patch }
-    clearTimeout(saveTimer.current)
-    saveTimer.current = setTimeout(sendPending, 500)
-  }, [id])  // eslint-disable-line react-hooks/exhaustive-deps
-  async function sendPending() {
-    const body = pendingPatch.current
-    pendingPatch.current = {}
-    if (!Object.keys(body).length) return
-    try { await api.patch(`/cover-letters/${id}`, body); setSavedAt(new Date().toISOString()); setSaveErr('') }
-    catch (e) { console.error(e); setSaveErr('Could not save — your last edit is not stored.'); pushToast({ kind: 'error', msg: 'Could not save — your last edit is not stored.' }) }
-  }
-  // QA F7 / R6-01: a switch sends the merged patch the timer still owes first
-  useFlushBeforeSwitch(() => { clearTimeout(saveTimer.current); return sendPending() })
+  // autosave (debounced) — header says "autosaves", so no save button. As in the résumé editor
+  // (autosave.js): patches merge, go out one after the other, stay owed until stored, and an edit
+  // made just before leaving is still sent.
+  const failed = useRef(null)
+  failed.current = () => { setSaveErr('Could not save — your last edit is not stored.'); pushToast({ kind: 'error', msg: 'Could not save — your last edit is not stored.' }) }
+  const [saver] = useState(() => createSaver({
+    send: (lid, patch) => api.patch(`/cover-letters/${lid}`, patch),
+    onChange: (ok) => { if (ok) { setSavedAt(new Date().toISOString()); setSaveErr('') } },
+    onError: (e) => { console.error(e); failed.current() },
+  }))
+  const persist = useCallback((patch) => { if (loaded.current) saver.save(id, patch) }, [id, saver])
+  useFlushBeforeSwitch(saver.flush)
+  useEffect(() => {
+    const onLeave = (e) => { if (!saver.unload((lid) => `/cover-letters/${lid}`)) { saver.flush(); e.preventDefault(); e.returnValue = '' } }
+    window.addEventListener('beforeunload', onLeave)
+    return () => { window.removeEventListener('beforeunload', onLeave); saver.flush() }
+  }, [saver])
 
   const update = (mutator) => {
     setData((prev) => {
@@ -190,7 +189,7 @@ export default function CoverLetterEditor() {
   const download = async () => {
     try {
       // the edit the debounced save still owes goes first, so the PDF has it (R30 D-06)
-      clearTimeout(saveTimer.current); await sendPending()
+      await saver.flush()
       const r = await api.get(`/cover-letters/${id}/pdf`, { responseType: 'blob' })
       track('letter_exported', { format: 'pdf' })
       if (__DEMO__) {   // the demo prints the rendered template through the browser

@@ -524,3 +524,13 @@ def test_a_copy_for_another_account_is_paused(test_db, owner, member):
 def test_the_key_and_email_are_not_copied_to_a_new_account():
     from backend.accounts.admin import _is_personal
     assert _is_personal("usajobs_api_key") and _is_personal("usajobs_email")
+
+
+@pytest.mark.parametrize("typed,stored", [("90,000", 90000), ("1 250 000", None), ("90 000", 90000), ("45,50", None), ("9,00,000", None)])
+def test_a_comma_in_a_pay_filter_only_groups_thousands(typed, stored):
+    from backend.scraper import source_options
+    try:
+        got = source_options.normalize("usajobs", {"pay_min": typed})["pay_min"]
+    except ValueError:
+        got = None
+    assert got == stored

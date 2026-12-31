@@ -74,7 +74,9 @@ def _whole(value, what: str, low: int, high: int) -> Optional[int]:
     try:
         if isinstance(value, bool):
             raise ValueError
-        n = int(str(value).strip().replace(",", ""))
+        text = str(value).strip()
+        # A comma or space only where it groups thousands: "45,50" is not 4550.
+        n = int(re.sub(r"[,\s]", "", text) if re.fullmatch(r"\d{1,3}(?:[,\s]\d{3})+", text) else text)
     except ValueError:
         raise ValueError(f"{what} must be a whole number") from None
     if not low <= n <= high:

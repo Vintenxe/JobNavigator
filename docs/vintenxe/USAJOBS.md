@@ -51,8 +51,9 @@ eligibility and clearance as stated, and the application link. It names what the
 ## Requests
 
 Pages of up to 100 results, one second apart, at most 10 pages and at most *Results wanted* (500).
-`401`/`403` is reported as a problem with that account's key and holds nobody else back. `429` stops every
-USAJOBS search of the install for as long as USAJOBS says (one hour, then longer, when it does not say).
+`401`/`403` is reported as a problem with that account's key and holds nobody else back. `429` stops the
+USAJOBS searches of that account for as long as USAJOBS says (one hour, then longer, when it does not say);
+other accounts have their own key and go on.
 When a later page fails, the announcements read before it are kept and the run shows the error.
 
 ## What is verified
