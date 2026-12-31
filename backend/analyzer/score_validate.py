@@ -47,18 +47,33 @@ def is_standard(full_schema: str) -> bool:
             and all(re.fullmatch(r"0\s*[-–]\s*20", v.strip()) for _, v in fields))
 
 
+# The start of an array in a schema: an example, [...], or JSON Schema, {"type": "array", ...}.
+_ARRAY = r"""\[|\{[^{}]*?\b(?:type["']?\s*:\s*\[?\s*["']?array\b|items["']?\s*:\s*\{)"""
+# Rows that are plain text, in both notations; and a value that is no array: a text or an object.
+_TEXT_ROWS = r"""\[\s*(?:["']|string\b)|\{[^{}]*?\bitems["']?\s*:\s*\{[^{}]*?\btype["']?\s*:\s*["']?string\b"""
+_NO_ARRAY = r"""["'{]"""
+
+
+def _written(key: str, form: str, schema: str) -> bool:
+    """Whether `schema` writes the field in this form. Its keys may be quoted or not."""
+    return bool(re.search(rf"""(?<!\w){key}["']?\s*:\s*(?:{form})""", schema))
+
+
 def list_keys(schema: str) -> tuple:
     """The report fields the prompt asks for as an array: those `schema` writes as one, and those
     only the addendum names. A schema that wants "hard_blockers": "one sentence" gets a sentence."""
     schema = schema or ""
-    return tuple(k for k in _LISTS if re.search(rf'"{k}"\s*:\s*\[', schema)
-                 or (k in _ADDED_LISTS and f'"{k}"' not in schema and "requirement_mapping" in schema))
+    return tuple(k for k in _LISTS if _written(k, _ARRAY, schema)
+                 or (k in _ADDED_LISTS and not re.search(rf"\b{k}\b", schema) and "requirement_mapping" in schema))
 
 
 def has_requirement_rows(schema: str) -> bool:
     """False when `schema` clearly wants something else than one object per requirement: text rows,
     a sentence, an object by topic."""
-    return not re.search(r'"requirement_mapping"\s*:\s*(?:"|\{|\[\s*")', schema or "")
+    schema = schema or ""
+    if _written("requirement_mapping", _ARRAY, schema):
+        return not _written("requirement_mapping", _TEXT_ROWS, schema)
+    return not _written("requirement_mapping", _NO_ARRAY, schema)
 
 
 def _number(v):
@@ -132,6 +147,8 @@ def check(result, labels, depth: str, standard: bool, schema: Optional[str] = No
             if key in result and result[key] is None:
                 out[key] = []
             elif key in result and not isinstance(result[key], list):
+                if not standard and schema is not None and not _written(key, _ARRAY, schema):
+                    continue      # only the code asked for it: no reason to lose the user's report
                 problems.append(f'"{key}" is not a list')
         if problems:
             raise ReplyInvalid(problems)

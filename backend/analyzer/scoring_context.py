@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from typing import Optional
 
 from backend.accounts.settings import get_setting
-from backend.analyzer.posting_facts import NOT_CLEARANCE
+from backend.analyzer.posting_facts import without_lookalikes
 from backend.analyzer.prompt_fence import fence
 from backend.analyzer.score_validate import has_requirement_rows, list_keys
 
@@ -225,7 +225,8 @@ _AUTHORIZATION = re.compile(
     r"|\bable to work in the (?:us|united states)\b(?! (?:east|west|central|mountain|pacific|time|office|market|business))"
     r"|\b(?:be|or|an?) us nationals?\b(?! (?!or\b|who\b|with\b|status\b|only\b)\w)"
     r"|\bvisas?\b|\bsponsorship\b|\bsponsor(?:s|ed|ing)? (?:a |an |any )?(?:work|employment|immigration|candidate|applicant)"
-    r"|\bh-?1b\b|\bclearances?\b|public trust|polygraph|\bts\s?/\s?sci\b|top secret|(?:active|current|dod|interim) secret"
+    r"|\bh-?1b\b|\bclearances?\b|public trust|polygraph|\bts\s?/\s?sci\b|top secret"
+    r"|(?:active|current|dod|interim) (?:(?:us|dod|government|collateral) ){0,2}secret"
     r"|\bitar\b|export[- ]control|export administration|\bus persons?\b", re.I)
 _EAR = re.compile(r"\bEAR\b")
 # An equal-opportunity statement names citizenship among many traits; it asks for nothing.
@@ -250,10 +251,19 @@ _NOT_ASKED = re.compile(
     r"|\b(?:build|earn|uphold|strengthen|restor|preserv|protect|promot|safeguard)\w*\s+(?:the\s+)?public\s+trust\b"
     r"|\b(?:eligible|authori[sz]ed) to work (?:remote(?:ly)?|from home|hybrid|flexibl[ey]|overtime|weekends)\b", re.I)
 
+# "Corporate sponsorship is not available for this role" is about the person hired after all.
+_SPONSORS_THE_HIRE = re.compile(
+    r"\b(?:corporate|company|partner|program) sponsorship(?: (?:is|are|will|be|not|currently|available|unavailable|offered"
+    r"|provided|possible|supported)\b){0,5} (?:for|in|with) (?:this|these) (?:role|position|job|opportunit)"
+    r"|\b(?:role|position|job|opportunity) (?:does not|doesn['’]t|cannot|can['’]t) (?:offer|provide|support|include|qualify for)"
+    r" (?:any |a )?(?:\w{1,12} )?sponsorship\b", re.I)
+
 
 def _asks_authorization(text: str) -> bool:
     for sentence in re.split(r"[.!?;\n•]+", _US.sub("US", text or "")):
-        sentence = NOT_CLEARANCE.sub(" ; ", _NOT_ASKED.sub(" ; ", sentence))
+        if _SPONSORS_THE_HIRE.search(sentence):
+            return True
+        sentence = without_lookalikes(_NOT_ASKED.sub(" ; ", sentence))
         if (_AUTHORIZATION.search(sentence) or _EAR.search(sentence)) and (
                 not _EEO.search(sentence) or _FIRM.search(sentence)):
             return True
