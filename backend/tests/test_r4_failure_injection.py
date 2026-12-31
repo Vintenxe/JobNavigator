@@ -544,11 +544,12 @@ async def test_every_llm_fault_kind_marks_the_run_failed(test_db, monkeypatch, f
         raise FAULTS[fault]
     monkeypatch.setattr(lc, "_dispatch", _boom)
 
-    jm.launch_background("analyze_job", score_single_job, trigger="manual",
-                         scope_key=str(job.id), target_job_id=job.id,
-                         func_kwargs={"job_id": str(job.id), "cv_ids": [str(resume.id)],
-                                      "depth": "light"})
-    await asyncio.sleep(0.2)
+    run_id = jm.launch_background("analyze_job", score_single_job, trigger="manual",
+                                  scope_key=str(job.id), target_job_id=job.id,
+                                  func_kwargs={"job_id": str(job.id), "cv_ids": [str(resume.id)],
+                                               "depth": "light"})
+    # Wait for the run itself: a full garbage collection can take the 0.2 s this used to sleep.
+    await asyncio.wait_for(jm.wait_for_run(run_id), 10)
     test_db.expire_all()
     row = test_db.query(JobRun).filter(JobRun.job_type == "analyze_job").first()
     assert row.status == "failed"

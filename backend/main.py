@@ -980,6 +980,8 @@ async def trigger_h1b_refresh():
 async def trigger_analysis(job_id: str, depth: str = "full", body: dict = None):
     """Re-run resume scoring for a specific job. depth: 'light' or 'full' (default)."""
     import uuid as _uuid
+    # Anything but "full" has always scored as light; the run now says so too.
+    depth = "full" if depth.strip().lower() == "full" else "light"
     # uuid.UUID(job_id) used to be evaluated inside the launch_background(...)
     # call, so a malformed id raised ValueError instead of answering the way
     # every other id route does (R4-T1-23).

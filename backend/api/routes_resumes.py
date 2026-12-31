@@ -1394,14 +1394,14 @@ def _clear_orphan_tailored_score(db: Session, job_id) -> bool:
         flag_modified(job, "scoring_report")
         changed = True
 
+    meta = dict(job.score_meta or {})
+    if meta.pop("Tailored", None) is not None:
+        job.score_meta = meta or None
+        flag_modified(job, "score_meta")
+
     if changed:
-        numeric = {k: v for k, v in scores.items() if isinstance(v, (int, float))}
-        if numeric:
-            job.best_cv = max(numeric, key=numeric.get)
-            job.best_cv_score = float(max(numeric.values()))
-        else:
-            job.best_cv = None
-            job.best_cv_score = None
+        from backend.analyzer.score_meta import settle_best
+        settle_best(job)
     return changed
 
 
@@ -1894,9 +1894,9 @@ def _tailor_context_jd(json_data: dict) -> str:
 
 
 def _resume_to_score_text(json_data: dict) -> str:
-    """Flatten a Resume.json_data into the plaintext form passed to the scorer; a thin wrapper around analyzer.cv_scorer._flatten_resume so the pre-check and the LLM payload always agree on the canonical flatten (skills is a dict, not a list)."""
-    from backend.analyzer.cv_scorer import _flatten_resume
-    return _flatten_resume(json_data or {})
+    """Flatten a Resume.json_data into the plaintext form passed to the scorer; a thin wrapper around analyzer.cv_scorer.scoring_text so the pre-check and the LLM payload always agree on the canonical flatten (skills is a dict, not a list) and on leaving the header's contact data out."""
+    from backend.analyzer.cv_scorer import scoring_text
+    return scoring_text(json_data or {})
 
 
 async def _score_resume_impl(resume_id: str, depth: str):
@@ -1906,7 +1906,10 @@ async def _score_resume_impl(resume_id: str, depth: str):
     awaited with no pooled connection held.
     """
     from types import SimpleNamespace
-    from backend.analyzer.cv_scorer import score_job_sync
+    from backend.analyzer.cv_scorer import locked_job, record_failure, score_job_sync
+    from backend.analyzer.score_keys import TAILORED, ScoringSet
+    from backend.analyzer.score_meta import apply_score_result, meta_entry, note_failure
+    from backend.analyzer.scoring_context import detach_job, load_candidate
 
     # -- Phase 1: read the copy and its job, then release -------------------
     db = SessionLocal()
@@ -1927,14 +1930,15 @@ async def _score_resume_impl(resume_id: str, depth: str):
                 logger.error(f"Score: linked job {resume.job_id} not found")
                 return "Linked job not found"
             job_title = job.title
-            job_ref = SimpleNamespace(id=job.id, company=job.company, title=job.title,
-                                      description=job.description,
-                                      cached_page_text=job.cached_page_text, url=job_link(job))
+            job_ref = detach_job(job, load_candidate(db), description=job.description,
+                                 cached_page_text=job.cached_page_text, url=job_link(job))
         else:
             jd_text = _tailor_context_jd(resume.json_data or {})
             if not jd_text:
                 logger.error(f"Score: resume {resume_id} has no linked job and no saved job description")
                 return "No linked job or saved job description"
+            stand_in = SimpleNamespace(id=None, company=None, title=None, description=jd_text,
+                                       candidate=load_candidate(db))
 
         resume_text = _resume_to_score_text(resume.json_data or {})
         if len(resume_text) < 50:
@@ -1943,7 +1947,8 @@ async def _score_resume_impl(resume_id: str, depth: str):
     finally:
         db.close()
 
-    cv_texts = {"Tailored": resume_text}
+    cv_texts = ScoringSet()
+    cv_texts.add(TAILORED, resume_text, TAILORED, resume_id=resume_id)
 
     # -- Phase 2: the LLM call, with no connection held ---------------------
     if job_ref is not None:
@@ -1951,22 +1956,22 @@ async def _score_resume_impl(resume_id: str, depth: str):
         job_text = _job_text_from_row(job_ref) or await _fetch_job_text(job_ref.id, job_ref.url)
         if not job_text:
             logger.error(f"Score: job {job_ref.id} has no text to score against")
+            record_failure(job_ref.id, "The posting has no text to score")
             return "No job text to score"
         result = await score_job_sync(job_ref, cv_texts, db=None, depth=depth,
                                       preloaded_text=job_text)
     else:
-        # score_job_sync only reads `job` for its id (logging / LLM-cost rows)
-        # once the JD text is supplied, so a stand-in is enough here.
-        stand_in = SimpleNamespace(id=None, company=None, title=None, description=jd_text)
+        # There is no job row: the stand-in carries the candidate's facts, and every posting
+        # fact reads as unknown.
         result = await score_job_sync(stand_in, cv_texts, db=None, depth=depth, preloaded_text=jd_text)
     if not result:
         logger.error(f"Score: scoring failed for resume {resume_id}")
+        if job_ref is not None:
+            record_failure(job_ref.id, getattr(job_ref, "scoring_error", None) or "Scoring failed")
         return "Scoring failed"
 
-    tailored_score = None
-    scores = result.get("scores", result)
-    if isinstance(scores, dict):
-        tailored_score = scores.get("Tailored")
+    scores = result.get("scores")
+    tailored_score = scores.get(TAILORED) if isinstance(scores, dict) else None
 
     # -- Phase 3: write the result back -------------------------------------
     db = SessionLocal()
@@ -1981,6 +1986,8 @@ async def _score_resume_impl(resume_id: str, depth: str):
                 report = dict(result["_scoring_report"])
                 report["scored_with"] = "Tailored"
                 entry["report"] = report
+            entry["meta"] = meta_entry(result, TAILORED, cv_texts, depth, has_report=False,
+                                       new_report="report" in entry)
             data["_score"] = entry
             resume.json_data = data
             flag_modified(resume, "json_data")
@@ -1988,33 +1995,17 @@ async def _score_resume_impl(resume_id: str, depth: str):
             logger.info(f"Score: resume {resume_id} (freeform JD) = {tailored_score} (depth={depth})")
             return f"{resume_name} (pasted JD) - Tailored {tailored_score}, {depth}"
 
-        job = db.query(Job).filter(Job.id == linked_job_id).first()
+        job = locked_job(db, linked_job_id)
         if not job:
             return "Linked job disappeared mid-run"
 
-        updated_scores = dict(job.cv_scores or {})
-        if tailored_score is not None:
-            updated_scores["Tailored"] = tailored_score
-            job.cv_scores = updated_scores
-            numeric = {k: v for k, v in updated_scores.items() if isinstance(v, (int, float))}
-            if numeric:
-                job.best_cv = max(numeric, key=numeric.get)
-                try:
-                    job.best_cv_score = float(max(numeric.values()))
-                except (ValueError, TypeError):
-                    job.best_cv_score = None
-
-        if depth == "full" and result.get("_scoring_report"):
-            report = result["_scoring_report"]
-            report["scored_with"] = "Tailored"
-            existing = dict(job.scoring_report or {})
-            if existing and "summary" in existing:
-                old_cv = existing.pop("scored_with", job.best_cv or "Unknown")
-                existing = {old_cv: existing}
-            existing["Tailored"] = report
-            job.scoring_report = existing
-
+        applied = apply_score_result(job, result, cv_texts, depth)
+        if not applied:
+            note_failure(job, "Scoring failed")
         db.commit()
+        if not applied:
+            logger.error(f"Score: no usable score for resume {resume_id}")
+            return "Scoring failed"
         logger.info(f"Score: resume {resume_id} -> job {linked_job_id} = {tailored_score} (depth={depth})")
         return f"{job_title} - Tailored {tailored_score}, {depth}"
     finally:
