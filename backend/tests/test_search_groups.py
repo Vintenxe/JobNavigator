@@ -670,3 +670,65 @@ async def test_no_log_line_summary_or_telemetry_event_names_a_term(test_db, boar
                      json.dumps(events.scraper_health(test_db, datetime.now(timezone.utc) - timedelta(hours=1), "full"))])
     assert "zebra" not in out
     assert "jobspy:indeed" in out
+
+
+# ── jobs that were dropped, stored before, or found by a search that is gone ──
+
+@pytest.mark.parametrize("way", ["bulk", "patch"])
+@pytest.mark.asyncio
+async def test_a_job_the_user_ignored_stays_ignored(test_db, boards, way):
+    from fastapi import BackgroundTasks
+    from backend.api.routes_jobs import bulk_update_jobs, update_job
+    boards.rows = {"x": [_row("indeed", 1), _row("indeed", 2, title="Systems Engineer")]}
+    strict = _search(test_db, None, "A", search_term="x", title_include_keywords=["Nurse"], sources=["indeed"])
+    other = _search(test_db, None, "B", search_term="x", sources=["indeed"])
+    await _run(strict)
+    job = test_db.query(Job).filter(Job.title == "Network Engineer").one()
+    for status in ("saved", "ignored"):
+        if way == "bulk":
+            bulk_update_jobs({"job_ids": [str(job.id)], "updates": {"status": status}}, db=test_db)
+        else:
+            await update_job(str(job.id), {"status": status}, BackgroundTasks(), db=test_db)
+    assert (await _run(other))["new_jobs"] == 1       # the one only a filter dropped
+    test_db.expire_all()
+    assert {j.title: j.status for j in test_db.query(Job).all()} == {"Network Engineer": "ignored",
+                                                                     "Systems Engineer": "new"}
+
+
+@pytest.mark.asyncio
+async def test_a_company_page_returns_a_job_whose_search_was_deleted(test_db, boards):
+    from backend.api.routes_searches import delete_search
+    from backend.scraper._shared.sightings import Seen, note_sightings
+    boards.rows = {"x": [_row("indeed", 1)]}
+    strict = _search(test_db, None, "A", search_term="x", title_include_keywords=["Nurse"], sources=["indeed"])
+    await _run(strict)
+    delete_search(str(strict.id), db=test_db)
+    job = test_db.query(Job).one()
+    assert job.search_id is None
+    assert note_sightings(test_db, [Seen(job.external_id, "direct", url=job.url)])["promoted"] == 1
+    # one the company page dropped itself stays out
+    own = Job(external_id="own", company="Acme", title="Nurse", url="https://acme.test/2", source="direct",
+              status="ignored", ignored_reason="filter")
+    test_db.add(own)
+    test_db.commit()
+    assert note_sightings(test_db, [Seen("own", "direct", url=own.url)])["promoted"] == 0
+
+
+@pytest.mark.asyncio
+async def test_an_upgraded_job_lists_its_search_once(test_db, boards):
+    from backend.api.routes_jobs import _matched_by
+    from backend.seed import migrate_job_sightings
+    boards.rows = {"Net  Eng": [_row("indeed", 1)]}
+    search = _search(test_db, None, search_term="Net  Eng", sources=["indeed"])
+    await _run(search)
+    page = Job(external_id="p", company="Acme", title="T", url="https://f.test/1", source="freehire", search_id=search.id)
+    test_db.add(page)
+    test_db.query(JobSighting).delete()       # as stored by the release before sightings
+    test_db.commit()
+    assert migrate_job_sightings(test_db) == 2
+    await _run(search)
+    test_db.expire_all()
+    job = test_db.query(Job).filter(Job.source == "jobspy_indeed").one()
+    match, = _matched_by(test_db, [job.id])[job.id]
+    assert match["query"] == "Net  Eng" and match["times_seen"] == 2
+    assert test_db.query(JobSighting).filter(JobSighting.job_id == page.id).one().query is None

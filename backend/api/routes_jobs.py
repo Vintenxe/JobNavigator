@@ -1334,6 +1334,15 @@ def _validate_job_updates(updates: dict, allowed: set) -> None:
                                 detail=f"{key} must be a string")
 
 
+def _set_by_user(job, key: str, value) -> None:
+    """One field the user set. A status set by hand is the user's own from then on: without the
+    reason a filter left there, no later search takes an Ignored job for one a filter dropped
+    and returns it to the feed (sightings.py)."""
+    if key == "status":
+        job.ignored_reason = None
+    setattr(job, key, value)
+
+
 @router.post("/bulk-update")
 def bulk_update_jobs(body: dict, db: Session = Depends(get_db)):
     """Bulk update multiple jobs at once (status, seen, saved); returns {"updated": count, "not_found": [<ids>], "previous": {<id>: {<key>: <old value>}}} so the frontend can reconcile stale client-side selections and a caller can undo the change."""
@@ -1364,7 +1373,7 @@ def bulk_update_jobs(body: dict, db: Session = Depends(get_db)):
             for k, v in updates.items():
                 if k in allowed:
                     before[k] = getattr(job, k)
-                    setattr(job, k, v)
+                    _set_by_user(job, k, v)
             previous[str(job.id)] = before
             count += 1
         else:
@@ -1408,7 +1417,7 @@ async def update_job(job_id: str, updates: dict, background_tasks: BackgroundTas
     _validate_job_updates(updates, allowed)
     for key, value in updates.items():
         if key in allowed:
-            setattr(job, key, value)
+            _set_by_user(job, key, value)
     db.commit()
 
     # Trigger CV scoring when job is saved (respects on_save_action); launched as a tracked

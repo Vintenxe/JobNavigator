@@ -1645,23 +1645,29 @@ def migrate_job_sightings(db, batch: int = 1000) -> int:
     link, discovery time) and changes no job. A half-finished run starts over safely: jobs
     that already have a sighting are skipped."""
     from backend.accounts.settings import get_install_setting, put_setting
-    from backend.models.db import Job, JobSighting
+    from backend.models.db import Job, JobSighting, Search
     from backend.scraper._shared.sightings import origin_key
     if get_install_setting(db, JOB_SIGHTINGS_MIGRATED_KEY):
         return 0
     done, last = 0, None
     has_one = db.query(JobSighting.id).filter(JobSighting.job_id == Job.id).exists()
     while True:
-        q = (db.query(Job.id, Job.account_id, Job.search_id, Job.source, Job.url, Job.discovered_at)
+        q = (db.query(Job.id, Job.account_id, Job.search_id, Job.source, Job.url, Job.discovered_at,
+                      Search.search_mode, Search.search_term)
+             .outerjoin(Search, Search.id == Job.search_id)
              .filter(Job.search_id.isnot(None), ~has_one))
         if last is not None:
             q = q.filter(Job.id > last)
         rows = q.order_by(Job.id).limit(batch).all()
         if not rows:
             break
-        for jid, account, sid, source, url, found in rows:
+        for jid, account, sid, source, url, found, mode, term in rows:
+            # A keyword run names its term, also when it has only one: without it here, the next
+            # run would add a second sighting of the same search.
+            keyword = (mode or "keyword") == "keyword" and (source or "").startswith("jobspy_")
+            query = (term or None) if keyword else None
             db.add(JobSighting(job_id=jid, account_id=account, search_id=sid, source=source, url=url,
-                               origin_key=origin_key(sid, source, None),
+                               query=query, origin_key=origin_key(sid, source, query),
                                first_seen_at=found, last_seen_at=found))
         db.commit()
         done, last = done + len(rows), rows[-1][0]
