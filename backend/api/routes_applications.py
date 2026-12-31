@@ -117,7 +117,9 @@ def _extract_clean_content(raw_html: str) -> tuple:
 
 async def _fetch_with_playwright(url: str) -> str:
     """Fetch a page using Playwright for SPA/JS-rendered sites. Returns raw HTML."""
-    from backend.scraper._shared.browser import _get_browser, _new_page, _close_page
+    from backend.scraper._shared.browser import (
+        _get_browser, _new_page, _close_page, assert_still_public, guarded_goto,
+    )
     from backend.scraper._shared.url_safety import assert_public_http_url_async
     # Revalidate here too — this function is also reachable directly, and a
     # single missed caller elsewhere would reopen the SSRF hole. Async wrapper:
@@ -127,8 +129,9 @@ async def _fetch_with_playwright(url: str) -> str:
     try:
         page = await _new_page(browser)
         try:
-            await page.goto(url, wait_until="networkidle", timeout=30000)
+            await guarded_goto(page, url, wait_until="networkidle", timeout=30000)
             await page.wait_for_timeout(2000)  # Extra time for JS rendering
+            await assert_still_public(page)   # the page may have navigated meanwhile
             return await page.content()
         finally:
             await _close_page(page)
@@ -301,6 +304,9 @@ def create_application(
     db: Session = Depends(get_db),
 ):
     """Create application (used by Chrome extension). Also creates job record if needed."""
+    from backend.models.db import is_web_link
+    if not is_web_link(data.url):
+        raise HTTPException(status_code=422, detail="url must be a web address (http or https)")
     # Generate external_id for dedup (use same normalization as scrapers)
     from backend.scraper._shared.dedup import make_external_id
     external_id = make_external_id(data.company, data.title, data.url)

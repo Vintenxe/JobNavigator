@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from backend.models.db import SessionLocal
 from backend.accounts.settings import get_setting
+from backend.config import read_secret
 
 logger = logging.getLogger("jobnavigator.llm")
 
@@ -403,7 +404,7 @@ def _env_key(env_name: str) -> str:
     own Models, since the env key is the owner's (QA F5)."""
     if _own_login_account() is not None:
         return ""
-    return os.getenv(env_name, "")
+    return read_secret(env_name)
 
 
 def _opencode_go_key(api_key: str) -> str:
@@ -566,7 +567,7 @@ from backend.analyzer import runner_client
 
 
 async def _call_claude_code(prompt, system, model, max_tokens, effort=""):
-    token = _claude_code_token() or os.getenv("CLAUDE_CODE_OAUTH_TOKEN", "")
+    token = _claude_code_token() or read_secret("CLAUDE_CODE_OAUTH_TOKEN")
     return await runner_client.complete("claude_code", prompt, system, model, max_tokens,
                                         account_id=_own_login_account(), claude_token=token, effort=effort)
 

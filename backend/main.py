@@ -42,6 +42,21 @@ for _noisy in ("httpx", "httpcore"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 
+class _DropQueryString(logging.Filter):
+    """uvicorn's access line prints the whole request target. Its query string can carry a signed
+    link token (`?link=`), Google's OAuth code and state, a tracer token or a search text."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # args: (client address, method, target, HTTP version, status)
+        if isinstance(record.args, tuple) and len(record.args) == 5 and isinstance(record.args[2], str):
+            client, method, target, *rest = record.args
+            record.args = (client, method, target.partition("?")[0], *rest)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_DropQueryString())
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup: create tables, seed data, start scheduler."""

@@ -1,5 +1,4 @@
 """LLM helper endpoints — live model catalogs for the Settings model picker; OpenRouter's is public, OpenAI/Anthropic require a resolved API key, and results are cached ~1h per provider."""
-import os
 import re
 import time
 import logging
@@ -7,6 +6,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from backend.models.db import SessionLocal
 from backend.accounts.settings import get_setting
+from backend.config import read_secret
 
 logger = logging.getLogger("jobnavigator.llm")
 router = APIRouter(prefix="/llm", tags=["settings"])
@@ -60,7 +60,10 @@ def _resolve_key(db, provider: str) -> str:
     from backend.accounts.credentials import own_login_account
     if own_login_account(db) is not None:
         return ""
-    return os.getenv(PROVIDER_KEY_SETTINGS[provider].upper(), "")
+    try:
+        return read_secret(PROVIDER_KEY_SETTINGS[provider].upper())
+    except RuntimeError as e:   # a _FILE that cannot be read: the message names the variable only
+        raise HTTPException(500, str(e))
 
 
 def _builtin_models(provider: str) -> list:
