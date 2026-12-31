@@ -65,7 +65,7 @@ def owned_id_or_404(db, model, row_id, detail: Optional[str] = None):
 
 def _empty_persona_fields() -> dict:
     return dict(contact={}, work_auth={}, demographics={}, compensation={},
-                preferences={}, resume_content={}, qa_bank=[])
+                preferences={}, scoring_profile={}, resume_content={}, qa_bank=[])
 
 
 def get_persona(db, create: bool = True):

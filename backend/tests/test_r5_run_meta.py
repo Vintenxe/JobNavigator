@@ -120,8 +120,8 @@ def _gated_score(gate):
 
 def test_analyze_endpoint_meta_names_the_base_resumes(client, test_db):
     """POST /api/analyze/{id} tags the run with the names it will score under."""
-    make_resume(test_db, name="PM")
-    make_resume(test_db, name="Platform")
+    make_resume(test_db, name="PM", json_data={"summary": "Runs products."})
+    make_resume(test_db, name="Platform", json_data={"summary": "Runs products."})
     job = make_job(test_db, description="Looking for a PM")
     gate = asyncio.Event()
     try:
@@ -138,8 +138,8 @@ def test_analyze_endpoint_meta_names_the_base_resumes(client, test_db):
 
 def test_analyze_endpoint_meta_uses_explicit_cv_ids(client, test_db):
     """With cv_ids the meta names only those résumés."""
-    picked = make_resume(test_db, name="PM")
-    make_resume(test_db, name="Platform")
+    picked = make_resume(test_db, name="PM", json_data={"summary": "Runs products."})
+    make_resume(test_db, name="Platform", json_data={"summary": "Runs products."})
     job = make_job(test_db, description="Looking for a PM")
     gate = asyncio.Event()
     try:
@@ -157,7 +157,7 @@ def test_analyze_endpoint_meta_uses_explicit_cv_ids(client, test_db):
 def test_on_save_auto_score_meta(client, test_db):
     """PATCH /api/jobs/{id} {saved:true} with on_save_action set tags the run too."""
     set_setting(test_db, "on_save_action", "light")
-    make_resume(test_db, name="PM")
+    make_resume(test_db, name="PM", json_data={"summary": "Runs products."})
     job = make_job(test_db, description="JD text")
     gate = asyncio.Event()
     try:

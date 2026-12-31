@@ -160,7 +160,13 @@ async def list_jobs(
 
 @_read_tool
 async def get_job(ctx: Context, job_id: str) -> str:
-    """One job with all fields: description, scores, scoring report, H-1B data."""
+    """One job with all fields: description, scores, scoring report, H-1B data.
+
+    `score_meta` says for each resume what its score was made with: `depth`, `scored_at`,
+    `model`, whether the stored report belongs to that score (`report_current`) and, in
+    `stale`, what changed since (resume, candidate context, posting or rubric). A stale
+    score stays until `score_job` runs again.
+    """
     return await _get(ctx, f"/api/jobs/{job_id}")
 
 
@@ -306,7 +312,8 @@ async def get_cover_letter(ctx: Context, cover_letter_id: str) -> str:
 
 @_read_tool
 async def get_persona(ctx: Context) -> str:
-    """The Persona of the account: contact data and career facts for application forms."""
+    """The Persona of the account: contact data and career facts for application forms, and
+    `scoring_profile`, the facts and preferences that only job scoring reads."""
     return await _get(ctx, "/api/persona")
 
 
@@ -561,6 +568,15 @@ async def update_persona(ctx: Context, updates: dict) -> str:
     Each part in `updates` is replaced as a whole: read it with `get_persona`, change it,
     and send all of that part. A part that is not in `updates` stays. An unknown key
     gives a 400.
+
+    `scoring_profile` holds what the user confirms for scoring, every key optional:
+    `clearance` {level, status, detail, confirmed_on}, `certifications` [{name, status: earned,
+    in_progress or planned, date}], `employment_types`, `min_compensation` with
+    `compensation_currency` and `compensation_period` (year or hour),
+    `hourly_annualization_hours`, `benefits_required`, `benefits_notes`, `relocation`
+    (nationwide, listed or no), `relocation_places`, `work_arrangements`, `availability`,
+    `objectives`. Send only what the user has said, never a guess; a missing key means
+    unknown. A value that cannot be used gives a 422 that names the field.
     """
     if not updates:
         raise ToolError("Give at least one part in updates")
@@ -814,8 +830,10 @@ async def score_job(ctx: Context, job_id: str, depth: Literal["light", "full"] =
     """Start a background LLM run that scores the base resumes against one job again.
 
     The reply has `run_id`; wait with `get_run`, then read the scores with `get_job`.
-    The new scores replace the old ones. A scoring run of the same job in progress gives
-    a 409.
+    The new scores replace the old ones of the same resumes. `light` gives numbers only and
+    leaves an earlier report, marked as not current; `full` also writes the report of the
+    best resume. When a run fails, the earlier scores stay. A scoring run of the same job in
+    progress gives a 409.
     """
     return await _request(ctx, "POST", f"/api/analyze/{job_id}", params={"depth": depth})
 
