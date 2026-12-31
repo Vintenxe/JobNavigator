@@ -17,13 +17,16 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.accounts.owned import get_owned, get_owned_or_404, get_persona, owned_id_or_404
-from backend.models.db import get_db, Resume, TracerLink, TracerClickEvent, Job, Application, SessionLocal, utcnow, Persona
+from backend.models.db import get_db, Resume, ResumeVersion, TracerLink, TracerClickEvent, Job, Application, SessionLocal, utcnow, Persona
 from backend import resume_document, resume_versions
 from backend.accounts.settings import get_setting
 from backend.api._input import str_field, uuid_filter
 from backend.analyzer.model_json import UNPARSEABLE_MESSAGE, ModelReplyError, parse_model_json
 from backend.analyzer.tailor_merge import merge_tailored, prompt_sections, without_run_state
 from backend.job_monitor import launch_background, JobAlreadyRunningError
+from backend.resume_backup import (
+    BackupError, MAX_BYTES as BACKUP_MAX_BYTES, MAX_RESUMES as BACKUP_MAX_RESUMES, export_document, import_document,
+)
 from backend.scraper._shared.link_kinds import job_link
 
 
@@ -1351,6 +1354,101 @@ def tailor_prompt_status(db: Session = Depends(get_db)):
     return {**max(prompts, key=lambda p: (p["invites_invention"], p["customised"])), "prompts": prompts}
 
 
+# ── Backup ──────────────────────────────────────────────────────────────────
+
+@router.get("/export")
+def export_resumes(ids: Optional[str] = None, versions: bool = False, db: Session = Depends(get_db)):
+    """Résumés as one JSON backup file: all of them, or `ids` (comma-separated). `versions=true`
+    adds their earlier versions. POST /resumes/import reads the file back."""
+    q = db.query(Resume)
+    if ids is not None:
+        wanted = [uuid_filter(i.strip(), "ids") for i in ids.split(",") if i.strip()]
+        if not wanted:
+            raise HTTPException(status_code=422, detail="ids is empty")
+        q = q.filter(Resume.id.in_(wanted))
+    # Bases first, so that the file reads in the order it is made.
+    rows = q.order_by(Resume.is_base.desc(), Resume.created_at, Resume.id).all()
+    if ids is not None and len(rows) < len(set(wanted)):
+        raise HTTPException(status_code=404, detail="Resume not found")
+    if len(rows) > BACKUP_MAX_RESUMES:
+        raise HTTPException(status_code=400, detail=f"A backup holds {BACKUP_MAX_RESUMES} résumés at most, and this one "
+                                                    f"would have {len(rows)}. Choose them with ids.")
+    kept = []
+    if versions:
+        kept = (db.query(ResumeVersion).filter(ResumeVersion.resume_id.in_([r.id for r in rows]))
+                .order_by(ResumeVersion.created_at.desc(), ResumeVersion.id.desc()).all())
+    content = json.dumps(export_document(rows, kept), ensure_ascii=False, indent=1)
+    if len(content.encode("utf-8", "surrogatepass")) > BACKUP_MAX_BYTES:
+        raise HTTPException(status_code=400, detail=f"This backup would be over {BACKUP_MAX_BYTES // 1024 // 1024} MB, the most an "
+                                                    "import takes. Choose fewer résumés, or leave out the versions.")
+    return Response(
+        content=content,
+        media_type="application/json",
+        headers={"Content-Disposition": _content_disposition(f"jobnavigator-resumes-{utcnow():%Y-%m-%d}", "json")})
+
+
+@router.post("/import")
+def import_resumes(body: dict, db: Session = Depends(get_db)):
+    """Create résumés from a backup: {"document": <the file>, "dry_run": true | false}. Nothing
+    that exists is changed. The reply lists each résumé with its warnings and errors; a résumé
+    with an error stops the whole import, so `ok` is false and nothing is created. `dry_run`
+    gives the same reply without creating anything."""
+    dry_run = body.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise HTTPException(status_code=400, detail="dry_run must be true or false")
+
+    def check_json(value) -> Optional[str]:
+        try:
+            checked_json_data(value)
+        except HTTPException as error:
+            return str(error.detail)
+        except ValueError:   # a lone surrogate cannot be stored
+            return "The content holds text that cannot be stored"
+        return None
+
+    try:
+        result = import_document(db, body.get("document"), templates=list(template_paths(TEMPLATES_DIR)),
+                                 default_template=_default_template_id(db), check_json=check_json, dry_run=dry_run)
+    except BackupError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if result["created"]:
+        db.commit()
+        first_base = next((r["id"] for r in result["resumes"] if r["is_base"]), None)
+        if first_base:
+            _adopt_first_own_resume(db, get_owned(db, Resume, first_base))
+    return result
+
+
+# ── Versions ────────────────────────────────────────────────────────────────
+
+@router.get("/{resume_id}/versions")
+def list_resume_versions(resume_id: str, db: Session = Depends(get_db)):
+    """The earlier states kept of a résumé, newest first, without their content."""
+    return resume_versions.list_versions(db, get_owned_or_404(db, Resume, resume_id))
+
+
+@router.post("/{resume_id}/versions/{version_id}/restore")
+def restore_resume_version(resume_id: str, version_id: str, db: Session = Depends(get_db)):
+    """Put an earlier state back: content, template and paper size. The present state is kept as
+    a version first, so a restore can be undone the same way."""
+    resume = get_owned_or_404(db, Resume, resume_id)
+    version = get_owned(db, ResumeVersion, version_id)
+    if version is None or version.resume_id != resume.id:
+        raise HTTPException(status_code=404, detail="Version not found")
+    # Read before the snapshot: at the cap, it may be the oldest one and go.
+    json_data, template, page_format = version.json_data or {}, version.template, version.page_format
+    resume_versions.snapshot(db, resume, resume_versions.RESTORE)
+    resume.json_data = json.loads(json.dumps(json_data))
+    flag_modified(resume, "json_data")
+    if template in template_paths(TEMPLATES_DIR):
+        resume.template = template
+    resume.page_format = page_format or resume.page_format
+    resume.updated_at = utcnow()
+    db.commit()
+    db.refresh(resume)
+    return _resume_to_dict(resume, include_json_data=True)
+
+
 @router.get("/{resume_id}")
 def get_resume(resume_id: str, db: Session = Depends(get_db)):
     """Get a single resume with its full json_data."""
@@ -1362,7 +1460,10 @@ def get_resume(resume_id: str, db: Session = Depends(get_db)):
 
 @router.patch("/{resume_id}")
 def update_resume(resume_id: str, body: dict, db: Session = Depends(get_db)):
-    """Update resume fields (partial); accepts any subset of name/is_base/parent_id/job_id/template/page_format/json_data."""
+    """Update resume fields (partial); accepts any subset of name/is_base/parent_id/job_id/template/page_format/json_data.
+
+    `snapshot: true` keeps the stored state as a version first (GET .../versions), for a step that
+    replaces content, such as applying a tailoring review; `reason` names the step (default "review")."""
     resume = db.query(Resume).filter(Resume.id == resume_id).first()
     if not resume:
         raise HTTPException(status_code=404, detail="Resume not found")
@@ -1384,6 +1485,13 @@ def update_resume(resume_id: str, body: dict, db: Session = Depends(get_db)):
         body["parent_id"] = owned_id_or_404(db, Resume, body["parent_id"], "Parent resume not found")
     if "job_id" in body:
         body["job_id"] = owned_id_or_404(db, Job, body["job_id"])
+    snapshot, reason = body.get("snapshot", False), body.get("reason", resume_versions.REVIEW)
+    if not isinstance(snapshot, bool):
+        raise HTTPException(status_code=400, detail="snapshot must be true or false")
+    if snapshot:
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > resume_versions.REASON_MAX:
+            raise HTTPException(status_code=400, detail=f"reason must be text of at most {resume_versions.REASON_MAX} characters")
+        resume_versions.snapshot(db, resume, reason.strip())
     for key, value in body.items():
         if key in allowed:
             setattr(resume, key, value)
