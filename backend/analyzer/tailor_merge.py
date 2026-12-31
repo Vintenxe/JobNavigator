@@ -236,7 +236,7 @@ def _suggestions(value) -> list[str]:
     return out
 
 
-class _Check:
+class Check:
     """What the résumé and the notes show, and whether a rewritten text stays inside it."""
 
     def __init__(self, doc: dict, notes: str, posting: str, job_title: str, company: str):
@@ -244,7 +244,7 @@ class _Check:
         header = doc.get("header")
         self.notes = claims.affirmed(notes)
         sections = flatten({**doc, "experience": []}, contact=False)
-        self.common = Evidence("\n".join([_with_heading(sections), self.notes]), person=_all_text(header))
+        self.common = Evidence("\n".join([_with_heading(sections), self.notes]), person=all_text(header))
         self._roles = {id(e): Evidence(_role_text(e), role=True) for e in roles}
         self.everywhere = [self.common, *self._roles.values()]
         self.pending = claims.qualified(sections, "\n".join(_role_text(e) for e in roles), self.notes)
@@ -286,10 +286,10 @@ def _with_heading(sections: str) -> str:
     return "\n".join(out)
 
 
-def _all_text(value) -> str:
+def all_text(value) -> str:
     if isinstance(value, dict):
         value = list(value.values())
-    return "\n".join(_all_text(v) for v in value) if isinstance(value, list) else str(value or "")
+    return "\n".join(all_text(v) for v in value) if isinstance(value, list) else str(value or "")
 
 
 def merge_tailored(base: dict, reply, notes: str | None = None, *, posting: str = "", job_title: str = "",
@@ -310,7 +310,7 @@ def merge_tailored(base: dict, reply, notes: str | None = None, *, posting: str 
 
     doc = visible_document(base)
     source = flatten(doc, contact=False)
-    check = _Check(doc, str(notes or ""), posting, job_title, company)
+    check = Check(doc, str(notes or ""), posting, job_title, company)
     everywhere = _quantities(source) | _quantities(check.notes)
     common = _quantities(doc.get("summary")) | _quantities(check.notes) | _quantities(
         " ; ".join(f"{k}: {v}" for k, v in skill_rows(doc.get("skills"))))

@@ -9,6 +9,7 @@ import { useFlushBeforeSwitch } from '../accounts'
 import { createSaver } from '../autosave'
 import { Picker, VoicePicker, LengthPicker, LENGTHS, STAGE_CLASS } from './CoverLetters'
 import ConfirmDialog from '../ConfirmDialog'
+import LetterClaims from './LetterClaims'
 // the undo-removal helper and the band rule are shared with the résumé editors
 import { useUndoRemove, BandRule } from './ResumeSections'
 import { Button, Card as UiCard, DashedAdd, FooterRow, Heading, HeaderRow, Helper, IconButton, Input, Label, Link, Menu, MenuItem, ModalPanel, MoveArrows, NavLink, RemoveX, SectionHead, Spinner, Surface, ToolbarTrigger } from '../ui'
@@ -442,6 +443,11 @@ export default function CoverLetterEditor() {
       {/* split body */}
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
         <section className="v2-scroll" inert={regening ? '' : undefined} aria-busy={regening} style={{ flex: '0 0 47%', borderRight: '1px solid var(--line)', overflow: 'auto', padding: '14px 20px 24px', display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0 }}>
+
+          <LetterClaims data={data} onChecked={(i) => {
+            const claim = data._claims[i]
+            undoRemove('Marked as checked', (d) => { d._claims.splice(i, 1) }, (d) => { d._claims.splice(i, 0, claim) })
+          }} />
 
           <Card title="Header" open={headOpen} onToggle={() => setHeadOpen((v) => !v)}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 10 }}>

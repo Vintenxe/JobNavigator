@@ -308,6 +308,7 @@ def test_a_bullet_may_begin_with_a_word_of_the_job_title():
     ("DevOps Engineer", "", "", "DevOps Engineer with 4 years.", ""),
     ("Data Scientist", "", "", "Data Scientist with 4 years.", ""),
     ("Data Scientist", "", "", "Data Scientist with 4 years in data science.", "data science"),
+    ("Data Analyst", "", "", "Data Scientist with 4 years.", "Data Scientist"),
     ("Power BI Developer", "", "", "Power BI Developer with 4 years.", "Power"),
     ("Electrician II", "", "", "Electrician II with 4 years.", "Electrician is not"),
     ("Social Worker", "", "we help social workers", "Social Worker with 4 years.", "Social Worker is not"),

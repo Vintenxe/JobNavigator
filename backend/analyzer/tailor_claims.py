@@ -275,7 +275,7 @@ _ENGLISH = frozenset("the and of to with for on by from".split())   # not "at": 
 _ROMANCE = frozenset("de la le les et du des en el los las del con para por une".split())
 
 
-def _written_out(text) -> str:
+def written_out(text) -> str:
     text = str(text or "").replace("**", "")
     for short, full in _WRITTEN_OUT:
         text = short.sub(full, text)
@@ -433,7 +433,7 @@ class JobTitle:
         if said and not claim and all(w in self.words or w in self.ranks for w in said):
             return True
         role = r"\s*(?:[/&-]\s*)?(?:[^\W\d_]+\s+)?(?:" + "|".join(_ROLE_NOUNS) + r")\b"
-        return (bool(said) and all(w in self.fields or w in self.words or w in _ROLE_NOUNS for w in said)
+        return (bool(said) and all(w in self.fields or w in self.words for w in said)
                 and (said[-1] in _ROLE_NOUNS or re.match(role, text[end:], re.IGNORECASE) is not None))
 
 
@@ -448,7 +448,7 @@ class Evidence:
     def __init__(self, text: str, person: str = "", role: bool = False):
         """`person` is read too, but the initials of a name stand for nothing: "Ana Ruiz" is no AR.
         `role`: the text is one role, whose bullets speak of other people's titles too."""
-        text, person = _written_out(text), _written_out(person)
+        text, person = written_out(text), written_out(person)
         own = len([line for line in text.splitlines() if line.strip()])
         text = f"{text}\n{person}"
         self.lines = [line for line in text.splitlines() if line.strip()]
@@ -672,6 +672,10 @@ def not_shown(found: list) -> str:
 
 
 def _joined(text: str, spans: list) -> list:
+    return [text[a:b] for a, b in joined_spans(text, spans)]
+
+
+def joined_spans(text: str, spans: list) -> list:
     """The names at `spans`, neighbours put back together: "Google", "Cloud" is "Google Cloud"."""
     out = []
     for start, end in sorted(spans):
@@ -679,7 +683,7 @@ def _joined(text: str, spans: list) -> list:
             out[-1][1] = end
         else:
             out.append([start, end])
-    return [text[a:b] for a, b in out]
+    return out
 
 
 def problems(text: str, near: list, everywhere: list, pending: dict, *, source: str | None = None,
@@ -695,11 +699,49 @@ def problems(text: str, near: list, everywhere: list, pending: dict, *, source: 
     needs no proof, but its tools, credentials, licensed professions and names do, and so does a rank
     above the user's own."""
     title = title or JobTitle()
-    text = title.without_marks(_written_out(text).replace("’", "'"))
-    loose = (_capitals_mean_nothing(source or "") or (german and not _is_english(text))
-             or (_capitals_mean_nothing(text) and len(_GERMAN & set(text.lower().split())) >= 2))
+    text = title.without_marks(written_out(text).replace("’", "'"))
     where_used = near if used is None else used
-    named = _names(text, loose, foreign)
+    named = named_in(text, source, german, foreign)
+    absent, elsewhere = unsupported(text, near, everywhere, used=where_used, named=named, loose=is_loose(text, source, german),
+                                    summary=summary, title=title)
+    lines = [line for e in near for line in e.lines]
+    out = []
+    if numbers or absent:
+        out.append(not_shown([*numbers, *_joined(text, absent)]))
+    if elsewhere:
+        out.append(f"{_spelled(_joined(text, elsewhere))} in the résumé, but not in this role")
+    out += [not_shown([said]) for said in certified_without_proof(text, named, lines)] if not absent else []
+    said = unqualified(text, pending)
+    if said:
+        out.append(f"The résumé says “{said[:120]}”")
+    if source and claims_more(text, source):
+        out.append(f"The résumé says “{' '.join(source.replace('**', '').split()[:8])}…”, and this claims more")
+    if not out and shares_nothing(text, everywhere):
+        out.append("Nothing in the résumé or your notes shows this")
+    return ". ".join(out)
+
+
+def claims_more(text: str, source: str) -> bool:
+    """Whether `text` took charge of what its source only helped with, or created what it kept up."""
+    return bool((_HELPED_RE.search(source) and not _TOOK_CHARGE_RE.search(source) and _TOOK_CHARGE_RE.search(text) and not _HELPED_ANYWHERE_RE.search(text))
+                or (_KEPT_UP_RE.search(source) and _CREATED_RE.search(text) and not _CREATED_RE.search(source)))
+
+
+def is_loose(text: str, source: str | None, german: bool) -> bool:
+    return (_capitals_mean_nothing(source or "") or (german and not _is_english(text))
+            or (_capitals_mean_nothing(text) and len(_GERMAN & set(text.lower().split())) >= 2))
+
+
+def named_in(text: str, source: str | None, german: bool, foreign) -> list:
+    return _names(text, is_loose(text, source, german), foreign)
+
+
+def unsupported(text: str, near: list, everywhere: list, *, named: list, loose: bool = False, used: list | None = None,
+                summary: bool = False, title: JobTitle | None = None) -> tuple[list, list]:
+    """([(start, end)] of the claims in `text` that nothing in `near` shows, [(start, end)] of the
+    tools that only another role shows). `named` is what `named_in` found in it."""
+    title = title or JobTitle()
+    where_used = near if used is None else used
     words = [(m.start(), _low(m.group())) for m in _TOKEN_RE.finditer(text)]
     position = {start: n for n, (start, _) in enumerate(words)}
     absent, elsewhere, made_by = [], [], set()
@@ -728,18 +770,17 @@ def problems(text: str, near: list, everywhere: list, pending: dict, *, source: 
     lines = [line for e in near for line in e.lines]
     for claim, shown in _CLAIMS:
         said = [m.span() for m in claim.finditer(text) if not title.allows(text, *m.span(), claim=True)]
-        absent += said[:1] if said and not any(shown.search(x) for x in lines) else []
-    for short, written_out in _LONG_FORMS.items():
-        m = re.search(written_out, text, re.IGNORECASE)
-        if m and not any(e.phrase(short) or e.phrase(written_out) for e in near):
+        absent += said if said and not any(shown.search(x) for x in lines) else []
+    for short, full in _LONG_FORMS.items():
+        m = re.search(full, text, re.IGNORECASE)
+        if m and not any(e.phrase(short) or e.phrase(full) for e in near):
             absent.append(m.span())
     m = _ACTIVE_RE.search(text)
     if m and not any(_HELD_RE.search(x) and _HELD_THING_RE.search(x) for x in lines):
         absent.append(m.span())
     for claim, shown in ((_LEADERSHIP_RE, _LED_RE), (_TEACHING_RE, _TAUGHT_RE)):
-        m = claim.search(text)
-        if m and not any(shown.search(x) and _PEOPLE_RE.search(x) for x in lines):
-            absent.append(m.span())
+        said = [m.span() for m in claim.finditer(text)]
+        absent += said if said and not any(shown.search(x) and _PEOPLE_RE.search(x) for x in lines) else []
     if summary:
         for rank, m in {m.group(m.lastindex).lower(): m for m in _RANK_RE.finditer(text)}.items():
             shown = {"senior", "sr"} if rank in ("senior", "sr") else {rank}
@@ -755,21 +796,7 @@ def problems(text: str, near: list, everywhere: list, pending: dict, *, source: 
         if end > reach:
             spans.append((start, end))
             reach = end
-    out = []
-    if numbers or spans:
-        out.append(not_shown([*numbers, *_joined(text, spans)]))
-    if elsewhere:
-        out.append(f"{_spelled(_joined(text, elsewhere))} in the résumé, but not in this role")
-    out += _certified_without_proof(text, named, lines) if not spans else []
-    said = unqualified(text, pending)
-    if said:
-        out.append(f"The résumé says “{said[:120]}”")
-    if source and ((_HELPED_RE.search(source) and not _TOOK_CHARGE_RE.search(source) and _TOOK_CHARGE_RE.search(text) and not _HELPED_ANYWHERE_RE.search(text))
-                   or (_KEPT_UP_RE.search(source) and _CREATED_RE.search(text) and not _CREATED_RE.search(source))):
-        out.append(f"The résumé says “{' '.join(source.replace('**', '').split()[:8])}…”, and this claims more")
-    if not out and _shares_nothing(text, everywhere):
-        out.append("Nothing in the résumé or your notes shows this")
-    return ". ".join(out)
+    return spans, elsewhere
 
 
 def _names_a_product(after: str, products: tuple, used: list) -> bool:
@@ -791,9 +818,9 @@ def _abbreviated(words: list, at: int | None, near: list) -> bool:
     return False
 
 
-def _certified_without_proof(text: str, named: list, lines: list) -> list:
-    """"AWS-certified" and "AWS and Terraform certifications" need a line about the certificate; AWS
-    in a list of tools is not one."""
+def certified_without_proof(text: str, named: list, lines: list) -> list:
+    """[the first such claim without proof]: "AWS-certified" and "AWS and Terraform certifications" need
+    a line about the certificate; AWS in a list of tools is not one."""
     claimed = [(re.sub(r"^in\s+", "", m.group(1) or m.group(2)), m.group()) for m in _CERTIFIED_IN_RE.finditer(text)]
     for m in _CERTIFICATE_RE.finditer(text):
         at = m.start()
@@ -817,26 +844,30 @@ def _certified_without_proof(text: str, named: list, lines: list) -> list:
         if low in _CREDENTIALS or low in ("a", "the", "is", "was", "fully", "and", "in", "professional", "professionals", "ssl", "tls", "x.509"):
             continue
         if low not in held:
-            return [not_shown([said])]
+            return [said]
     return []
 
 
 def unqualified(text: str, pending: dict) -> str:
     """The résumé's own words for something `text` names without the qualification it has there."""
+    return next((said for _, said in without_status(text, pending)), "")
+
+
+def without_status(text: str, pending: dict):
+    """(the word, the résumé's own words) for each such thing."""
     if not pending:
-        return ""
-    for short, written_out in _LONG_FORMS.items():
-        text = re.sub(written_out, short.upper(), text, flags=re.IGNORECASE)
+        return
+    for short, full in _LONG_FORMS.items():
+        text = re.sub(full, short.upper(), text, flags=re.IGNORECASE)
     for clause in _clauses(text):
         for m in _TOKEN_RE.finditer(clause):
             low = _low(m.group())
             named = m.group()[0].isupper() or low in _TOOLS or low in _CREDENTIALS or "clearance" in clause.lower()
             if low in pending and named and not keeps_status(clause, pending[low][0]):
-                return pending[low][1]
-    return ""
+                yield m.group(), pending[low][1]
 
 
-def _shares_nothing(text: str, everywhere: list) -> bool:
+def shares_nothing(text: str, everywhere: list) -> bool:
     """A long text without one word of the résumé is about something else. A short one may just be
     in other words."""
     words = {w[:5] for w in re.findall(r"[^\W\d_]{5,}", text.lower())}

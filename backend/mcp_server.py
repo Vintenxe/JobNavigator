@@ -755,7 +755,8 @@ async def get_batch(ctx: Context, batch_id: str, state: str = "none") -> str:
 
     `state` chooses the jobs in the reply: `none` (the default: counts only), `done`,
     `failed`, `cancelled`, `skipped`, `queued`, `tailoring`, `scoring`, `cover_letter`.
-    A `done` or `skipped` job has `resume_id` and `cover_letter_id`; a `failed` job has
+    A `done` or `skipped` job has `resume_id` and `cover_letter_id`, and `claims_to_check` when the
+    letter says things the resume does not show (`_claims` of the letter); a `failed` job has
     `step` and `error`; a started job has `started_at`, and each job in a final state
     has `finished_at`. A job with `letter_only` had its resume (`only_missing`) and got
     the letter only. When `status` is not `running`, a job that is not `done` or
