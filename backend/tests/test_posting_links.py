@@ -1,6 +1,8 @@
 """posting_links.py: a new job that repeats a posting the feed has is stored as its duplicate."""
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from backend.models.db import Account, Job
 from backend.scraper._shared.dedup import make_content_hash, make_external_id
 from backend.tests.test_same_role import BODY
@@ -910,3 +912,21 @@ def test_the_setting_is_checked(api_client, test_db):
     assert DEFAULT_SETTINGS["dedup_distinct_requisitions"][0] == "new"
     assert not invalid_setting_values({"dedup_distinct_requisitions": "follow"})
     assert invalid_setting_values({"dedup_distinct_requisitions": "hide"})
+
+
+@pytest.mark.parametrize("first,second,copy", [
+    ("R-12345", "R-12345-1", True), ("JR-1234", "JR-1234-1", True), ("JR-1234-2", "JR-1234", True),
+    ("JR-1234", "JR-1235", False), ("JR-1234", "JR-12341", False)])
+def test_a_second_workday_listing_is_a_copy_whatever_its_length(test_db, first, second, copy):
+    text = "You run the network of a hospital group and keep forty sites online across the region. " * 12
+
+    def job(req):
+        return Job(external_id=req, content_hash=make_content_hash("Acme", "Network Engineer"), company="Acme",
+                   title="Network Engineer", source="direct", description=text, location="Austin, TX", status="new",
+                   url=f"https://acme.wd1.myworkdayjobs.com/x/job/Austin/Network-Engineer_{req}")
+    test_db.add(job(first))
+    test_db.commit()
+    later = job(second)
+    test_db.add(later)
+    test_db.commit()
+    assert later.duplicate_of and later.status == ("ignored" if copy else "new")

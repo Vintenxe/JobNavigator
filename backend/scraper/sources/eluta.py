@@ -89,7 +89,7 @@ async def _list(client: httpx.AsyncClient, search: Search, limit: int) -> list:
     for page in range(1, _MAX_PAGES + 1):
         resp = await _get(client, f"{_BASE}/rss", {"q": q, "l": city, "pg": page})
         if resp.status_code >= 400:
-            raise BoardError(f"HTTP {resp.status_code} from the Eluta feed")
+            raise BoardError(f"HTTP {resp.status_code} from the Eluta feed", resp)
         try:
             items = _items(resp.content)
         except BoardError:
@@ -108,7 +108,7 @@ async def _detail(client: httpx.AsyncClient, row: dict) -> None:
     """The job page carries schema.org JobPosting microdata; its description replaces the snippet."""
     resp = await _get(client, row["url"])
     if resp.status_code >= 400:
-        raise BoardError(f"HTTP {resp.status_code} from {row['url']}")
+        raise BoardError(f"HTTP {resp.status_code} from {row['url']}", resp)
     from bs4 import BeautifulSoup
     page = BeautifulSoup(resp.text, "html.parser")
     # The hiring organisation has its own empty <meta itemprop="description"> before the

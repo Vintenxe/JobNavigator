@@ -11,7 +11,7 @@ import json
 import pytest
 
 from backend.accounts.context import unscoped, use_account
-from backend.models.db import Account, Job, ScrapeLog, Search
+from backend.models.db import Account, Job, ScrapeLog, Search, SourceCooldown
 from backend.scraper.sources import apify, caribbeanjobs, trulyremote
 
 
@@ -258,6 +258,10 @@ async def test_trulyremote_a_throttle_stop_holds_for_every_subscriber(test_db, a
 
     state["throttled"] = False
     requested.clear()
+    await orch.run_all(force=True)
+    assert requested == [], "the board said to wait: a run before that asks for nothing"
+    test_db.query(SourceCooldown).delete()      # the wait is over
+    test_db.commit()
     await orch.run_all(force=True)
     assert sorted(requested) == sorted(r["url"] for r in rows), "each page read once, next run"
     with unscoped():

@@ -740,3 +740,52 @@ def test_apify_searches_are_never_a_shared_target():
     assert targets.is_shareable_search(a) is False
     assert targets.search_key(a) == ("apify", "own", str(a.id))
     assert targets.search_key(a) != targets.search_key(b)
+
+
+# ── a run nobody waits for any more ─────────────────────────────────────────
+
+@pytest.mark.parametrize("during", ["start", "poll"])
+@pytest.mark.asyncio
+async def test_a_stop_aborts_the_actor(test_db, monkeypatch, during):
+    """Also while the request that starts it is open: the actor runs, its id is still to come."""
+    import asyncio
+    from backend.scraper import orchestrator
+    from backend.scraper._shared import run_control
+    seen, reached = [], asyncio.Event()
+
+    async def handler(req):
+        seen.append(req.url.path)
+        if req.url.path.endswith("/runs"):
+            if during == "start":
+                reached.set()
+                await asyncio.sleep(0.3)
+            return httpx.Response(201, json={"data": {"id": "r1", "status": "RUNNING"}})
+        if req.url.path.endswith("/abort"):
+            return httpx.Response(200, json={"data": {}})
+        reached.set()
+        await asyncio.sleep(60)
+    monkeypatch.setattr(apify, "_token", lambda: "k")
+    monkeypatch.setattr(apify, "_client", lambda *_a: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    search = Search(name="P", search_mode="apify", search_term="x", sources=["apify_linkedin"], active=True)
+    test_db.add(search)
+    test_db.commit()
+    run = asyncio.create_task(orchestrator.run_search(search))
+    await reached.wait()
+    run_control.active(search.id).stop()
+    result = await asyncio.wait_for(run, 10)
+    assert result["stopped"] and seen.count("/v2/actor-runs/r1/abort") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_status_that_cannot_be_read_aborts_the_actor():
+    seen = []
+
+    def handler(req):
+        seen.append(req.url.path)
+        if req.url.path.endswith("/runs"):
+            return httpx.Response(201, json={"data": {"id": "r1", "status": "RUNNING"}})
+        return httpx.Response(200 if req.url.path.endswith("/abort") else 502, json={"data": {}})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(apify.ApifyError, match="502"):
+            await apify._run_actor(client, "a/b", {}, 5)
+    assert seen[-1] == "/v2/actor-runs/r1/abort"

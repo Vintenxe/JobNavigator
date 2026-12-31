@@ -46,7 +46,7 @@ async def _list(client: httpx.AsyncClient, search: Search, limit: int) -> list:
     for page in range(1, _MAX_PAGES + 1):
         resp = await client.get(_SEARCH, params=dict(params, page=page))
         if resp.status_code >= 400:
-            raise BoardError(f"HTTP {resp.status_code} from the Himalayas API")
+            raise BoardError(f"HTTP {resp.status_code} from the Himalayas API", resp)
         jobs = resp.json().get("jobs") or []
         batch = [_row(j) for j in jobs]
         fresh = [r for r in batch if not too_old(r, search.hours_old)]

@@ -670,3 +670,297 @@ async def test_no_log_line_summary_or_telemetry_event_names_a_term(test_db, boar
                      json.dumps(events.scraper_health(test_db, datetime.now(timezone.utc) - timedelta(hours=1), "full"))])
     assert "zebra" not in out
     assert "jobspy:indeed" in out
+
+
+# ── every term gets its turn ─────────────────────────────────────────────────
+
+def _waits_are_over(db):
+    db.expire_all()
+    for row in db.query(SourceCooldown).all():
+        row.until = datetime.now(timezone.utc) - timedelta(minutes=1)
+    db.commit()
+
+
+@pytest.mark.asyncio
+async def test_later_terms_get_their_turn_on_a_board_that_refuses(test_db, boards, monkeypatch):
+    """LinkedIn refuses every third request: over the runs it answers every term, and the board
+    that never refuses is asked every term in each run, in the same requests."""
+    import jobspy
+    count, answered = {"linkedin": 0}, set()
+
+    def scrape(**kw):
+        boards.errors = {}
+        if "linkedin" in kw["site_name"]:
+            count["linkedin"] += 1
+            if count["linkedin"] % 3 == 0:
+                boards.errors = {kw["search_term"]: {"linkedin": LIMITED}}
+            else:
+                answered.add(kw["search_term"])
+        return boards(**kw)
+    monkeypatch.setattr(jobspy, "scrape_jobs", scrape)
+    search = _search(test_db, tuple("abcdefgh"))
+    for _ in range(5):
+        boards.calls.clear()
+        await _run(search)
+        assert sorted(c["search_term"] for c in boards.calls if "indeed" in c["site_name"]) == list("abcdefgh")
+        assert len(boards.calls) == 8
+        _waits_are_over(test_db)
+    assert answered == set("abcdefgh")
+    log = _log(test_db, search)
+    assert log.query_breakdown["totals"]["queries"] == 8 and len(log.query_breakdown["queries"]) == 16
+
+
+def _simulate(terms, refuses_at, runs, asleep=lambda run, board: False, poison=(), types=None, cut=None):
+    """Runs of one search against boards that refuse their n-th request of a run (`refuses_at`),
+    through the breakdown each run stores: {board: the queries it answered}."""
+    from types import SimpleNamespace
+    from backend.scraper import query_plan
+    search = SimpleNamespace(search_mode="keyword", sources=list(refuses_at), search_term=None, job_type="fulltime",
+                             search_terms=[{"term": t, "enabled": True} for t in terms], job_types=types)
+    plan, last = query_plan.expand(search), []
+    answered = {b: set() for b in refuses_at}
+    for run in range(runs):
+        entries, asked, out = [], dict.fromkeys(refuses_at, 0), {b for b in refuses_at if asleep(run, b)}
+        queries = query_plan.in_turn(plan, last)
+        assert sorted((q.term, q.job_type, b) for q in queries for b in q.sources) == sorted(
+            (q.term, q.job_type, b) for q in plan.queries for b in q.sources)
+        for i, q in enumerate(queries):
+            for b in q.sources:
+                status = "skipped" if cut and i >= cut else "cooldown" if b in out else "ok"
+                if status == "ok":
+                    asked[b] += 1
+                    if asked[b] == refuses_at[b] or (b, q.term) in poison:
+                        status = "failed"
+                        out.add(b)
+                    else:
+                        answered[b].add((q.term, q.type_on(b)))
+                entries.append({"term": q.term, "job_type": q.type_on(b), "source": b, "status": status})
+        last = entries
+    return answered
+
+
+@pytest.mark.parametrize("terms", range(2, 10))
+@pytest.mark.parametrize("nth", [2, 3, 4])
+def test_no_term_starves_whatever_the_numbers(terms, nth):
+    names = "abcdefghi"[:terms]
+    everything = {(t, None) for t in names}
+    assert _simulate(names, {"linkedin": nth}, 2 * terms)["linkedin"] == everything
+    # Two boards that refuse at different places are each owed other terms.
+    both = _simulate(names, {"linkedin": nth, "indeed": nth + 3}, 2 * terms)
+    assert both["linkedin"] == everything and both["indeed"] == {(t, "fulltime") for t in names}
+
+
+def test_a_waiting_board_does_not_keep_another_from_its_turns():
+    """LinkedIn is asked in every fifth run only; Indeed refuses its fourth request in each."""
+    found = _simulate("abcdefgh", {"linkedin": 3, "indeed": 4}, 40, asleep=lambda run, b: b == "linkedin" and run % 5)
+    assert found == {"linkedin": {(t, None) for t in "abcdefgh"}, "indeed": {(t, "fulltime") for t in "abcdefgh"}}
+
+
+def test_a_term_a_board_always_refuses_does_not_hold_up_the_others():
+    found = _simulate("abcdef", {"linkedin": 99}, 12, poison={("linkedin", "a"), ("linkedin", "b")})
+    assert found["linkedin"] == {(t, None) for t in "cdef"}
+
+
+def test_a_run_cut_short_goes_on_where_it_stopped_with_several_types():
+    boards = {"indeed": 99, "naukri": 99, "linkedin": 3}
+    found = _simulate("abcd", boards, 12, types=["fulltime", "contract", "internship"], cut=5)
+    assert found["indeed"] == {(t, k) for t in "abcd" for k in ("fulltime", "contract", "internship")}
+    assert found["naukri"] == {(t, k) for t in "abcd" for k in (None, "internship")}
+    assert found["linkedin"] == {(t, None) for t in "abcd"}
+
+
+def test_without_a_claim_the_order_and_the_requests_stay_as_planned():
+    from types import SimpleNamespace
+    from backend.scraper import query_plan
+    plan = query_plan.expand(SimpleNamespace(
+        search_mode="keyword", sources=["indeed", "linkedin"], search_term=None, job_type=None,
+        search_terms=[{"term": t, "enabled": True} for t in "ab"], job_types=["fulltime", "contract"]))
+    ran = [{"term": q.term, "job_type": q.type_on(b), "source": b, "status": "empty"}
+           for q in plan.queries for b in q.sources]
+    assert query_plan.in_turn(plan, []) == plan.queries == query_plan.in_turn(plan, ran)
+
+
+# ── refusals ─────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_a_board_that_served_first_is_not_refused_in_a_row(test_db, boards):
+    search = _search(test_db, None, search_term="x", sources=["linkedin"])
+    for i in range(3):
+        boards.rows = {"x": [_row("linkedin", i, title=f"Eng {i}")]}
+        boards.errors = {"x": {"linkedin": LIMITED}}
+        assert (await _run(search))["new_jobs"] == 1
+        assert cooldown.cooling(["linkedin"])["linkedin"]["hits"] == 1
+        _waits_are_over(test_db)
+    boards.rows = {}
+    await _run(search)
+    assert cooldown.cooling(["linkedin"])["linkedin"]["hits"] == 2      # it gave nothing: twice in a row
+
+
+@pytest.mark.parametrize("fields", [
+    {"search_mode": "keyword", "sources": ["linkedin"]}, {"search_mode": "keyword", "sources": ["linkedin"], "terms": "ab"},
+    {"search_mode": "himalayas", "sources": []}, {"search_mode": "creative", "sources": ["behance"]}])
+@pytest.mark.asyncio
+async def test_a_run_that_asked_nobody_stays_due(test_db, boards, monkeypatch, fields):
+    from backend.scraper._shared import job_boards
+    asked = []
+
+    async def listing(client, search, limit):
+        asked.append(1)
+        return []
+    for module in ("himalayas", "creative"):
+        source = __import__(f"backend.scraper.sources.{module}", fromlist=["BOARDS"])
+        monkeypatch.setattr(source, "BOARDS", {k: job_boards.Board(k, listing) for k in source.BOARDS})
+    terms = [{"term": t, "enabled": True} for t in fields.pop("terms", "")] or None
+    search = Search(name="Daily", active=True, search_term="x", search_terms=terms, run_interval_minutes=1440,
+                    hours_old=24, **fields)
+    test_db.add(search)
+    test_db.commit()
+    board, = orch.cooldown_sources(search)
+    cooldown.refused(board, 429)
+    await orch.run_all()
+    test_db.expire_all()
+    assert not boards.calls and not asked and search.last_run_at is None
+    assert test_db.query(ScrapeLog).count() == 1      # the history says why nothing was asked
+    _waits_are_over(test_db)
+    await orch.run_all()
+    assert len(boards.calls) + len(asked) == (2 if terms else 1)
+    test_db.expire_all()
+    assert search.last_run_at is not None
+
+
+# ── the user's limit ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("fields", [
+    {"search_terms": [{"term": "a", "enabled": True}], "job_types": ["fulltime", "contract"]},
+    {"search_terms": [{"term": "a", "enabled": True}, {"term": "b", "enabled": False}]}, {}])
+@pytest.mark.asyncio
+async def test_the_users_limit_binds_a_search_of_one_query_and_says_so(test_db, boards, fields):
+    boards.rows = {"a": [_row("linkedin", i, title=f"E{i}") for i in range(20)]}
+    search = _search(test_db, None, search_term="a", group_budget=2, sources=["linkedin"], **fields)
+    tested = await js.preview(search, test_db)
+    assert tested["query_breakdown"]["totals"]["over_budget"] == 18
+    result = await _run(search)
+    assert result["new_jobs"] == 2
+    log = _log(test_db, search)
+    assert log.query_breakdown["totals"]["over_budget"] == 18
+    assert "18 new postings were left for the next run: the limit is 2 new jobs a run" in log.query_breakdown["notes"]
+    assert "(1 term, 1 query, 18 over the limit)" in orch.summarize_search_run("Group", result)
+    boards.rows = {"a": boards.rows["a"][:3]}
+    assert (await _run(search))["new_jobs"] == 1 and _log(test_db, search).query_breakdown is None
+
+
+# ── stop ─────────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_a_stop_while_job_pages_are_read_is_recorded(test_db, boards, monkeypatch):
+    import backend.scraper._shared.employer_text as employer_text
+    search = _search(test_db, None, name="x", search_term="x")
+
+    async def slow(todo, *a, **k):
+        run_control.active(search.id).stop()
+        await asyncio.sleep(30)
+    monkeypatch.setattr(employer_text, "missing_descriptions", slow)
+    boards.rows = {"x": [_row("linkedin", 1, description=None)]}
+    result = await _run(search)
+    assert result["stopped"] and result["new_jobs"] == 1
+    log = _log(test_db, search)
+    assert log.query_breakdown["stopped"] and not log.is_warning
+    assert "stopped" in orch.summarize_search_run("x", result)
+
+
+def test_a_stop_waits_for_the_run_it_names(test_db, monkeypatch):
+    """Run all reaches a search before its own queued run, which the user has stopped."""
+    import backend.job_monitor as jm
+    run_control.stop_when_started("X", "queued")
+    monkeypatch.setattr(jm, "current_run_id", lambda: "run-all")
+    with run_control.running("X") as control:
+        assert not control.stopped
+    monkeypatch.setattr(jm, "current_run_id", lambda: "queued")
+    with run_control.running("X") as control:
+        assert control.stopped
+    with run_control.running("X") as control:
+        assert not control.stopped
+
+
+# ── jobs that were dropped, stored before, or found by a search that is gone ──
+
+@pytest.mark.parametrize("way", ["bulk", "patch"])
+@pytest.mark.asyncio
+async def test_a_job_the_user_ignored_stays_ignored(test_db, boards, way):
+    from fastapi import BackgroundTasks
+    from backend.api.routes_jobs import bulk_update_jobs, update_job
+    boards.rows = {"x": [_row("indeed", 1), _row("indeed", 2, title="Systems Engineer")]}
+    strict = _search(test_db, None, "A", search_term="x", title_include_keywords=["Nurse"], sources=["indeed"])
+    other = _search(test_db, None, "B", search_term="x", sources=["indeed"])
+    await _run(strict)
+    job = test_db.query(Job).filter(Job.title == "Network Engineer").one()
+    for status in ("saved", "ignored"):
+        if way == "bulk":
+            bulk_update_jobs({"job_ids": [str(job.id)], "updates": {"status": status}}, db=test_db)
+        else:
+            await update_job(str(job.id), {"status": status}, BackgroundTasks(), db=test_db)
+    assert (await _run(other))["new_jobs"] == 1       # the one only a filter dropped
+    test_db.expire_all()
+    assert {j.title: j.status for j in test_db.query(Job).all()} == {"Network Engineer": "ignored",
+                                                                     "Systems Engineer": "new"}
+
+
+@pytest.mark.asyncio
+async def test_a_company_page_returns_a_job_whose_search_was_deleted(test_db, boards):
+    from backend.api.routes_searches import delete_search
+    from backend.scraper._shared.sightings import Seen, note_sightings
+    boards.rows = {"x": [_row("indeed", 1)]}
+    strict = _search(test_db, None, "A", search_term="x", title_include_keywords=["Nurse"], sources=["indeed"])
+    await _run(strict)
+    delete_search(str(strict.id), db=test_db)
+    job = test_db.query(Job).one()
+    assert job.search_id is None
+    assert note_sightings(test_db, [Seen(job.external_id, "direct", url=job.url)])["promoted"] == 1
+    # one the company page dropped itself stays out
+    own = Job(external_id="own", company="Acme", title="Nurse", url="https://acme.test/2", source="direct",
+              status="ignored", ignored_reason="filter")
+    test_db.add(own)
+    test_db.commit()
+    assert note_sightings(test_db, [Seen("own", "direct", url=own.url)])["promoted"] == 0
+
+
+@pytest.mark.asyncio
+async def test_an_upgraded_job_lists_its_search_once(test_db, boards):
+    from backend.api.routes_jobs import _matched_by
+    from backend.seed import migrate_job_sightings
+    boards.rows = {"Net  Eng": [_row("indeed", 1)]}
+    search = _search(test_db, None, search_term="Net  Eng", sources=["indeed"])
+    await _run(search)
+    page = Job(external_id="p", company="Acme", title="T", url="https://f.test/1", source="freehire", search_id=search.id)
+    test_db.add(page)
+    test_db.query(JobSighting).delete()       # as stored by the release before sightings
+    test_db.commit()
+    assert migrate_job_sightings(test_db) == 2
+    await _run(search)
+    test_db.expire_all()
+    job = test_db.query(Job).filter(Job.source == "jobspy_indeed").one()
+    match, = _matched_by(test_db, [job.id])[job.id]
+    assert match["query"] == "Net  Eng" and match["times_seen"] == 2
+    assert test_db.query(JobSighting).filter(JobSighting.job_id == page.id).one().query is None
+
+
+# ── the library's own log ────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("board", ["linkedin", "google", "bayt", "naukri", "indeed"])
+def test_a_failed_connection_logs_no_term(test_db, caplog, board):
+    caplog.set_level(logging.INFO)
+    search = Search(name="N", search_mode="keyword", search_term="secretterm", location="Austin", sources=[board])
+    js._ask(js.jobspy_kwargs(search, "http://127.0.0.1:9"), {})     # a closed local port: no network
+    assert f"jobspy.{board}" in {r.name for r in caplog.records if r.levelno >= logging.ERROR}
+    assert "secretterm" not in caplog.text and "Austin" not in caplog.text
+
+
+@pytest.mark.parametrize("said,logged", [
+    ("Max retries exceeded with url: /jobs?q=secret (Caused by X)", "Max retries exceeded with url: (left out) (Caused by X)"),
+    ("404 Client Error for url: https://b.test/en/jobs/secret-jobs/", "404 Client Error for url: (left out)"),
+    ('Get "https://b.test/s?q=secret": timeout', 'Get "https://b.test/s": timeout'),
+    ("location 'Secret, TX' not found", "location not found"), ("search page: 2", "search page: 2")])
+def test_what_the_library_says_is_kept_without_the_search(caplog, said, logged):
+    with caplog.at_level(logging.INFO):
+        logging.getLogger("jobspy.glassdoor").error(said)
+    assert [r.getMessage() for r in caplog.records] == [logged]

@@ -196,7 +196,9 @@ async def test_429_waits_as_long_as_it_says_for_runs_and_tests(api, key, test_db
     api.answers = lambda r: httpx.Response(429, headers={"Retry-After": "7200"})
     with pytest.raises(BoardError, match="slow down .HTTP 429.; it is not asked again before"):
         await _list(_search())
-    until = cooldown.cooling(["usajobs"])["usajobs"]["until"]
+    from backend.scraper.orchestrator import cooldown_sources
+    mine, = cooldown_sources(_search())
+    until = cooldown.cooling()[mine]["until"]
     assert timedelta(minutes=115) < until - datetime.now(timezone.utc) < timedelta(minutes=125)
     out = await usajobs.preview(_search(), test_db)
     assert "was not asked" in out["source_errors"]["usajobs"] and len(api.requests) == 1

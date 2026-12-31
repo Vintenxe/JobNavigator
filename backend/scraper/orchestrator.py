@@ -37,7 +37,7 @@ async def run_search(search: Search, proxy_url: Optional[str] = None, shared=Non
     (`mode.stops_itself`) at its next step, with what it has; any other source is cancelled the
     way the timeout does it, and stores nothing (they commit once, at the end)."""
     import importlib
-    from backend.scraper._shared import cooldown, run_control
+    from backend.scraper._shared import run_control
     from backend.scraper.search_modes import get_mode
     mode = get_mode(search.search_mode)
     if mode is None:
@@ -53,10 +53,10 @@ async def run_search(search: Search, proxy_url: Optional[str] = None, shared=Non
         }
     if not mode.asks_boards:
         # A source of one site: left alone as a whole. The others leave out single boards.
-        waiting = cooldown.waiting([mode.key]).get(mode.key)
-        if waiting:
-            return {"jobs_found": 0, "new_jobs": 0, "duration": 0,
-                    "error": f"{mode.label} was not asked: {cooldown.cooldown_text(waiting)}"}
+        # Results another subscriber of this fetch already has are used: they need no request.
+        reason = None if getattr(shared, "delivered", False) else left_alone(search)
+        if reason:
+            return {"jobs_found": 0, "new_jobs": 0, "duration": 0, "error": reason, "not_asked": True}
     module = importlib.import_module(f"backend.scraper.sources.{mode.module}")
     kwargs = {}
     if mode.takes_proxy:
@@ -154,13 +154,29 @@ def source_label(key: str) -> str:
 
 def cooldown_sources(search) -> list:
     """The keys this search's boards have in the cooldown store (_shared/cooldown.py): the boards
-    of a JobSpy or creative search, the mode key for a source of one site. A source that sees a
-    429 or 403 calls `cooldown.refused(key, status, retry_after)` with the same key."""
+    of a JobSpy or creative search, the mode key for a source of one site (this account's own one
+    when the site is asked with the account's login). A source that sees a 429 or 403 calls
+    `cooldown.refused(key, status, retry_after)` with the same key."""
+    from backend.scraper._shared.cooldown import own_key
     from backend.scraper.search_modes import get_mode
     mode = get_mode(search.search_mode)
     if mode is None or not mode.runnable:
         return []
-    return list(search.sources or []) if mode.asks_boards else [mode.key]
+    if mode.asks_boards:
+        return list(search.sources or [])
+    return [own_key(mode.key, search) if mode.own_login else mode.key]
+
+
+def left_alone(search) -> Optional[str]:
+    """Why a source of one site is not asked now, or None. Boards asked one by one are left out
+    one by one, by their own source module."""
+    from backend.scraper._shared import cooldown
+    from backend.scraper.search_modes import get_mode
+    mode = get_mode(search.search_mode)
+    if mode is None or mode.asks_boards:
+        return None
+    waiting = next(iter(cooldown.waiting(cooldown_sources(search)).values()), None)
+    return f"{mode.label} was not asked: {cooldown.cooldown_text(waiting)}" if waiting else None
 
 
 def source_errors(breakdown) -> list:
@@ -261,7 +277,9 @@ def summarize_search_run(label: str, result: dict) -> str:
     # A search with several terms: how many, never which (run summaries are kept and exported).
     totals = (queries or {}).get("totals") or {}
     if totals:
-        summary += f" ({totals.get('terms')} terms, {totals.get('queries')} queries"
+        def many(key, one, more):
+            return f"{totals.get(key)} {one if totals.get(key) == 1 else more}"
+        summary += f" ({many('terms', 'term', 'terms')}, {many('queries', 'query', 'queries')}"
         for key, what in (("duplicate", "duplicates"), ("over_budget", "over the limit")):
             if totals.get(key):
                 summary += f", {totals[key]} {what}"
@@ -316,7 +334,10 @@ def _record_search_log(db, search: Search, result: dict, run_id=None, started_at
     # own interval is not re-run on every tick. The error / warning lives on this row.
     # QA V-02: the scheduled batch passes its start time, so the interval is measured
     # start to start (see targets._elapsed_due).
-    search.last_run_at = started_at or datetime.now(timezone.utc)
+    # A run that asked no board, because each was waiting after a refusal, is no attempt: the
+    # search stays due, else a wait of an hour would cost a daily search a whole day.
+    if not result.get("not_asked"):
+        search.last_run_at = started_at or datetime.now(timezone.utc)
     queries = result.get("query_breakdown")
     if result.get("stopped"):   # the user ended it: neither an error nor a quiet day
         queries = {**(queries or {"totals": {}, "queries": [], "notes": []}), "stopped": True}

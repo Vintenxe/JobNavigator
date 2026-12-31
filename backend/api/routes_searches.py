@@ -141,15 +141,22 @@ def _direct_rates(db) -> dict:
 def source_health():
     """Every board that is left alone after it refused a request (429 / 403), until when and why:
     `{cooldowns: [{source, label, until, reason}]}`. Install-wide: a board sees one client, this
-    server. It names no account, search or term."""
+    server; a source asked with the account's own login or key is listed for that account only.
+    It names no account, search or term."""
     return {"cooldowns": _cooldown_rows(cooldown.waiting(None))}
 
 
 def _cooldown_rows(waiting: dict, sources=None) -> list:
+    """`sources` None: every board, and of the waits that concern one account its own only. Such
+    a key ("usajobs:<hash>", cooldown.own_key) is served as the plain source."""
     from backend.scraper.orchestrator import source_label
-    return [{"source": key, "label": source_label(key), "until": entry["until"].isoformat(),
-             "reason": entry["reason"]}
-            for key, entry in sorted(waiting.items()) if sources is None or key in sources]
+    out = []
+    for key, entry in sorted(waiting.items()):
+        source, _, owner = key.partition(":")
+        if key in sources if sources is not None else not owner or key == cooldown.own_key(source):
+            out.append({"source": source, "label": source_label(source), "until": entry["until"].isoformat(),
+                        "reason": entry["reason"]})
+    return out
 
 
 @router.get("/countries")
@@ -165,7 +172,8 @@ def preview_query_plan(sources: str = "", job_types: str = "fulltime",
     before anything is saved: `{terms, queries, requests, notes, new_jobs_limit}`. `sources` and
     `job_types` are comma-separated. Only the number of terms is taken: no term is needed to
     count, so none reaches an access log. `requests` counts each board of each query;
-    `new_jobs_limit` is what a search with several queries adds at most when it sets no limit."""
+    `new_jobs_limit` is what a search with several queries adds at most when it sets no limit;
+    one query has no limit of its own."""
     from types import SimpleNamespace
     from backend.scraper.sources.jobspy import DEFAULT_GROUP_BUDGET
     boards = [b for b in sources.split(",") if b]
@@ -563,7 +571,7 @@ async def trigger_search(search_id: str, auto_score: bool = None, db: Session = 
 def stop_search(search_id: str, db: Session = Depends(get_db)):
     """Stop this search's run, whoever started it (Run, Run all or the schedule). A keyword search
     asks no further term and keeps the jobs it already fetched; any other source is cancelled and
-    stores nothing. Returns at once; the run ends a moment later and says "stopped". 409 when the
+    stores nothing (a paid run is ended at Apify too; what it has billed by then is lost). Returns at once; the run ends a moment later and says "stopped". 409 when the
     search is not running."""
     search = get_owned_or_404(db, Search, search_id)
     control = run_control.active(search.id)
@@ -633,7 +641,12 @@ async def test_search(search_id: str, db: Session = Depends(get_db)):
                 if not test_search_obj:
                     _store("done", {"error": "Search not found"})
                     return
-                if mode.key == "levels_fyi":
+                from backend.scraper.orchestrator import left_alone
+                reason = left_alone(test_search_obj)
+                if reason:      # a Test asks a board that has just refused no more than a run does
+                    result = {"search_name": test_search_obj.name, "error": reason,
+                              "config": {"mode": mode.key}}
+                elif mode.key == "levels_fyi":
                     # levels.fyi's Test lives here (it reuses the scraper's debug pass).
                     result = await _test_levelsfyi_search(test_search_obj, test_db)
                 else:
@@ -953,7 +966,7 @@ def _search_to_dict(s: Search, last_log=None, waiting: Optional[dict] = None) ->
         "last_source_errors": _last_source_errors(last_log),
         "last_jobs_found": (last_log.jobs_found if last_log else None),
         "last_new_jobs": (last_log.new_jobs if last_log else None),
-        # Per term, type and board (null after a one-query run); this account's own terms.
+        # Per term, type and board (null after a one-query run that left nothing out); this account's own terms.
         "last_query_breakdown": (last_log.query_breakdown if last_log and (last_log.query_breakdown or {}).get("totals")
                                  else None),
         # Its boards that are left alone after a refusal: [{source, label, until, reason}]

@@ -145,6 +145,11 @@ class SharedFetch:
                     self._finish(start)
         return self._result()
 
+    @property
+    def delivered(self) -> bool:
+        """The board was asked and answered: whoever reads this now sends no request."""
+        return self.done and self._error is None
+
     def covers(self, params: Optional[dict]) -> bool:
         """Whether this fetch serves a run that asks for `params`: every numeric value
         (results_wanted, hours_old) at least as large, anything else equal."""

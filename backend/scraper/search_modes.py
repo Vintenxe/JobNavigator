@@ -52,6 +52,7 @@ class SearchMode:
     needs_term: bool = False          # cannot run without a search term
     paid: bool = False                # bills per run: new, switched and copied searches start paused
     needs_key: bool = False           # asks with a key each account sets in Settings: they start paused too
+    own_login: bool = False           # a refusal (429 / 403) concerns the account that asked, not the others
     # Shared fetch (targets.search_fetch_params): the fields a shared fetch takes at the largest
     # value among its subscribers, each account trimming its own copy; (field, default) pairs.
     fetch_params: tuple = ()
@@ -83,9 +84,9 @@ SEARCH_MODES: dict[str, SearchMode] = {m.key: m for m in (
                needs_url=True),
     # The account's own LinkedIn session: never shared.
     SearchMode("linkedin_personal", "LinkedIn Personal", "linkedin_personal", background_test=True,
-               boards="collections"),
+               boards="collections", own_login=True),
     # The account's own Jobright session: never shared.
-    SearchMode("jobright", "Jobright.ai", "jobright", background_test=True),
+    SearchMode("jobright", "Jobright.ai", "jobright", background_test=True, own_login=True),
     SearchMode("freehire", "freehire.me", "freehire", shareable=True, background_test=True,
                needs_query=True, fetch_params=(("results_wanted", 100),)),
     # Never shared: each account's run is billed to its own Apify token.
@@ -107,7 +108,8 @@ SEARCH_MODES: dict[str, SearchMode] = {m.key: m for m in (
     # A Remote Rocketship search link; every job carries the employer's posting (sources/remote_rocketship.py).
     SearchMode("remote_rocketship", "Remote Rocketship", "remote_rocketship", background_test=True, needs_url=True),
     # The official Search API of USAJOBS, with the account's own key: never shared.
-    SearchMode("usajobs", "USAJOBS", "usajobs", background_test=True, needs_key=True),
+    SearchMode("usajobs", "USAJOBS", "usajobs", background_test=True, needs_key=True,
+               own_login=True),
     SearchMode("linkedin_extension", "LinkedIn Extension", extension=True),
     SearchMode("extension", "Extension", extension=True),
 )}

@@ -8,10 +8,15 @@ Nothing here tries to get around a block; it only waits.
 - `refused(source, status, retry_after)` starts or extends a cooldown. A Retry-After the board
   sent is honored as it is, up to MAX_HONORED; without one the wait starts at the default and
   doubles with each refusal in a row, up to MAX_BACKOFF.
+- `refused_by(source, response)` reads the status and the header off a response and does the same.
 - `cooling(sources)` says which of them are waiting; `answered(source)` ends the row of refusals.
 
-Rows hold a board key, a time and a status text: no account, URL or search term.
+A source that each account asks with its own login or key (`SearchMode.own_login`) refuses that
+account, not this server: its key is `own_key(source, search)`, so the other accounts go on.
+
+Rows hold a board key, a time and a status text: no account name, URL or search term.
 """
+import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -45,9 +50,39 @@ def parse_retry_after(value, now: Optional[datetime] = None) -> Optional[timedel
     return max(timedelta(0), until - (now or datetime.now(timezone.utc)))
 
 
-def refused(source: str, status: int, retry_after=None, now: Optional[datetime] = None) -> Optional[datetime]:
+def own_key(source: str, search=None) -> str:
+    """The key of `source` for one account alone: the search's, else the current one. The account
+    is a short hash, enough to tell the rows apart and nothing to read."""
+    from backend.accounts.context import current_account
+    account = getattr(search, "account_id", None) or current_account.get()
+    return f"{source}:{hashlib.sha256(str(account).encode()).hexdigest()[:12]}" if account else source
+
+
+def _retry_after_of(response) -> Optional[str]:
+    headers = getattr(response, "headers", None) or {}
+    return headers.get("Retry-After") or headers.get("retry-after")   # a plain dict knows one spelling
+
+
+def waits_longer(response, seconds: float) -> bool:
+    """The response asks for a longer wait than `seconds`: trying again after those is no use."""
+    wait = parse_retry_after(_retry_after_of(response))
+    return wait is not None and wait.total_seconds() > seconds
+
+
+def refused_by(source: str, response, served: bool = False) -> bool:
+    """`refused()` for an HTTP response; True when it was a refusal."""
+    status = getattr(response, "status_code", None) or getattr(response, "status", None)
+    if status not in REFUSALS:
+        return False
+    refused(source, status, _retry_after_of(response), served=served)
+    return True
+
+
+def refused(source: str, status: int, retry_after=None, now: Optional[datetime] = None,
+            served: bool = False) -> Optional[datetime]:
     """Record that `source` answered `status`; returns when it may be asked again. Any other
-    status starts no cooldown. In its own short session, so a failed run still remembers it."""
+    status starts no cooldown. In its own short session, so a failed run still remembers it.
+    `served`: it delivered results in the same run first, so this is no refusal in a row."""
     from backend.models.db import SessionLocal, SourceCooldown
     if status not in REFUSALS:
         return None
@@ -55,7 +90,7 @@ def refused(source: str, status: int, retry_after=None, now: Optional[datetime] 
     db = SessionLocal()
     try:
         row = db.get(SourceCooldown, source)
-        hits = (row.hits if row is not None else 0) + 1
+        hits = (row.hits if row is not None and not served else 0) + 1
         wait = parse_retry_after(retry_after, now)
         if wait is not None:
             wait = min(wait, MAX_HONORED)

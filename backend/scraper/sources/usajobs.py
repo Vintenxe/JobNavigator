@@ -2,7 +2,8 @@
 
 Each account asks with its own key (Settings › USAJOBS); nothing is sent before one is saved, and
 a new search starts paused (`SearchMode.needs_key`). The API is asked for one page at a time, with
-a pause between pages, and a 429 leaves the source alone for as long as it says (cooldown.py).
+a pause between pages, and a 429 leaves the source alone for as long as it says (cooldown.py), for
+the account whose key it was: the others ask with their own.
 
 NEVER RUN AGAINST THE LIVE API. The official documentation could not be opened when this was
 written. What is known from excerpts of it: the address, the headers, `Keyword`,
@@ -41,7 +42,7 @@ from backend.scraper.source_options import CLEARANCES, HIRING_PATHS, options_of
 
 logger = logging.getLogger("jobnavigator.usajobs")
 
-KEY = "usajobs"                       # mode, Job.source and cooldown key
+KEY = "usajobs"                       # mode, Job.source and, with the account, the cooldown key
 API_URL = "https://data.usajobs.gov/api/Search"
 PAGE_SIZE = 100                       # always sent: the documentation names two different defaults
 MAX_PAGES = 10
@@ -118,7 +119,7 @@ def _params(search: Search, size: int) -> dict:
     return params
 
 
-async def _page(client: httpx.AsyncClient, params: dict) -> dict:
+async def _page(client: httpx.AsyncClient, params: dict, waiting_key: str) -> dict:
     """One page's SearchResult, or BoardError in words that hold no header, URL or search term."""
     try:
         resp = await client.get(API_URL, params=params)
@@ -126,11 +127,12 @@ async def _page(client: httpx.AsyncClient, params: dict) -> dict:
         raise BoardError(f"USAJOBS could not be reached ({type(e).__name__})") from None
     status = resp.status_code
     if status in (401, 403):
-        # A key belongs to one account, so its refusal says nothing about the others: no cooldown.
+        # The key is wrong, and stays wrong until the user changes it: no cooldown.
         raise BoardError(f"USAJOBS refused the API key (HTTP {status}): check the key, and that the email is the "
                          "one it was requested with (Settings → USAJOBS)")
     if status == 429:
-        until = cooldown.refused(KEY, status, resp.headers.get("Retry-After"))
+        until = cooldown.refused(waiting_key, status, resp.headers.get("Retry-After"),
+                                 served=params["Page"] > 1)
         raise BoardError("USAJOBS asked to slow down (HTTP 429)"
                          + (f"; it is not asked again before {until.strftime('%Y-%m-%d %H:%M UTC')}" if until else ""))
     if 300 <= status < 400:
@@ -155,7 +157,8 @@ def _page_count(result: dict) -> Optional[int]:
 
 
 async def _list(_shared_client: httpx.AsyncClient, search: Search, limit: int) -> list:
-    waiting = cooldown.waiting([KEY]).get(KEY)
+    waiting_key = cooldown.own_key(KEY, search)
+    waiting = cooldown.waiting([waiting_key]).get(waiting_key)
     if waiting:     # a run checks this before it starts; a Test comes straight here
         raise BoardError(f"USAJOBS was not asked: {cooldown.cooldown_text(waiting)}")
     key, email = _credentials()
@@ -167,7 +170,7 @@ async def _list(_shared_client: httpx.AsyncClient, search: Search, limit: int) -
             if page > 1:
                 await asyncio.sleep(PAGE_PAUSE_SECONDS)
             try:
-                result = await _page(client, dict(params, Page=page))
+                result = await _page(client, dict(params, Page=page), waiting_key)
             except BoardError as e:
                 if not rows:
                     raise
@@ -187,7 +190,7 @@ async def _list(_shared_client: httpx.AsyncClient, search: Search, limit: int) -
             if (len(rows) >= limit or len(ids) == before
                     or (page >= pages if pages else len(items) < size)):
                 break
-    cooldown.answered(KEY)
+    cooldown.answered(waiting_key)
     if unreadable:
         logger.warning("USAJOBS: %d results had no title or no announcement link and were left out", unreadable)
     return rows[:limit]

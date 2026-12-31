@@ -118,9 +118,19 @@ def _requisition(job) -> str | None:
     return re.sub(r"[^A-Z0-9]", "", number.upper()) or None
 
 
+def _second_listing(a, b) -> bool:
+    """One Workday link is the other's second listing: the same tenant and number plus "-1".
+    Beside the plain number this holds at any length; `_requisition`, which sees one number
+    alone, cuts the suffix only from a long one ("2024-12" is a whole number)."""
+    def workday(job):
+        return [k for k in _all_keys(job) if k.startswith("workday:")]
+    return any(re.fullmatch(re.escape(short) + r"-\d{1,2}", long)
+               for x in workday(a) for y in workday(b) for short, long in ((x, y), (y, x)))
+
+
 def distinct_requisitions(a, b) -> bool:
     """True when both jobs name their employer's requisition number and it is not the same one."""
-    if _all_keys(a) & _all_keys(b):
+    if _all_keys(a) & _all_keys(b) or _second_listing(a, b):
         return False
     ra, rb = _requisition(a), _requisition(b)
     return bool(ra and rb and ra != rb)

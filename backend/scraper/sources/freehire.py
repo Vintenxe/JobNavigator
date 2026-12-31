@@ -15,6 +15,7 @@ from backend.models.db import (
     find_company_by_name,
 )
 from backend.accounts.settings import get_setting
+from backend.scraper._shared import cooldown
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
 from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
@@ -101,6 +102,7 @@ async def _fetch_all(search: Search, wanted: int | None = None) -> list[dict]:
                 break
             params = dict(base, limit=PAGE_SIZE, offset=offset)
             resp = await client.get(API_URL, params=params)
+            cooldown.refused_by("freehire", resp, served=bool(out))
             resp.raise_for_status()
             payload = resp.json()
             batch = payload.get("data") or []
@@ -111,6 +113,7 @@ async def _fetch_all(search: Search, wanted: int | None = None) -> list[dict]:
             offset += PAGE_SIZE
             if offset >= total:
                 break
+    cooldown.answered("freehire")
     return out[:wanted]
 
 

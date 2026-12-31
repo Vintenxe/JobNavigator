@@ -35,7 +35,7 @@ class Seen:
     """One posting one query returned."""
     external_id: str
     source: str                           # as jobs.source ("jobspy_indeed")
-    query: Optional[str] = None           # the term's own text; None for a one-term search
+    query: Optional[str] = None           # the term's own text; None for a source without terms
     url: Optional[str] = None
     source_job_id: Optional[str] = None
     facts: dict = field(default_factory=dict)   # job_facts.apply_job_facts
@@ -156,7 +156,7 @@ def _note_chunk(db, by_ext: dict, sid, promoted: list) -> dict:
     now = datetime.now(timezone.utc)
     # Without the long texts: a company page reports every posting it lists on every run.
     jobs = (db.query(Job).options(load_only(
-                Job.account_id, Job.external_id, Job.status, Job.ignored_reason, Job.search_id,
+                Job.account_id, Job.external_id, Job.status, Job.ignored_reason, Job.search_id, Job.source,
                 Job.pay_min, Job.pay_max, Job.pay_currency, Job.pay_period, Job.employment_type,
                 Job.posted_at, Job.closes_at, Job.requisition_id, Job.loc_country, raiseload=False))
             .filter(Job.external_id.in_(list(by_ext))).all())
@@ -178,7 +178,10 @@ def _note_chunk(db, by_ext: dict, sid, promoted: list) -> dict:
             counts["sighted"] += 1
         filled = [apply_job_facts(job, s.facts) for s in rows if s.facts]
         counts["filled"] += int(any(filled))
-        if (job.status == "ignored" and job.ignored_reason == FILTER and job.search_id != sid
+        # Neither a company page nor a job whose search was deleted names a search; those two are
+        # told apart by the source.
+        other = job.search_id != sid or (sid is None and job.source != rows[0].source)
+        if (job.status == "ignored" and job.ignored_reason == FILTER and other
                 and any(s.kept for s in rows)):
             kept = [s for s in rows if s.kept]
             if _promote(db, job, sid, kept):

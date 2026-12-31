@@ -128,6 +128,8 @@ const directRate = (s) => {
   return r && r.total >= 5 ? ` · ${Math.round((100 * r.direct) / r.total)}% direct links` : ''
 }
 
+const isPaid = (s) => s.search_mode === 'apify'      // billed per run
+
 // More than one term or employment type: a run asks several questions and reports on each.
 const isGroup = (s) => s.search_mode === 'keyword' && ((s.search_terms || []).length > 1 || (s.job_types || []).length > 1)
 const groupTerms = (s) => s.search_terms || (s.search_term ? [{ term: s.search_term, enabled: true }] : [])
@@ -396,6 +398,8 @@ function ConfigForm({ d, set }) {
   const nTerms = d.terms.filter((t) => t.enabled).length
   const nBoards = d.sources.filter((x) => x !== 'direct').length
   const plan = useQueryPlan(m === 'keyword', Math.max(1, nTerms), d.job_types, d.sources)
+  const hadLimit = useRef(false)      // stays shown while it is being cleared
+  if (d.group_budget !== '') hadLimit.current = true
   const [keepOne, setKeepOne] = useState(false)
   const toggleType = (t) => {
     const next = JOB_TYPES.map(([k]) => k).filter((k) => (k === t ? !d.job_types.includes(k) : d.job_types.includes(k)))
@@ -433,9 +437,11 @@ function ConfigForm({ d, set }) {
       <Cell key="rw" label="Results per term · 1–500" mono type="number" min={BOUNDS.results_wanted[0]} max={BOUNDS.results_wanted[1]} value={d.results_wanted} onChange={(v) => set({ results_wanted: v })}
         sub="Asked from each board" />,
     )
-    if (nTerms > 1 || d.job_types.length > 1) {
+    // A limit that is set binds whatever the search asks, so it is never hidden.
+    if (nTerms > 1 || d.job_types.length > 1 || hadLimit.current) {
+      const unset = !plan ? '' : plan.queries > 1 ? `${plan.new_jobs_limit}` : 'no limit'
       fields.push(<Cell key="gb" label="New jobs per run · 1–5000" mono type="number" min={BOUNDS.group_budget[0]} max={BOUNDS.group_budget[1]} value={d.group_budget} onChange={(v) => set({ group_budget: v })}
-        placeholder={plan ? `${plan.new_jobs_limit}` : ''} sub={`The most this search may add. The rest wait for the next run.${plan ? ` Empty = ${plan.new_jobs_limit}.` : ''}`} />)
+        placeholder={unset} sub={`The most this search may add. The rest wait for the next run.${unset && ` Empty = ${unset}.`}`} />)
     }
   } else if (m === 'levels_fyi') {
     fields.push(
@@ -704,7 +710,9 @@ export default function Searches() {
       const row = (rows || []).find((s) => s.id === id)
       if (!row) return null
       if (stoppingRef.current[id]) {
-        pushToast({ kind: 'success', msg: `“${row.name}” stopped. ${row.search_mode === 'keyword' ? 'Jobs it had already fetched are kept' : 'Nothing from this run was saved'}` })
+        const kept = row.search_mode === 'keyword' ? 'Jobs it had already fetched are kept'
+          : isPaid(row) ? 'Nothing from this run was saved; the results Apify has already billed are lost' : 'Nothing from this run was saved'
+        pushToast({ kind: 'success', msg: `“${row.name}” stopped. ${kept}` })
         return null
       }
       return row.last_error ? `“${row.name}” finished with a problem: ${row.last_error}` : `“${row.name}” finished: ${row.last_new_jobs ?? 0} new jobs.`
@@ -936,7 +944,7 @@ export default function Searches() {
     else pushToast({ kind: 'success', msg: `${verb} ${rows.length === 1 ? `“${rows[0].name}”` : `${rows.length} searches`}` })
   }
   const askPickedActive = (active) => {
-    const paid = searches.filter((s) => active && picked?.has(s.id) && !s.active && s.search_mode === 'apify')
+    const paid = searches.filter((s) => active && picked?.has(s.id) && !s.active && isPaid(s))
     if (!paid.length) { setPickedActive(active); return }
     setConfirm({
       title: 'Resume paid searches too?', label: 'Resume',
@@ -1199,7 +1207,8 @@ export default function Searches() {
                     {/* ui: keep — running-state box: 0 9 like its twin above, so the spinner branch keeps the width it was measured at. */}
                     {spin ? (
                       <Pill size="xs" line="inherit" onClick={() => stopRun(s)} disabled={!!stopping[s.id]} ariaLabel={`Stop ${s.name}`}
-                        title={s.search_mode === 'keyword' ? 'Ask no more boards and keep the jobs already fetched' : 'Stop this run. Nothing from it is saved.'}
+                        title={s.search_mode === 'keyword' ? 'Ask no more boards and keep the jobs already fetched'
+                          : `Stop this run. Nothing from it is saved${isPaid(s) ? ', and the results Apify has already billed are lost' : ''}.`}
                         style={{ padding: '0 9px' }}>Stop</Pill>
                     ) : isTestable(s.search_mode) && (
                       <Pill size="xs" line="inherit" disabled={testBlocked || !!cfgErr} onClick={() => askTest(s)}
