@@ -9,10 +9,9 @@ import json
 import logging
 from urllib.parse import urlparse, parse_qs, urlencode
 
-import httpx
-
 from backend.scraper._shared.urls import host_matches
 from backend.scraper._shared.filters import _validate_job
+from backend.scraper._shared.url_safety import public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.amazon")
 
@@ -87,7 +86,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
     rejected = []
     offset = 0
 
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with public_client(timeout=30) as client:
         for _ in range(_MAX_PAGES):
             params["offset"] = [str(offset)]
             params["result_limit"] = [str(_PAGE)]

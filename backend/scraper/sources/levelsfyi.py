@@ -13,10 +13,11 @@ from backend.models.db import SessionLocal, Job, Search, get_existing_external_i
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
-from backend.scraper._shared.browser import _get_browser, _new_page, _close_page
+from backend.scraper._shared.browser import _get_browser, _new_page, _close_page, guarded_goto
 from backend.scraper._shared.filters import _apply_company_filters, include_hit
 from backend.scraper._shared import levels_jobs
 from backend.scraper._shared.link_kinds import EASY_APPLY
+from backend.scraper._shared.urls import host_matches
 
 logger = logging.getLogger("jobnavigator.playwright")
 
@@ -25,7 +26,7 @@ logger = logging.getLogger("jobnavigator.playwright")
 
 def _is_levelsfyi(url: str) -> bool:
     """Check if URL is a levels.fyi job search page."""
-    return "levels.fyi" in url.lower() and "/jobs" in url.lower()
+    return host_matches(url, "levels.fyi") and "/jobs" in urlsplit(url).path.lower()
 
 
 class LevelsFyiPageError(RuntimeError):
@@ -264,6 +265,8 @@ async def _levelsfyi_extract_detail(page, job_url: str) -> dict:
 
 async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pages: int = 50) -> list[dict] | tuple:
     """Scrape levels.fyi job listings via Playwright DOM extraction (paginate, then enrich detail pages); returns a list of job dicts, or (jobs, rejected) when debug=True."""
+    if not _is_levelsfyi(url):   # the Test reaches this without run()'s check
+        raise LevelsFyiPageError("This is not a levels.fyi jobs address (https://www.levels.fyi/jobs…)")
     own_browser = browser is None
     pw = None
     if own_browser:
@@ -275,7 +278,7 @@ async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pag
     page_num = 0
     try:
         page = await _new_page(browser)
-        response = await page.goto(_listing_url(url), wait_until="domcontentloaded", timeout=45000)
+        response = await guarded_goto(page, _listing_url(url), wait_until="domcontentloaded", timeout=45000)
         _check_listing(response.status if response else None, await page.title())
 
         # Wait for job cards to render (client-side decryption + React render)

@@ -8,11 +8,11 @@ import logging
 import re
 from urllib.parse import parse_qs, urlparse
 
-import httpx
 from bs4 import BeautifulSoup
 
 from backend.scraper._shared.bot_wall import is_bot_wall
 from backend.scraper._shared.browser import _USER_AGENT
+from backend.scraper._shared.url_safety import public_client
 from backend.scraper._shared.urls import host_matches as _host_matches
 
 logger = logging.getLogger("jobnavigator.scraper.ats.descriptions")
@@ -199,7 +199,7 @@ async def _fetch_description_ats(url: str, job: dict = None) -> str | None:
                 f"{api_origin}/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails"
                 f"?expand=all&onlyData=true&finder={finder}"
             )
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            async with public_client(timeout=15) as client:
                 resp = await client.get(api_url)
                 if resp.status_code == 200:
                     data = json.loads(resp.text)
@@ -275,7 +275,7 @@ async def _fetch_description_ats(url: str, job: dict = None) -> str | None:
     if eightfold_job_id:
         api_url = f"{parsed.scheme}://{parsed.hostname}/api/apply/v2/jobs/{eightfold_job_id}"
         try:
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            async with public_client(timeout=15) as client:
                 resp = await client.get(api_url, headers={"Accept": "application/json", "User-Agent": _USER_AGENT})
                 if resp.status_code == 200:
                     data = json.loads(resp.text)
@@ -296,7 +296,7 @@ async def _fetch_description_ats(url: str, job: dict = None) -> str | None:
             apple_job_id = m.group(1)
             api_url = f"https://jobs.apple.com/api/v1/jobDetails/{apple_job_id}"
             try:
-                async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+                async with public_client(timeout=15) as client:
                     resp = await client.get(api_url, headers={"Accept": "application/json", "User-Agent": _USER_AGENT})
                     if resp.status_code == 200:
                         data = json.loads(resp.text).get("res", {})
@@ -326,9 +326,9 @@ async def _fetch_description_ats(url: str, job: dict = None) -> str | None:
         return None
 
     # ── Uber Careers: uber.com/careers/list/{id} ──
-    if "uber.com/careers/" in url.lower():
+    if _host_matches(url, "uber.com") and parsed.path.lower().startswith("/careers/"):
         try:
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            async with public_client(timeout=15) as client:
                 resp = await client.get(url, headers={
                     "User-Agent": "Mozilla/5.0",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -351,7 +351,7 @@ async def _fetch_description_ats(url: str, job: dict = None) -> str | None:
     # ── Meta Careers: metacareers.com/v2/jobs/{id} ──
     if _host_matches(url, "metacareers.com") and ("/jobs/" in url or "/job_details/" in url):
         try:
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            async with public_client(timeout=15) as client:
                 resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
                 if resp.status_code == 200:
                     parts = []
@@ -384,7 +384,7 @@ async def _fetch_description_ats(url: str, job: dict = None) -> str | None:
             company_slug = path_parts[0]
             job_id = path_parts[1]
             try:
-                async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+                async with public_client(timeout=15) as client:
                     # Try 1: page HTML with __appData (works for companies with SSR)
                     resp = await client.get(url, headers={"Accept": "text/html", "User-Agent": _USER_AGENT})
                     if resp.status_code == 200:
@@ -425,12 +425,12 @@ async def _fetch_description_ats(url: str, job: dict = None) -> str | None:
             return None
 
     # ── Lever: jobs.lever.co/{company}/{id} ──
-    if "jobs.lever.co/" in url.lower():
+    if _host_matches(url, "jobs.lever.co"):
         path_parts = [p for p in parsed.path.strip("/").split("/") if p]
         if len(path_parts) >= 2:
             company_slug, posting_id = path_parts[0], path_parts[1]
             api_url = f"https://api.lever.co/v0/postings/{company_slug}/{posting_id}"
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            async with public_client(timeout=15) as client:
                 resp = await client.get(api_url)
                 if resp.status_code == 200:
                     data = json.loads(resp.text)
@@ -461,7 +461,7 @@ async def _fetch_description_ats(url: str, job: dict = None) -> str | None:
                     f"{company_slug}/postings/{id_segment}"
                 )
                 try:
-                    async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+                    async with public_client(timeout=15) as client:
                         resp = await client.get(api_url, headers={"Accept": "application/json"})
                         if resp.status_code == 200:
                             data = json.loads(resp.text)
@@ -523,7 +523,7 @@ async def _fetch_description_ats(url: str, job: dict = None) -> str | None:
         src_host = (parsed.hostname or "").lower()
         src_root = ".".join(src_host.split(".")[-2:]) if "." in src_host else src_host
 
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+        async with public_client(timeout=15) as client:
             for slug, source in slug_candidates:
                 if not _GH_SLUG_RE.match(slug):
                     logger.debug(f"Branded Greenhouse: rejecting unsafe slug {slug!r}")
@@ -597,7 +597,7 @@ async def _fetch_description_ats(url: str, job: dict = None) -> str | None:
                     company_slug = (parse_qs(landed.query).get("for") or [""])[0]
         if company_slug and job_id:
             api_url = f"https://boards-api.greenhouse.io/v1/boards/{company_slug}/jobs/{job_id}"
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            async with public_client(timeout=15) as client:
                 resp = await client.get(api_url)
                 if resp.status_code == 200:
                     data = json.loads(resp.text)

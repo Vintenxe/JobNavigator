@@ -4,11 +4,10 @@ import json
 import logging
 from urllib.parse import parse_qs, urlparse
 
-import httpx
-
 from backend.scraper._shared.filters import _validate_job
 from backend.scraper._shared.errors import raise_if_board_gone
 from backend.scraper._shared.urls import host_matches
+from backend.scraper._shared.url_safety import public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.smartrecruiters")
 
@@ -90,7 +89,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
     jobs: list[dict] = []
     rejected: list[dict] = []
 
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with public_client(timeout=30) as client:
         offset = 0
         for page_idx in range(_MAX_PAGES):
             page_url = f"{api_base}?limit={_PAGE_LIMIT}&offset={offset}{filter_suffix}"

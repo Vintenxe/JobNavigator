@@ -4,9 +4,8 @@ import json
 import logging
 from urllib.parse import parse_qs, unquote, urlparse
 
-import httpx
-
 from backend.scraper._shared.filters import _validate_job
+from backend.scraper._shared.url_safety import public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.oracle_hcm")
 
@@ -19,10 +18,10 @@ _ORACLE_HCM_HOSTS = {
 
 def is_oracle_hcm(url: str) -> bool:
     """Check if URL is an Oracle HCM CandidateExperience job board (direct URL, or a /sites/.../jobs path whose host maps to an Oracle HCM backend)."""
-    return (
-        "oraclecloud.com/hcmUI/CandidateExperience" in url
-        or ("/sites/" in url and "/jobs" in url and _oracle_hcm_host(url) is not None)
-    )
+    if _oracle_hcm_host(url) is None:
+        return False
+    path = urlparse(url).path
+    return path.startswith("/hcmUI/CandidateExperience") or ("/sites/" in path and "/jobs" in path)
 
 
 def _oracle_hcm_host(url: str) -> str | None:
@@ -38,8 +37,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
     """Fetch Oracle HCM job listings via REST API."""
     parsed = urlparse(url)
     ui_origin = f"{parsed.scheme}://{parsed.netloc}"
-    api_host = _oracle_hcm_host(url)
-    api_origin = f"https://{api_host}" if api_host else ui_origin
+    api_origin = f"https://{_oracle_hcm_host(url)}"
     params = parse_qs(parsed.query)
 
     # Extract site number from path: .../sites/CX_1001/jobs
@@ -96,7 +94,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
     offset = 0
     limit = 200
 
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+    async with public_client(timeout=30) as client:
         while True:
             finder_parts = [
                 f"siteNumber={site}",
@@ -129,6 +127,9 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
             resp = await client.get(api_url)
             if resp.status_code != 200:
                 logger.warning(f"Oracle HCM API returned {resp.status_code} for {api_origin}/.../{site}")
+                if debug:
+                    rejected.append({"title": "(none)", "url": url, "selector": "oracle_hcm_api",
+                                     "reason": f"HTTP {resp.status_code}"})
                 break
             try:
                 data = json.loads(resp.text)

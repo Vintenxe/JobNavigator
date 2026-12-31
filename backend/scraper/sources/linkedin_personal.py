@@ -102,12 +102,14 @@ async def _handle_rate_limit(page, context_msg: str = "") -> bool:
 async def _get_linkedin_browser():
     """Launch Playwright Chromium with stealth settings + cookie persistence."""
     from playwright.async_api import async_playwright
+    from backend.scraper._shared import egress
     from backend.scraper._shared.browser import _STEALTH_ARGS, _USER_AGENT
 
     pw = await async_playwright().start()
     browser = await pw.chromium.launch(
         headless=True,
         args=_STEALTH_ARGS,
+        **await egress.launch_options(),
     )
     context = await browser.new_context(
         user_agent=_USER_AGENT,

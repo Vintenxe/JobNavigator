@@ -99,6 +99,25 @@ def _workday_over_httpx(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_dns(monkeypatch):
+    """The address guard (url_safety) resolves names; tests must not. Every name is a public
+    address here, `localhost` excepted. A test that replaces `socket.getaddrinfo` itself, or
+    `url_safety._lookup`, decides on its own."""
+    import socket
+    from backend.scraper._shared import url_safety
+    real = socket.getaddrinfo
+
+    def _lookup(host):
+        if socket.getaddrinfo is not real:
+            return socket.getaddrinfo(host, None)
+        ip = "127.0.0.1" if host == "localhost" else "93.184.216.34"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    monkeypatch.setattr(url_safety, "_lookup", _lookup)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _mt_unscoped_by_default():
     """Tests that build their own throwaway engine (no accounts table, no owner) run
     unscoped, as before MT-2. The shared `test_db` fixture switches back to scoped and
