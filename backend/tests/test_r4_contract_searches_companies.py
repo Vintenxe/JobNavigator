@@ -4,8 +4,11 @@ Both routers share a shape: a Pydantic create model, a PATCH that silently drops
 keys outside an allow-list, a DELETE that orphans audit rows, and a 202 trigger
 that answers 409 while a run with the same scope key is live.
 """
+import uuid
+
 import pytest
 
+from backend.models.db import Search
 from backend.tests.r4_support import (  # noqa: F401
     client, _clear_running_state, _no_outbound, assert_clean, assert_no_leak,
     make_company, make_search, big_string, EMOJI, MISSING_UUID,
@@ -81,6 +84,39 @@ def test_create_search_rejects_an_unknown_search_mode(client):
     """R4-T1-18 / R30 P0-02: the mode list is backend/scraper/search_modes.py."""
     assert client.post("/api/searches",
                        json={"name": "M", "search_mode": "banana"}).status_code == 400
+
+
+TOO_LONG = [("name", "n" * 201), ("direct_url", "https://example.com/" + "a-" * 1000), ("search_term", "x" * 2001),
+            ("location", "x" * 201), ("title_exclude_keywords", ["ok", "x" * 2001]), ("company_filter", ["x" * 2001])]
+
+
+@pytest.mark.parametrize("field,value", TOO_LONG, ids=[f for f, _ in TOO_LONG])
+def test_the_text_of_a_search_has_an_end(client, test_db, field, value):
+    r = client.post("/api/searches", json={"name": "s", field: value})
+    assert r.status_code == 422 and r.json()["detail"].startswith(f"{field} is too long: at most ")
+    sid = client.post("/api/searches", json={"name": "s"}).json()["id"]
+    r = client.patch(f"/api/searches/{sid}", json={field: value, "min_fit_score": 7})
+    assert r.status_code == 422
+    test_db.expire_all()
+    row = test_db.query(Search).filter(Search.id == uuid.UUID(sid)).one()
+    assert getattr(row, field) != value and row.min_fit_score == 0
+    # A row saved before the limit still takes the other fields of its form.
+    setattr(row, field, value)
+    test_db.commit()
+    assert client.patch(f"/api/searches/{sid}", json={field: value, "min_fit_score": 7}).status_code == 200
+
+
+def test_a_search_address_of_an_ordinary_length_is_taken(client):
+    url = "https://www.levels.fyi/jobs?" + "&".join(f"companySlug={n}" for n in range(100))
+    r = client.post("/api/searches", json={"name": "s", "search_mode": "levels_fyi", "direct_url": url})
+    assert r.status_code == 200 and r.json()["direct_url"] == url
+
+
+def test_a_company_address_has_an_end(client):
+    url = "https://dana:hunter2@example.com/" + "a-" * 2000
+    r = client.post("/api/companies", json={"name": "Acme", "scrape_urls": [url]})
+    assert r.status_code == 422 and r.json()["detail"] == "invalid_scrape_url"
+    assert "too long" in r.json()["message"] and "hunter2" not in r.text and len(r.text) < 500
 
 
 def test_patch_search_missing_id_is_404(client):

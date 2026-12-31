@@ -469,4 +469,5 @@ def check_search_url_syntax(url: str) -> None:
 
 def without_credentials(url: str) -> str:
     """`url` without a `user:pass@`, for a message or a log line."""
-    return re.sub(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/@?#]*@", r"\1", url or "")
+    # no open-ended run in front of "://": on a long hyphenated text it is scanned again and again
+    return re.sub(r"(://)[^\s/@?#]*@", r"\1", url or "")

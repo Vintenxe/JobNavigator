@@ -9,26 +9,31 @@ from typing import Optional
 
 HIDDEN = "***"
 
+# None of these patterns may cost more than a fixed number of steps per character: error texts and
+# addresses have no length limit here, and one regex holds up the whole server while it runs. So no
+# pattern starts with an open-ended run (it would be scanned again from every hyphen in it), and
+# the lookaheads look a fixed distance ahead.
+
 # `scheme://user:password@` before a host.
-_LOGIN = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/@?#]*@")
+_LOGIN = re.compile(r"(://)[^\s/@?#]*@")
 
 # A credential by its shape, wherever it stands. The lookaheads keep ordinary words
 # ("Bearer authentication", "sk-learn") as they are: a key has a digit or a * in it.
 _SHAPES = re.compile(
-    r"\b(?:sk|rk|pk)[-_](?=[\w\-*]*[\d*])[\w\-*]{8,}"          # OpenAI, Anthropic, OpenRouter, Stripe
+    r"\b(?:sk|rk|pk)[-_](?=[\w\-*]{0,200}[\d*])[\w\-*]{8,}"    # OpenAI, Anthropic, OpenRouter, Stripe
     r"|\bAIza[\w\-]{20,}|\bya29\.[\w\-.]{10,}|\b1//[\w\-]{20,}"  # Google
     r"|\bgh[pousr]_\w{20,}|\bgithub_pat_\w{20,}"
     r"|\bapify_api_\w{8,}|\bxox[abprs]-[\w\-]{8,}|\bAKIA[0-9A-Z]{16}\b"
-    r"|\beyJ[\w\-]{8,}\.[\w\-]+(?:\.[\w\-]*)?"                    # JWT
+    r"|\beyJ[\w\-]{8,1000}\.[\w\-]+(?:\.[\w\-]*)?"                # JWT
     r"|(?<![\d:])\d{8,10}:[\w\-]{30,}")                           # Telegram bot token
 _BEARER = re.compile(r"(?i)\b(bearer\s+)(?=\S*\d|\S{24,})[\w\-.~+/=*]{8,}")
 _BASIC = re.compile(r"(?i)\b(authorization[\"']?\s*[:=]\s*[\"']?(?:basic|token|apikey)\s+)[^\s\"',;]+")
 
-_NAME = (r"[\w\-]*(?:api[_\-]?key|apikey|access[_\-]?key|(?:access|refresh|auth|id|oauth|session)[_\-]?token"
+_NAME = (r"(?:api[_\-]?key|apikey|access[_\-]?key|(?:access|refresh|auth|id|oauth|session)[_\-]?token"
          r"|client[_\-]?secret|secret|password|passwd|session[_\-]?id|jsessionid|li_at|cookie)")
 # name=value, with any value; name: value only when the value looks like one ("password: required").
-_ASSIGNED = re.compile(rf"(?i)\b({_NAME}[\"']?\s*=\s*[\"']?)[^\s\"'&,;<>)\]}}]+")
-_LABELLED = re.compile(rf"(?i)\b({_NAME}[\"']?\s*:\s*[\"']?)(?=[^\s\"']*\d|[^\s\"']{{24,}})[^\s\"'&,;<>)\]}}]{{6,}}")
+_ASSIGNED = re.compile(rf"(?i)({_NAME}[\"']?\s*=\s*[\"']?)[^\s\"'&,;<>)\]}}]+")
+_LABELLED = re.compile(rf"(?i)({_NAME}[\"']?\s*:\s*[\"']?)(?=[^\s\"']{{0,23}}\d|[^\s\"']{{24}})[^\s\"'&,;<>)\]}}]{{6,}}")
 # Short names that mean a credential only in the query of an address.
 _QUERY = re.compile(r"(?i)([?&](?:key|token|sig|signature|auth|pwd|pass|code)=)[^\s\"'&<>#]+")
 
