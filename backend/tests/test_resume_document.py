@@ -195,3 +195,10 @@ def test_missing_ids_are_given_and_wrong_ones_are_not_hidden():
     assert len({i["id"] for i in out["custom_sections"][0]["items"]}) == 2
     assert rd.with_ids(document()) == document()
     assert rd.validate_layout(rd.with_ids({"custom_sections": [{"id": "bad"}]}))
+
+
+@pytest.mark.parametrize("value", [3.5, True, 7])
+@pytest.mark.parametrize("key", ["experience", "skills", "education", "projects", "publications"])
+def test_a_number_in_place_of_a_section_is_left_out(key, value):
+    from backend.resume_document import flatten
+    assert flatten({"summary": "Kept", key: value}) == "## Summary\nKept"

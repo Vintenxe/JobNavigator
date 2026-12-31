@@ -272,6 +272,8 @@ def flatten(json_data, contact: bool = True) -> str:
     for section in iter_sections(json_data):
         if not section["content"]:
             continue
+        if section["id"] != "summary" and isinstance(section["content"], (int, float)):
+            continue      # only a hand-made document has this; it must not stop a scoring pass
         lines = _FLATTENERS.get(section["id"], _flat_custom)(section["content"])
         if section["kind"] == "custom" and not lines:
             continue
