@@ -614,7 +614,7 @@ function Drawer({ state, setState, onClose, resumes, personaPopulated, onSave, o
   const lca = company.h1b_lca_count
   const lcaLine = lca ? `${lca} H-1B filings on record${company.h1b_approval_rate ? ` · ${company.h1b_approval_rate}% approved` : ''}. Each job's H-1B verdict is based on these.` : 'No H-1B filings on record, so jobs show H-1B Unknown. Leave blank to detect the company from its name.'
   const selNames = selectedNames(resumes, draft.selected_resume_ids)
-  const resumeHelp = selNames.length ? `New jobs are scored against ${selNames.join(', ')}.` : 'Nothing selected, so new jobs use the résumés of the search that found them, or else your default résumé from Settings.'
+  const resumeHelp = selNames.length ? `New jobs are scored against ${selNames.join(', ')}${company.resumes_chosen === false ? ', filled in for you: a search with résumés of its own uses those instead' : ''}.` : 'Nothing selected, so new jobs use the résumés of the search that found them, or else your default résumé from Settings.'
   const bannerText = warnTextOf(company, downReason)
   const bannerMuted = !!bannerText && warnMuted(company)
   const tuningNote = (bannerText && !bannerMuted) ? 'needs attention' : (draft.scrape_interval_minutes || draft.wait_for_selector || (draft.max_pages && draft.max_pages !== 5) || draft.h1b_slug) ? 'customised' : 'using defaults'

@@ -161,9 +161,9 @@ def finders_of(db, jobs) -> dict:
 
 def _texts_for_job(db, company, finders, default=None, seen: dict | None = None) -> dict:
     """The résumés a job is scored against when nobody names them: the company's selection, else
-    that of the search that found it, else `default` (worked out when None). A company that holds
-    just the default résumé made no choice: the app fills that in itself (accounts/settings.py
-    default_resume_ids), so there the search's selection goes first. Of several searches
+    that of the search that found it, else `default` (worked out when None). A selection
+    the app filled in for the company (`resumes_chosen` False; on an older row, exactly the default
+    résumé) is nobody's choice, so there the search's goes first. Of several searches
     the one that scores deepest decides; among equals the first with a selection. `seen` keeps the
     selections already read, for a caller with many jobs."""
     seen = {} if seen is None else seen
@@ -171,7 +171,8 @@ def _texts_for_job(db, company, finders, default=None, seen: dict | None = None)
     own = [company] if company is not None else []
     if own and any(s.selected_resume_ids for s in deepest):
         from backend.accounts.settings import default_resume_ids
-        if list(company.selected_resume_ids or []) == default_resume_ids(db):
+        if company.resumes_chosen is False or (
+                company.resumes_chosen is None and list(company.selected_resume_ids or []) == default_resume_ids(db)):
             own = []
     for owner in own + deepest:
         selected = tuple(getattr(owner, "selected_resume_ids", None) or ())

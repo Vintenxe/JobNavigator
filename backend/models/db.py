@@ -245,6 +245,9 @@ class Company(AccountScoped, Base):
     scrape_urls = Column(JSON, default=[])              # list of career/search URLs
     tier = Column(Integer, nullable=True)
     selected_resume_ids = Column(JSON, default=[])      # list of base Resume UUIDs (or empty = all)
+    # Who made that selection: True the user, False the app (it fills in the default résumé for a
+    # company it creates itself), NULL not known. The app's own yields to a search's résumés.
+    resumes_chosen = Column(Boolean, nullable=True)
     playwright_enabled = Column(Boolean, default=True)
     scrape_interval_minutes = Column(Integer, nullable=True)  # NULL = use global default
     title_include_expr = Column(String, nullable=True)  # e.g. (Product OR Project) AND Manager

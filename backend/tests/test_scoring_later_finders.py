@@ -48,6 +48,26 @@ def test_a_company_that_only_holds_the_default_leaves_the_choice_to_the_search(t
     test_db.commit()
     assert list(cv_scorer._texts_for_job(test_db, company, [search])) == ["Contract"]
     assert list(cv_scorer._texts_for_job(test_db, company, [])) == ["General"]
-    company.selected_resume_ids = [str(special.id)]                            # as the user chose it
+    set_setting(test_db, "default_resume_id", str(special.id))                 # a newer default
+    company.resumes_chosen = False
     test_db.commit()
-    assert list(cv_scorer._texts_for_job(test_db, company, [search])) == ["Special"]
+    assert list(cv_scorer._texts_for_job(test_db, company, [search])) == ["Contract"]
+    company.resumes_chosen = None
+    company.selected_resume_ids = [str(general.id)]                            # as the user chose it
+    test_db.commit()
+    assert list(cv_scorer._texts_for_job(test_db, company, [search])) == ["General"]
+
+
+def test_the_user_may_choose_the_default_for_a_company(api_client, test_db):
+    a, b = (Resume(name=n, is_base=True, json_data={"summary": n}) for n in "AB")
+    test_db.add_all([a, b])
+    test_db.flush()
+    set_setting(test_db, "default_resume_id", str(a.id))
+    company, search = Company(name="Q"), Search(name="S", selected_resume_ids=[str(b.id)])
+    test_db.add_all([company, search])
+    test_db.commit()
+    cid, ids = str(company.id), [str(a.id)]
+    assert api_client.patch(f"/api/companies/{cid}", json={"notes": "x", "selected_resume_ids": []}).json()["resumes_chosen"] is None
+    assert api_client.patch(f"/api/companies/{cid}", json={"selected_resume_ids": ids}).json()["resumes_chosen"] is True
+    test_db.refresh(company)
+    assert list(cv_scorer._texts_for_job(test_db, company, [search])) == ["A"]

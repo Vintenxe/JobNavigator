@@ -693,6 +693,7 @@ ACCOUNT_INDEX_STATEMENTS = [
 # nullable with no server default, so the previous release still inserts into these tables
 # after a rollback. Run before any ORM read, and checked by verify_schema().
 REQUIRED_COLUMN_STATEMENTS = [f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c}" for t, c in (
+    ("companies", "resumes_chosen BOOLEAN"),
     ("searches", "search_terms JSONB"), ("searches", "job_types JSONB"),
     ("searches", "group_budget INTEGER"), ("searches", "category VARCHAR(60)"),
     ("searches", "priority INTEGER"), ("searches", "source_options JSONB"),
@@ -1968,6 +1969,7 @@ def seed_mock_resume(db):
 
     for company in db.query(Company).all():
         company.selected_resume_ids = [str(resume.id)]
+        company.resumes_chosen = False
     db.commit()
 
     logger.info("Seeded mock resume 'Sample PM'")

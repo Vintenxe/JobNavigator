@@ -166,6 +166,14 @@ def _forms(name: str) -> tuple:
     return forms, False
 
 
+def _named_as_certified(text: str, form: list) -> bool:
+    """Whether a word such as "certified" stands right beside the name: "Cybersecurity Analyst with
+    Security+ certification" speaks of another one."""
+    name = r"\s+".join(map(re.escape, form))
+    return re.search(rf"\b(?:certified|comptia|isaca|isc2|\(isc\)2)\s+{name}\b|\b{name}\s*(?:\([^()]*\)\s*)?(?:certifi\w+|certs?\b|exam\b)",
+                     str(text), re.I) is not None
+
+
 def _names(text: str, forms: list, alone: bool, context: str = "") -> bool:
     """Whether the text names the certification: all words of one form, next to each other. A name
     that is also a job title or a skill ("Scrum Master", "AWS") counts only beside a word such as
@@ -173,8 +181,7 @@ def _names(text: str, forms: list, alone: bool, context: str = "") -> bool:
     if not alone and not _CONTEXT.search(f"{context} {text}"):
         return False
     words = _tokens(text)
-    if any(" ".join(f) in _ALSO_TITLES for f in forms) and not _CONTEXT.search(f"{context} {text}"):
-        forms = [f for f in forms if " ".join(f) not in _ALSO_TITLES]
+    forms = [f for f in forms if " ".join(f) not in _ALSO_TITLES or _CONTEXT.search(context) or _named_as_certified(text, f)]
     return any(words[i:i + len(f)] == f for f in forms for i in range(len(words) - len(f) + 1))
 
 

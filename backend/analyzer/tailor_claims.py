@@ -398,12 +398,14 @@ class JobTitle:
         marks = []
         for m in _LEVEL_MARK_RE.finditer(title):
             before = re.findall(r"\w+", title[:m.start()])
-            if m.group() == "I":       # elsewhere it is the writer: "I have used Kafka"
+            if m.group() == "I":       # only after the title: elsewhere it is the writer
                 marks += [rf"(?<=\b{before[-1]} )I\b"] if before else []
             else:
                 marks.append(rf"\b{re.escape(m.group())}\b".replace("\\ ", "[ -]?").replace("\\-", "[ -]?"))
         marks += [rf"(?<=\b{word} ){number}\b(?![%.]\d)" for word, number in _NUMBERED_RE.findall(title)]
         self._marks = re.compile("|".join(sorted(marks, key=len, reverse=True))) if marks else None
+        others = [m for m in marks if not m.endswith(r" )I\b")]
+        self._letter_marks = re.compile("|".join(sorted(others, key=len, reverse=True))) if others else None
         found = {_low(t) for t in _TOKEN_RE.findall(title)} - {""}
         barred = {w for m in _LICENSED_RE.finditer(title) for w in map(_low, _TOKEN_RE.findall(m.group()))}
         barred |= found & {"bilingual", "multilingual", "trilingual"}      # a skill, not a kind of work
@@ -429,8 +431,10 @@ class JobTitle:
     def _ranks(title: str) -> set:
         return {m.group(m.lastindex).lower() for m in _RANK_RE.finditer(title)}
 
-    def without_marks(self, text: str) -> str:
-        return self._marks.sub("", text) if self._marks else text
+    def without_marks(self, text: str, letter: bool = False) -> str:
+        """`letter`: a bare "I" stays, for there it is the writer: "As a Software Engineer I have ..."."""
+        marks = self._letter_marks if letter else self._marks
+        return marks.sub("", text) if marks else text
 
     def allows(self, text: str, start: int, end: int, claim: bool = False) -> bool:
         """Whether the words at `start` are only the kind of work the title names. A field, such as AI,

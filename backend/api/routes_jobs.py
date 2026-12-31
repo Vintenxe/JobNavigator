@@ -1481,7 +1481,7 @@ async def update_job(job_id: str, updates: dict, background_tasks: BackgroundTas
             if not existing_co:
                 new_co = Company(
                     name=job.company.strip(), tier=None, active=False, playwright_enabled=False,
-                    selected_resume_ids=default_resume_ids(db),
+                    selected_resume_ids=default_resume_ids(db), resumes_chosen=False,
                 )
                 db.add(new_co)
                 db.commit()

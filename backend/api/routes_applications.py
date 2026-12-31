@@ -395,7 +395,7 @@ def create_application(
         if not existing_co:
             new_co = Company(
                 name=company_name, tier=None, active=False, playwright_enabled=False,
-                selected_resume_ids=default_resume_ids(db),
+                selected_resume_ids=default_resume_ids(db), resumes_chosen=False,
             )
             db.add(new_co)
             db.flush()

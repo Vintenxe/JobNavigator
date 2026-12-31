@@ -187,6 +187,11 @@ def test_blockers_stay_as_they_are_where_no_evidence_was_asked_for():
     ("CISM", "5+ years as an Information Security Manager", "Head of Security, Acme", "met"),
     ("CySA+", "CySA+ certification required", "Cybersecurity Analyst, Acme, 2019-2024", "not_met"),
     ("CISM", "CISM certification required", "Information Security Manager, Acme, 2017-2024", "not_met"),
+    ("CySA+", "3+ years as a Cybersecurity Analyst with Security+ certification", "SOC Analyst, Acme", "met"),
+    ("CISM", "5+ years as an Information Security Manager, CISSP certification preferred", "Head of Security", "met"),
+    ("CySA+", "CySA+ required", "Cybersecurity analyst with CompTIA Security+ certification.", "not_met"),
+    ("CISM", "CISM certification required", "Information security manager, ISO 27001 certified programmes.", "not_met"),
+    ("CySA+", "CySA+ required", "CompTIA Cybersecurity Analyst (CySA+) certification, 2023", "met"),
     ("CKA", "Certified Kubernetes Administrator", "Kubernetes Administrator, Acme", "not_met"),
     ("CEH", "CEH required", "Certified Ethical Hacker, 2022", "met")])
 def test_a_job_title_is_not_the_certification_of_the_same_words(name, asked, line, status):

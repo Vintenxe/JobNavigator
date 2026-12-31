@@ -307,6 +307,7 @@ def create_company(data: CompanyCreate, background_tasks: BackgroundTasks, db: S
         tier=data.tier,
         scrape_urls=scrape_urls,
         selected_resume_ids=resume_ids,
+        resumes_chosen=True if resume_ids else None,
         scrape_interval_minutes=data.scrape_interval_minutes,
         title_include_expr=data.title_include_expr,
         title_exclude_keywords=data.title_exclude_keywords,
@@ -422,6 +423,9 @@ def update_company(company_id: str, updates: dict, background_tasks: BackgroundT
                 updates["scrape_urls"], stored=company.scrape_urls)}
         except _CompanyInputError as e:
             return e.response()
+    if "selected_resume_ids" in updates and (updates["selected_resume_ids"] or []) != (company.selected_resume_ids or []):
+        # Only a change: the form sends the whole company back on every save.
+        company.resumes_chosen = True
     for key, value in updates.items():
         if key in allowed:
             setattr(company, key, value)
@@ -490,7 +494,7 @@ def auto_create_from_jobs(background_tasks: BackgroundTasks, db: Session = Depen
         name = name.strip()
         company = Company(
             name=name, tier=None, active=False, playwright_enabled=False,
-            selected_resume_ids=default_resume_ids,
+            selected_resume_ids=default_resume_ids, resumes_chosen=False,
         )
         db.add(company)
         db.flush()
@@ -784,6 +788,7 @@ def _company_to_dict(c: Company, application_count: int = 0, h1b=None,
         "scrape_urls": urls,
         "tier": c.tier,
         "selected_resume_ids": c.selected_resume_ids or [],
+        "resumes_chosen": c.resumes_chosen,
         "playwright_enabled": c.playwright_enabled,
         "scrape_interval_minutes": c.scrape_interval_minutes,
         "title_include_expr": c.title_include_expr,

@@ -215,6 +215,15 @@ def test_a_title_that_ends_in_the_level_i_hides_no_claim(name, line):
     assert _claims([line], document, f"{title} I", company, posting)
 
 
+@pytest.mark.parametrize("line,said", [
+    ("As a Software Engineer I have used Kafka in production for five years.", "Kafka"),
+    ("As a Software Engineer I have worked for Fabrikam.", "Fabrikam"),
+    ("As a Software Engineer I led Kafka migrations.", "Kafka")])
+def test_the_writer_after_the_title_is_not_a_level(line, said):
+    document, _title, company, posting = _JOBS["backend"]
+    assert said in {c["text"] for c in _claims([line], document, "Software Engineer I", company, posting)}
+
+
 def test_a_long_claim_ends_with_a_whole_word():
     line = ("I negotiated contracts, redesigned forecasting, " + "choreographed weddings, " * 11 + "refurbished bicycles and translated novels.")
     assert len(line) > 300

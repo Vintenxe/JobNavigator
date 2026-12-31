@@ -648,7 +648,7 @@ function ConfigForm({ d, set, resumes, personaPopulated }) {
             <Label>Score new jobs against</Label>
             <ResumeChips resumes={resumes} personaPopulated={personaPopulated} selected={d.selected_resume_ids}
               toggle={(id) => set({ selected_resume_ids: toggled(d.selected_resume_ids, id) })} />
-            <Helper size="xs">{picks.length ? `Jobs of this search are scored against ${picks.join(', ')}.` : 'Nothing selected, so new jobs use your default résumé from Settings.'} A company with résumés of its own keeps those.</Helper>
+            <Helper size="xs">{picks.length ? `Jobs of this search are scored against ${picks.join(', ')}.` : 'Nothing selected, so new jobs use your default résumé from Settings.'} A company you chose résumés for keeps those.</Helper>
           </div>
         )}
         <Cell label="Category" value={d.category} maxLength={60} onChange={(v) => set({ category: v })} placeholder="e.g. Contract work"

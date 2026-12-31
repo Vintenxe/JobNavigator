@@ -161,7 +161,7 @@ class _Letter:
 
     def sentence(self, sentence: str):
         """(the words of the letter, the reason) for each claim in it."""
-        text = self.check.title.without_marks(claims.written_out(sentence).replace("’", "'"))
+        text = self.check.title.without_marks(claims.written_out(sentence).replace("’", "'"), letter=True)
         text = _blank(_THE_ROLE_RE, text, lambda m: not self._of_the_posting(m.group(1)), group=1)
         if self.title:
             text = _blank(re.compile(re.escape(self.title), re.IGNORECASE), text, lambda m: _IDENTITY_RE.search(text[:m.start()]) is not None)
