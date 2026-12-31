@@ -6,13 +6,14 @@ import { useSettled, NBSP } from '../hooks'
 import { Band, Button, Card, ChoiceCard, ChoiceModal, ChoiceRow, Heading, HeaderRow, Helper, Input, Label, PageTitle, Pill, SectionHead, Select } from '../ui'
 import { ago } from '../time'
 import '../theme.css'
-import {
-  EMPTY, SECTION_ORDER, sectionCounts, makeMutators,
-  SectionShell, SectionEditor, BulletText, DashedAdd, RemoveX, kb,
-} from './ResumeSections'
+import ConfirmDialog from '../ConfirmDialog'
+import { EMPTY, makeMutators, BulletText, DashedAdd, RemoveX, kb } from './ResumeSections'
+import SectionList from './SectionList'
+import ScoringProfile, { scoringCount, scoringErrors, scoringPayload } from './ScoringProfile'
 
-// The Persona is the singleton applicant record, in two independent halves:
+// The Persona is the singleton applicant record, in three independent parts:
 // left · resume_content (same shape as a Resume's json_data, edited with ResumeSections.jsx; feeds tailoring, cover letters, scoring).
+// right, first · scoring_profile (ScoringProfile.jsx): what scoring may know besides the résumé.
 // right · autofill nodes (contact/demographics/work_auth/preferences/compensation, read by the extension) plus the Q&A bank.
 //
 // Every node write spreads the existing node: `preferences` carries keys no control shows
@@ -139,9 +140,10 @@ function AutofillField({ node, fkey, label, kind, opts, nodes, write }) {
   )
 }
 
-function ColumnHead({ title, help }) {
+// `inset` is for a head inside the scrolling column, which brings the side padding itself.
+function ColumnHead({ title, help, inset }) {
   return (
-    <div style={{ flex: '0 0 auto', display: 'flex', alignItems: 'baseline', gap: 9, padding: '16px 26px 10px', lineHeight: '26px' }}>
+    <div style={{ flex: '0 0 auto', display: 'flex', alignItems: 'baseline', gap: 9, padding: inset ? '16px 0 0' : '16px 26px 10px', lineHeight: '26px' }}>
       <Heading strong size={18}>{title}</Heading>
       <Helper title={help} style={{ cursor: 'help', borderBottom: '1px dotted var(--line-strong)' }}>what is this?</Helper>
     </div>
@@ -160,6 +162,9 @@ export default function Persona() {
     try { const s = JSON.parse(localStorage.getItem('jobnavigator_v2_persona_groups')); if (Array.isArray(s)) return new Set(s) } catch { /* ignore */ }
     return new Set(['contact', 'qa'])
   })
+  const [confirm, setConfirm] = useState(null)
+  const [scoringErr, setScoringErr] = useState({})     // field → the server's message
+  const [scoringOff, setScoringOff] = useState(false)  // the account's scoring ignores the profile
   const timers = useRef({})
   const flashTimer = useRef(null)
   const { toasts, push: pushToast, dismiss: dismissToast } = useToasts()
@@ -176,7 +181,11 @@ export default function Persona() {
       // writeHeaders carries X-Expected-Account (QA F7 / R6-01): if the cookie already
       // names another account, the server refuses this instead of writing it there.
       const headers = writeHeaders()
-      try { fetch('/api/persona', { method: 'PATCH', headers, credentials: 'include', keepalive: true, body: JSON.stringify({ [key]: e.value }) }) }
+      try {
+        fetch('/api/persona', { method: 'PATCH', headers, credentials: 'include', keepalive: true, body: JSON.stringify({ [key]: e.value }) })
+          // a browser refuses more than 64 KB this way; leaving the screen, the plain request still arrives
+          .catch(() => api.patch('/persona', { [key]: e.value }).catch(() => { /* silent: see below */ }))
+      }
       // silent: last-chance flush on unmount/beforeunload — nowhere to show a toast.
       catch { api.patch('/persona', { [key]: e.value }).catch(() => { /* silent: see above — nowhere left to report to */ }) }
     })
@@ -214,18 +223,20 @@ export default function Persona() {
 
   // One debounce timer per node so an autofill edit never cancels a résumé edit.
   // `payload` lets the local node hold rows the server should not, e.g. a blank Q&A pair.
-  const saveNode = useCallback((key, value, payload) => {
+  // `onResult(error | null)` lets a node show its own failure; it returns true when it did.
+  const saveNode = useCallback((key, value, payload, onResult) => {
     const body = payload === undefined ? value : payload
     setP((prev) => (prev ? { ...prev, [key]: value } : prev))
     clearTimeout(timers.current[key]?.timer)
     const timer = setTimeout(async () => {
       delete timers.current[key]
-      try { await api.patch('/persona', { [key]: body }); flash() }
+      try { await api.patch('/persona', { [key]: body }); onResult?.(null); flash() }
       catch (e) {
+        if (onResult?.(e)) return
         console.error(`persona ${key}`, e)
         pushToast({ kind: 'error', msg: 'Could not save your changes' + (typeof e?.response?.data?.detail === 'string' ? ' — ' + e.response.data.detail : '') })
       }
-    }, 500)
+    }, onResult ? 900 : 500)   // a checked field waits longer: a half-typed date is not a mistake yet
     timers.current[key] = { timer, value: body }
   }, [flash, pushToast])
 
@@ -237,6 +248,20 @@ export default function Persona() {
     else next[fkey] = value
     saveNode(node, next)
   }, [p, saveNode])
+
+  const saveScoring = (next, field) => {
+    // the message goes as soon as its field is edited; the server has the last word on the rest
+    setScoringErr((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => k !== field && !k.startsWith(`${field}[`))))
+    saveNode('scoring_profile', next, scoringPayload(next), (e) => {
+      const errors = e?.response?.status === 422 ? scoringErrors(e.response.data?.detail, next) : {}
+      setScoringErr(errors)
+      return Object.keys(errors).length > 0
+    })
+  }
+  useEffect(() => {
+    api.get('/settings').then(({ data }) => setScoringOff(String(data?.scoring_candidate_context ?? 'true').trim().toLowerCase() === 'false'))
+      .catch(() => { /* silent: only decides whether a hint is shown */ })
+  }, [])
 
   const resume = p?.resume_content && Object.keys(p.resume_content).length ? p.resume_content : EMPTY
   const { mutate, setField } = makeMutators(resume, (next) => saveNode('resume_content', next))
@@ -346,7 +371,7 @@ export default function Persona() {
     </div>
   )
 
-  const counts = sectionCounts(resume)
+  const scoring = scoringCount(p.scoring_profile)
 
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
@@ -358,22 +383,31 @@ export default function Persona() {
           <ColumnHead title="Résumé content"
             help="Your full work history, summary, skills and achievements. Used for tailored résumés, cover letters and job scoring." />
           <div className="v2-scroll" style={{ flex: 1, overflow: 'auto', padding: '0 26px 24px', display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0 }}>
-            {SECTION_ORDER.map((name) => (
-              <SectionShell key={name} name={name} count={counts[name]} open={sections.has(name)} onToggle={() => toggleSection(name)}>
-                <SectionEditor name={name} data={resume} setField={setField} mutate={mutate}
-                  onError={(msg) => pushToast({ kind: 'error', msg })}
-                  onRemoved={(msg, undo) => pushToast({ kind: 'undo', msg, action: 'Undo', onAction: undo })}
-                  pageHint={false} emptyNote="Tailored résumés use whatever you add here." />
-              </SectionShell>
-            ))}
+            <SectionList data={resume} mutate={mutate} setField={setField} open={sections} onToggle={toggleSection}
+              hiddenNote="Hidden sections are left out of tailored résumés, cover letters, autofill and scoring."
+              onError={(msg) => pushToast({ kind: 'error', msg })}
+              onRemoved={(msg, undo) => pushToast({ kind: 'undo', msg, action: 'Undo', onAction: undo })}
+              askConfirm={setConfirm} pageHint={false} emptyNote="Tailored résumés use whatever you add here." />
           </div>
         </div>
 
-        {/* right — the autofill nodes + the Q&A bank */}
+        {/* right — the scoring profile, then the autofill nodes + the Q&A bank */}
         <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-          <ColumnHead title="Autofill content"
-            help="Details used to fill application forms: contact, work authorization, EEO answers, salary and reusable screener answers. Not used for résumés or scoring." />
           <div className="v2-scroll" style={{ flex: 1, overflow: 'auto', padding: '0 26px 24px', display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0 }}>
+            <ColumnHead inset title="Scoring profile"
+              help="What job scoring may know about you besides your résumé: clearance, certifications, the work and pay you want. Not used for résumés, letters or autofill." />
+            <Card style={{ padding: 0, display: 'flex', flexDirection: 'column' }}>
+              <SectionHead card open={groups.has('scoring')} onToggle={() => toggleGroup('scoring')} hover="v2-clhead" style={{ padding: '11px 14px' }}>
+                <span style={{ flex: '0 0 auto', fontSize: 13, fontWeight: 600 }}>For job scoring</span>
+                <span style={{ flex: 1, minWidth: 0 }} />
+                {Object.keys(scoringErr).length > 0 && <Helper size="xs" style={{ flex: '0 0 auto', color: 'var(--bad)' }}>not saved</Helper>}
+                <Helper size="xs" style={{ flex: '0 0 auto' }}>{scoring.set} of {scoring.of} set</Helper>
+              </SectionHead>
+              {groups.has('scoring') && <ScoringProfile profile={p.scoring_profile} errors={scoringErr} off={scoringOff} onChange={saveScoring}
+                onRemoved={(msg, undo) => pushToast({ kind: 'undo', msg, action: 'Undo', onAction: undo })} />}
+            </Card>
+            <ColumnHead inset title="Autofill content"
+              help="Details used to fill application forms: contact, work authorization, EEO answers, salary and reusable screener answers. Not used for résumés. Scoring reads only work authorization, relocation, remote work, notice period and start date." />
             {GROUPS.map(([id, title, fields]) => {
               const open = groups.has(id)
               const counted = fields.filter((f) => !f[4]?.uncounted)
@@ -434,6 +468,7 @@ export default function Persona() {
         </div>
       </div>
 
+      {confirm && <ConfirmDialog {...confirm} onCancel={() => setConfirm(null)} />}
       {importOpen && <ImportModal busy={importing} onClose={() => setImportOpen(false)} onRun={runImport} pushToast={pushToast} />}
 
       <ToastStack toasts={toasts} onClose={dismissToast} />
