@@ -56,6 +56,10 @@ def update_persona(updates: dict, db: Session = Depends(get_db)):
     if unknown:
         raise HTTPException(status_code=400, detail=f"Unknown persona node(s): {sorted(unknown)}")
 
+    if "resume_content" in updates:
+        from backend.api.routes_resumes import check_section_layout
+        check_section_layout(updates["resume_content"])
+
     p = _account_persona(db)
 
     for k, v in updates.items():
@@ -170,6 +174,8 @@ def _resume_content_from(json_data: dict) -> dict:
            for k, default in _CONTENT_DEFAULTS}
     if not isinstance(out["header"], dict):
         out["header"] = copy.deepcopy(_CONTENT_DEFAULTS[0][1])
+    # Order, hidden sections and custom sections: only when the résumé has them (absent = as before).
+    out.update({k: copy.deepcopy(src[k]) for k in ("section_layout", "custom_sections") if src.get(k)})
     return out
 
 
