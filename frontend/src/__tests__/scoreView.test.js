@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { blockers, breakdownRows, lines, provenance, requirementClass, requirementCounts, requirementRows, requirementStatus, requirementSummary, scoreState, staleText } from '../scoreView'
+import { blockers, breakdownRows, keywords, lines, provenance, requirementClass, requirementCounts, requirementRows, requirementStatus, requirementSummary, scoreState, staleText } from '../scoreView'
 
 describe('score state', () => {
   it('takes the server state, and a run this page knows about wins', () => {
@@ -74,6 +74,22 @@ describe('findings', () => {
       { text: 'Must relocate', evidence: '', kind: '' }, { text: 'Part-time only', evidence: '20 hours', kind: 'Employment type' }])
     expect(blockers('none')).toEqual([])
     expect(lines(['a', ' ', { text: 'b' }, null])).toEqual(['a', 'b'])
+  })
+  it('reads the forms a schema of the user\'s own may give them', () => {
+    expect(blockers('Needs a licence you do not hold')).toEqual([{ text: 'Needs a licence you do not hold', evidence: '', kind: '' }])
+    for (const none of ['none', 'None.', 'N/A', 'None identified', '', ' ', null, 7, { a: 1 }]) expect(blockers(none)).toEqual([])
+    expect(blockers('None of the required licences is held')).toHaveLength(1)
+    expect(lines('Ask about travel')).toEqual(['Ask about travel'])
+    expect(keywords(['a', { text: 'b' }, 3])).toEqual(['a', 'b', '3'])
+    expect(keywords({ tools: ['Linux', 'BGP'], methods: ['Agile'], other: null })).toEqual(['Linux', 'BGP', 'Agile'])
+    expect(keywords('Linux, BGP')).toEqual(['Linux, BGP'])
+    expect(keywords(undefined)).toEqual([])
+  })
+  it('requirements that are not a list count as none', () => {
+    for (const odd of ['Most are met.', { a: 'b' }, null]) {
+      expect(requirementCounts(odd).total).toBe(0)
+      expect(requirementRows(odd, 'all')).toEqual([])
+    }
   })
 })
 

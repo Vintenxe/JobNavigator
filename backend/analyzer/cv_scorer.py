@@ -284,7 +284,7 @@ async def _get_job_text(job: Job, db=None) -> str | None:
 
 
 # The answer only; the client adds room for reasoning where a model needs it. Full has a status and
-# evidence for each requirement (scoring_context.REPORT_ADDENDUM), which 2000 could cut off.
+# evidence for each requirement (scoring_context.report_addendum), which 2000 could cut off.
 MAX_TOKENS = {"light": 600, "full": 4000}
 
 REPORT_KEYS = ("summary", "breakdown", "requirement_mapping", "keyword_coverage_pct",
@@ -340,8 +340,9 @@ def _prompt_parts(job, cv_texts: dict, job_text: str, cfg) -> tuple:
         schema = schema.replace('"CV_NAME"', " | ".join(json.dumps(name, ensure_ascii=False) for name in labels))
     if cfg.depth == "full" and cfg.standard:
         schema += "\n\n" + scoring_context.SUM_RULE
-    if cfg.depth == "full" and "requirement_mapping" in cfg.schema:
-        schema += "\n\n" + scoring_context.REPORT_ADDENDUM
+    addendum = scoring_context.report_addendum(cfg.schema) if cfg.depth == "full" else ""
+    if addendum:
+        schema += "\n\n" + addendum
 
     # CACHEABLE PREFIX: rubric + rules + CV sections + schema. Invariant across jobs scored
     # against the same CV set. Anthropic ephemeral cache TTL = 5 min.
@@ -369,7 +370,7 @@ def _read_reply(resp, labels, cfg) -> dict:
         if resp.get("truncated"):
             raise score_validate.ReplyInvalid(["it was cut off at the output limit; answer more briefly"], CUT_OFF_MESSAGE)
         raise score_validate.ReplyInvalid(["it was not a valid JSON object"], UNPARSEABLE_MESSAGE)
-    return score_validate.check(parsed, labels, cfg.depth, cfg.standard)
+    return score_validate.check(parsed, labels, cfg.depth, cfg.standard, cfg.schema)
 
 
 async def _assess(job, cv_texts: dict, job_text: str, cfg) -> dict:

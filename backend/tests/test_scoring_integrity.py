@@ -444,6 +444,38 @@ async def test_deleting_the_last_tailored_copy_keeps_the_other_report_findable(t
     assert set(_row(test_db, job).scoring_report) == {str(r.id), str(b.id)}
 
 
+# ── A Full schema of the user's own ──────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_a_rubric_with_a_cap_is_told_how_to_keep_the_sum(test_db, llm):
+    set_setting(test_db, "scoring_rubric", "Cap the total at 40 when a mandatory licence is missing.")
+    r, job = make_resume(test_db, name="Net", json_data=_resume()), make_job(test_db, description=JD)
+    llm.replies.append(_full({"Net": 40}))
+    await _score(job, r)
+    assert "lower the categories concerned so that they still add up to it" in llm.calls[0]["prefix"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shipped, own, answer", [
+    ('"hard_blockers": ["blocker if any"]', '"hard_blockers": "one sentence, or none"', {"hard_blockers": "none"}),
+    ('"matched_keywords": ["keyword1", "keyword2"]', '"matched_keywords": {"tools": ["a"]}', {"matched_keywords": {"tools": ["x"]}}),
+])
+async def test_a_report_field_in_the_users_own_form_keeps_the_score(test_db, llm, shipped, own, answer):
+    schema = DEFAULT_SETTINGS["scoring_output_full"][0]
+    assert shipped in schema
+    set_setting(test_db, "scoring_output_full", schema.replace(shipped, own))
+    r, job = make_resume(test_db, name="Net", json_data=_resume()), make_job(test_db, description=JD, saved=True)
+    llm.replies.append(_full({"Net": 80}, **answer))
+    await analyze_unscored_jobs(status="saved")
+    row = _row(test_db, job)
+    assert row.cv_scores == {str(r.id): 80} and row.score_error is None and len(llm.calls) == 1
+    key, value = next(iter(answer.items()))
+    assert row.scoring_report[str(r.id)][key] == value
+    # and the prompt does not ask for a second form of the same field
+    assert ("Each hard_blockers entry is" in llm.calls[0]["prefix"]) is (key != "hard_blockers")
+    assert "Each requirement_mapping entry also has" in llm.calls[0]["prefix"]
+
+
 # ── Staleness ────────────────────────────────────────────────────────────────
 
 async def _scored(db, llm):

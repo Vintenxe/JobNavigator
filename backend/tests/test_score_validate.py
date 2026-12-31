@@ -82,6 +82,37 @@ def test_report_lists_must_be_lists():
     assert V.check({**base, "hard_blockers": None}, ["PM"], "full", True)["hard_blockers"] == []
 
 
+@pytest.mark.parametrize("schema, arrays", [
+    ("", set()), ('{"scores": {}}', set()),
+    ('{"scores": {}, "matched_keywords": ["a"], "missing_keywords": {"tools": ["a"]}}', {"matched_keywords"}),
+    # what the code asks for beside requirement_mapping counts as asked for, unless the schema has its own form
+    ('{"requirement_mapping": [{"requirement": "x"}]}',
+     {"requirement_mapping", "hard_blockers", "to_verify", "preference_notes"}),
+    ('{"requirement_mapping": [{"requirement": "x"}], "hard_blockers": "one sentence"}',
+     {"requirement_mapping", "to_verify", "preference_notes"}),
+])
+def test_only_what_was_asked_for_as_an_array_must_be_one(schema, arrays):
+    assert set(V.list_keys(schema)) == arrays
+
+
+def test_the_shipped_schema_asks_for_every_list():
+    assert set(V.list_keys(FULL)) == {"requirement_mapping", "matched_keywords", "missing_keywords", "hard_blockers",
+                                      "to_verify", "preference_notes"}
+    with pytest.raises(V.ReplyInvalid, match="matched_keywords"):
+        V.check({"scores": {"PM": 80}, "breakdown": PARTS, "matched_keywords": {"a": 1}}, ["PM"], "full", True, FULL)
+
+
+def test_requirement_rows_in_the_users_own_form_are_kept():
+    def rows(schema, value):
+        return V.check({"scores": {"PM": 80}, "requirement_mapping": value}, ["PM"], "full", False, schema)["requirement_mapping"]
+    assert rows('{"requirement_mapping": ["requirement: yes or no"]}', ["Python: yes", " ", {"requirement": "b"}]) == [
+        {"requirement": "Python: yes"}, {"requirement": "b"}]
+    assert rows('{"requirement_mapping": [{"requirement": "x"}]}', ["junk", {"requirement": "b"}]) == [{"requirement": "b"}]
+    # described, not written out: read as the shipped form
+    assert rows('{"requirement_mapping": [one object per requirement]}', ["junk", {"requirement": "b"}]) == [{"requirement": "b"}]
+    assert rows('{"requirement_mapping": "one paragraph"}', "Most are met.") == "Most are met."
+
+
 def test_a_status_decides_matched_and_an_unreadable_one_is_unverified():
     rows = V.check({"scores": {"PM": 80}, "breakdown": PARTS, "requirement_mapping": [
         {"requirement": "a", "status": "met", "matched": False, "classification": "Required"},

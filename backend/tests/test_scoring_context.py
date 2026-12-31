@@ -44,6 +44,14 @@ def test_an_empty_persona_gives_an_empty_snapshot():
     "This role is subject to ITAR.", "Access to EAR controlled technology", "Must be a U.S. person",
     "Ability to obtain a Public Trust", "H1B transfer possible",
     "Equal opportunity employer, but candidates must be US citizens",
+    "Must be authorized to live and work in the US.", "Must be authorized for employment in the United States.",
+    "Must be a U.S. national.", "Must be a U.S. citizen or U.S. national", "Must be legally able to work in the US.",
+    "Must be able to work in the US without restriction.", "Must be authorized to legally work in the U.S.",
+    "Equal opportunity employer; candidates must be authorized to live and work in the US",
+    # the ambiguous words next to an innocent use of the same word
+    "Run event sponsorship; visa sponsorship is not available", "Experience with Visa cards. No visa transfers",
+    "Regulatory clearance experience and an active security clearance", "Sponsorship is not provided",
+    "We need a US citizen data scientist",
 ])
 def test_postings_that_raise_authorization(text):
     assert C.raises_authorization("Great team. " + text)
@@ -53,6 +61,13 @@ def test_postings_that_raise_authorization(text):
     "", "We are good corporate citizens.", "Hear what our customers say",
     "All applicants are considered without regard to race, citizenship, national origin or disability.",
     "Executive sponsor of the platform program", "A year of experience in retail",
+    "Manage our event sponsorship budget.", "Secure executive sponsorship for programs", "Sell sponsorship packages",
+    "Experience with Visa and Mastercard payment networks", "Mastercard, Amex and Visa", "Visa card issuing",
+    "customs clearance", "Move clearance inventory", "FDA regulatory clearance", "clearance sale",
+    "Support citizen developers", "Citizen science projects", "Care for senior citizens",
+    "Work that strengthens public trust", "a top secret recipe", "You are eligible to work remotely",
+    "US national accounts", "The U.S. national security community", "Must be able to work in the US Eastern time zone",
+    "Authorized to approve work orders", "Authorization to perform work on live panels",
 ])
 def test_postings_that_do_not(text):
     assert not C.raises_authorization(text)
@@ -265,6 +280,21 @@ def test_blank_values_mean_unknown_and_are_dropped():
         "objectives": "  ", "certifications": [], "benefits_required": False})
     assert errors == [] and clean == {"min_compensation": 150000, "compensation_currency": "USD", "benefits_required": False}
     assert C.validate_scoring_profile(None) == ({}, [])
+
+
+@pytest.mark.parametrize("typed, pay", [
+    ("90,000", 90000), (" 90,000 ", 90000), ("1,250,000", 1250000), ("90 000", 90000), ("90\u00a0000", 90000),
+    ("1,234.50", 1234.5), ("45.5", 45.5), ("90000", 90000),
+])
+def test_the_lowest_pay_may_have_thousands_separators(typed, pay):
+    assert C.validate_scoring_profile({"min_compensation": typed}) == ({"min_compensation": pay}, [])
+
+
+@pytest.mark.parametrize("typed", ["45,50", "9,00,0", "1,2345", "90,000,", ",900", "90k"])
+def test_a_comma_that_does_not_separate_thousands_is_not_guessed_at(typed):
+    """"45,50" is 45.50 to many people: 4550 an hour would be a silent hundredfold."""
+    clean, errors = C.validate_scoring_profile({"min_compensation": typed})
+    assert clean == {} and "min_compensation: must be a number" in errors[0]
 
 
 @pytest.mark.parametrize("value, field", [

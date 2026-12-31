@@ -86,11 +86,13 @@ export function requirementStatus(row) {
   return row?.matched === false ? 'not_matched' : 'unverified'
 }
 const GAPS = ['partial', 'not_met', 'not_matched']
+// A Full schema of the user's own may ask for any report field in another form than a list.
+const list = (v) => (Array.isArray(v) ? v : [])
 
 export function requirementCounts(rows) {
   const by = { met: 0, partial: 0, not_met: 0, not_matched: 0, unverified: 0 }
-  ;(rows || []).forEach((r) => { by[requirementStatus(r)] += 1 })
-  return { ...by, total: (rows || []).length, gaps: GAPS.reduce((n, k) => n + by[k], 0) }
+  list(rows).forEach((r) => { by[requirementStatus(r)] += 1 })
+  return { ...by, total: list(rows).length, gaps: GAPS.reduce((n, k) => n + by[k], 0) }
 }
 /** "5 of 9 met · 1 partly met · 2 not met · 1 not verified": the parts add up to the total. */
 export const requirementSummary = (c) => [
@@ -99,7 +101,7 @@ export const requirementSummary = (c) => [
 ].join(' · ')
 
 /** The rows one view of the table shows: all | gaps | unverified. */
-export const requirementRows = (rows, view) => (rows || []).filter((r) => {
+export const requirementRows = (rows, view) => list(rows).filter((r) => {
   const s = requirementStatus(r)
   return view === 'gaps' ? GAPS.includes(s) : view === 'unverified' ? s === 'unverified' : true
 })
@@ -115,11 +117,16 @@ const KIND = {
   pay: 'Pay', employment_type: 'Employment type', location: 'Location',
 }
 const str = (v) => (typeof v === 'string' ? v.trim() : typeof v === 'number' ? String(v) : '')
+const NONE = /^(none|n\/a|nil|null|-)(\s+(found|identified|known|apply))?[.!]?$/i
+/** The entries of a list, or a sentence in its place as the one entry unless it only says "none". */
+const entries = (v) => (typeof v === 'string' && v.trim() && !NONE.test(v.trim()) ? [v] : list(v))
 /** A blocker is a string or { text, evidence, kind }; anything without words is dropped. */
-export const blockers = (list) => (Array.isArray(list) ? list : []).map((b) => (b && typeof b === 'object'
+export const blockers = (v) => entries(v).map((b) => (b && typeof b === 'object'
   ? { text: str(b.text), evidence: str(b.evidence), kind: KIND[b.kind] || '' }
   : { text: str(b), evidence: '', kind: '' })).filter((b) => b.text)
-export const lines = (list) => (Array.isArray(list) ? list : []).map((v) => str(v && typeof v === 'object' ? v.text : v)).filter(Boolean)
+export const lines = (v) => entries(v).map((x) => str(x && typeof x === 'object' ? x.text : x)).filter(Boolean)
+/** The report's keywords as words: a list, or lists by group ({ tools: [...], methods: [...] }). */
+export const keywords = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.values(v).flatMap(lines) : lines(v))
 
 // ── breakdown ────────────────────────────────────────────────────────────────
 const STANDARD_PARTS = ['skills', 'experience', 'domain', 'role', 'requirements']
