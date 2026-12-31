@@ -1,10 +1,14 @@
 """A board that refused is left alone for a while (scraper/_shared/cooldown.py)."""
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 
-from backend.models.db import SourceCooldown
+from backend.accounts.context import use_account
+from backend.models.db import Account, Search, Setting, SourceCooldown
+from backend.scraper import orchestrator as orch
 from backend.scraper._shared import cooldown as cd
+from backend.scraper._shared import job_boards
 
 NOW = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -59,3 +63,268 @@ def test_an_answer_resets_the_row_of_refusals_once_the_wait_is_over(test_db):
 def test_retry_after_forms(value, expected):
     got = cd.parse_retry_after(value, NOW)
     assert (got.total_seconds() if got is not None else None) == expected
+
+
+def test_a_board_that_served_first_was_not_refused_in_a_row(test_db):
+    for n in range(3):
+        now = NOW + timedelta(days=n)
+        assert cd.refused("linkedin", 429, None, now, served=True) == now + timedelta(hours=1)
+    assert cd.refused("linkedin", 429, None, NOW + timedelta(days=4)) == NOW + timedelta(days=4, hours=2)
+
+
+# ── every source remembers a refusal ─────────────────────────────────────────
+
+@pytest.fixture
+def refusing(monkeypatch):
+    """Every site answers `refusing.status` with Retry-After: 7200; no request leaves the process."""
+    class Site:
+        requests, status = [], 429
+
+        def answer(self, url):
+            self.requests.append(str(url))
+            return httpx.Response(self.status, headers={"Retry-After": "7200"}, text="busy",
+                                  request=httpx.Request("GET", str(url)))
+    site = Site()
+    site.requests = []
+
+    async def handle(self, request):
+        return site.answer(request.url)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+
+    class Session:                                      # curl_cffi, for the two sites behind a check
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kw):
+            return site.answer(url)
+    from backend.scraper.sources import hiring_cafe, jobright, remote_rocketship, trulyremote
+    monkeypatch.setattr(hiring_cafe, "_session", Session)
+    monkeypatch.setattr(remote_rocketship, "_session", Session)
+    monkeypatch.setitem(trulyremote._roster_cache, "rows", None)
+
+    async def signed_in(**kw):
+        return "session"
+    monkeypatch.setattr(jobright, "_ensure_session", signed_in)
+    return site
+
+
+CAFE = "https://hiring.cafe/?searchState=%7B%7D"
+ROCKET = "https://www.remoterocketship.com/remote-jobs/?page=1"
+
+
+@pytest.mark.parametrize("status", [429, 403])
+@pytest.mark.parametrize("fields", [
+    {"search_mode": "himalayas"}, {"search_mode": "eluta"}, {"search_mode": "freehire"},
+    {"search_mode": "caribbeanjobs"}, {"search_mode": "trulyremote"},
+    {"search_mode": "hiring_cafe", "direct_url": CAFE}, {"search_mode": "remote_rocketship", "direct_url": ROCKET},
+    {"search_mode": "jobright", "search_term": None}, {"search_mode": "jobright"},
+    *({"search_mode": "creative", "sources": [b]} for b in
+      ("behance", "hollylist", "wanacreate", "dribbble", "artstation", "workwithindies")),
+], ids=lambda f: "-".join([f["search_mode"], *f.get("sources", []), *(["feed"] if "search_term" in f else [])]))
+@pytest.mark.asyncio
+async def test_a_source_that_refused_is_left_alone_for_as_long_as_it_says(test_db, refusing, fields, status):
+    refusing.status = status
+    search = Search(name="S", active=True, **{"search_term": "nurse", **fields})
+    test_db.add(search)
+    test_db.commit()
+    first = await orch.run_search(search)
+    asked = len(refusing.requests)
+    assert asked and not first["new_jobs"]
+    board, = orch.cooldown_sources(search)
+    entry = cd.cooling()[board]
+    wait = (entry["until"] - datetime.now(timezone.utc)).total_seconds()
+    assert 7100 < wait <= 7200 and entry["hits"] == 1 and entry["reason"] == f"HTTP {status}"
+    again = await orch.run_search(search)
+    assert len(refusing.requests) == asked and again["not_asked"]
+    said = again["error"] + str(again.get("source_breakdown"))
+    assert "waiting until" in said
+
+
+@pytest.mark.asyncio
+async def test_one_refusing_board_of_several_is_left_out_and_the_others_go_on(test_db, monkeypatch):
+    from backend.scraper.sources import creative
+    asked = []
+
+    def board(key, refuses):
+        async def listing(client, search, limit):
+            asked.append(key)
+            if refuses:
+                raise job_boards.BoardError("HTTP 429 from it", httpx.Response(429, headers={"Retry-After": "600"}))
+            return []
+        return job_boards.Board(key, listing)
+    monkeypatch.setattr(creative, "BOARDS", {"behance": board("behance", True), "dribbble": board("dribbble", False)})
+    search = Search(name="C", search_mode="creative", search_term="x", sources=["behance", "dribbble"], active=True)
+    test_db.add(search)
+    test_db.commit()
+    await orch.run_search(search)
+    out = await orch.run_search(search)
+    assert asked == ["behance", "dribbble", "dribbble"] and "not_asked" not in out
+    assert out["source_breakdown"]["behance"]["error"].startswith("waiting until")
+    assert out["source_breakdown"]["dribbble"] == {"seen": 0, "new": 0, "returned": 0}
+    tested = await creative.preview(search, test_db)
+    assert list(tested["source_errors"]) == ["behance"] and asked[3:] == ["dribbble"]
+
+
+@pytest.mark.asyncio
+async def test_job_pages_stop_at_a_429_and_the_listing_counts_as_served(test_db):
+    asked = []
+
+    async def detail(client, row):
+        asked.append(row["url"])
+        raise job_boards.BoardError("HTTP 429", httpx.Response(429))
+    boards = {"behance": job_boards.Board("Behance", None, detail)}
+    cd.refused("behance", 429, None, datetime.now(timezone.utc) - timedelta(days=2))
+    rows = [job_boards.make_row(title=str(i), url=f"https://b.test/{i}", source="behance") for i in range(12)]
+    await job_boards._fill_details(None, rows, boards)
+    assert len(asked) <= job_boards._DETAIL_CONCURRENCY and all(r["detail_error"] for r in rows)
+    assert cd.cooling()["behance"]["hits"] == 1
+
+
+@pytest.mark.parametrize("name", ["hiring_cafe", "remote_rocketship"])
+@pytest.mark.asyncio
+async def test_a_refusal_after_some_pages_is_remembered_too(test_db, monkeypatch, name):
+    import importlib
+    source = importlib.import_module(f"backend.scraper.sources.{name}")
+    tests = importlib.import_module(f"backend.tests.test_{name}_source")
+    hits = [getattr(tests, "_hit", None) or tests._job][0]
+    first = 0 if name == "hiring_cafe" else 1
+    site = tests.FakeSession({first: (200, tests._page([hits(i) for i in range(20)])), first + 1: (429, "")})
+    monkeypatch.setattr(source, "_session", lambda: site)
+    monkeypatch.setattr(source, "_GAP", 0)
+    search = Search(search_mode=name, direct_url=tests.LINK, results_wanted=100, hours_old=0)
+    assert len(await source._list(None, search, 100)) == 20
+    assert cd.cooling()[name]["hits"] == 1
+
+
+@pytest.mark.asyncio
+async def test_levels_fyi_remembers_a_refusal(test_db, monkeypatch):
+    from types import SimpleNamespace
+    from backend.scraper.sources import levelsfyi
+
+    async def _nothing(*a):
+        return None
+
+    async def refused(*a, **k):
+        return SimpleNamespace(status=429, headers={"retry-after": "7200"})
+
+    class Page:
+        async def title(self):
+            return "Busy"
+
+    async def page(*a):
+        return Page()
+    monkeypatch.setattr(levelsfyi, "_new_page", page)
+    monkeypatch.setattr(levelsfyi, "_close_page", _nothing)
+    monkeypatch.setattr(levelsfyi, "guarded_goto", refused)
+    with pytest.raises(levelsfyi.LevelsFyiPageError, match="429"):
+        await levelsfyi._scrape_levelsfyi("https://www.levels.fyi/jobs", browser=object())
+    assert cd.cooling()["levels_fyi"]["until"] > datetime.now(timezone.utc) + timedelta(minutes=110)
+
+
+@pytest.fixture
+def member(test_db):
+    account = Account(name="Partner", role="member")
+    test_db.add(account)
+    test_db.commit()
+    return account.id
+
+
+@pytest.mark.asyncio
+async def test_linkedin_refuses_one_accounts_session_not_the_others(test_db, member, monkeypatch):
+    """After the wait in the run itself, the second 429 leaves LinkedIn Personal alone."""
+    from types import SimpleNamespace
+    from backend.scraper.sources import linkedin_personal as lp
+
+    class Page:
+        url = "https://www.linkedin.com/jobs/collections/recommended/"
+
+        async def goto(self, url, **kw):
+            return SimpleNamespace(status=429, headers={"retry-after": "7200"})
+
+        async def title(self):
+            return "429 Too Many Requests"
+
+    async def no_wait(_seconds):
+        return None
+    monkeypatch.setattr(lp.asyncio, "sleep", no_wait)
+    with pytest.raises(lp.LinkedInRateLimitError):
+        await lp._scrape_collection(Page(), Page.url, "recommended")
+    search = Search(name="L", search_mode="linkedin_personal", sources=["recommended"], active=True)
+    test_db.add(search)
+    test_db.commit()
+    assert "was not asked" in orch.left_alone(search)
+    with use_account(member):
+        theirs = Search(name="L", search_mode="linkedin_personal", sources=["recommended"], active=True)
+        test_db.add(theirs)
+        test_db.commit()
+        assert orch.left_alone(theirs) is None
+
+
+@pytest.fixture
+def api(api_client, test_db):
+    test_db.add(Setting(key="dashboard_api_key", value=""))
+    test_db.commit()
+    return api_client
+
+
+def test_the_limit_of_one_accounts_key_is_its_own_and_names_nobody(api, test_db, member):
+    mine = Search(name="Fed", search_mode="usajobs", search_term="x")
+    test_db.add(mine)
+    test_db.commit()
+    until = cd.refused(orch.cooldown_sources(mine)[0], 429, "7200")
+    with use_account(member):
+        theirs = Search(name="Fed", search_mode="usajobs", search_term="x")
+        test_db.add(theirs)
+        test_db.commit()
+        assert orch.left_alone(theirs) is None
+        cd.refused(orch.cooldown_sources(theirs)[0], 429, "60")
+    keys = {r.source for r in test_db.query(SourceCooldown).all()}
+    assert len(keys) == 2 and all(len(k) <= 60 for k in keys)
+    assert not any(str(a.id) in k or a.id.hex in k or a.name in k for a in test_db.query(Account).all() for k in keys)
+    from backend.tests.r4_support import account_token
+    api.headers["X-Account-Token"] = account_token(mine.account_id)
+    entry = {"source": "usajobs", "label": "USAJOBS", "until": until.isoformat(), "reason": "HTTP 429"}
+    row, = [s for s in api.get("/api/searches").json() if s["id"] == str(mine.id)]
+    assert row["cooldowns"] == [entry]
+    assert api.get("/api/searches/source-health").json()["cooldowns"] == [entry]
+
+
+def test_a_test_does_not_ask_a_source_that_is_waiting(api, test_db, refusing):
+    import time
+    cd.refused("freehire", 429, "7200")
+    sid = api.post("/api/searches", json={"name": "F", "search_mode": "freehire", "search_term": "x"}).json()["id"]
+    run = api.post(f"/api/searches/{sid}/test").json()["run_id"]
+    for _ in range(50):
+        out = api.get(f"/api/searches/test-result/{run}")
+        if out.status_code == 200:
+            break
+        time.sleep(0.05)
+    assert "freehire.me was not asked: waiting until" in out.text and refusing.requests == []
+
+
+@pytest.mark.asyncio
+async def test_the_other_subscribers_of_a_fetch_still_get_what_it_brought(test_db, monkeypatch):
+    """The listing came, then a job page was refused: a search that shares the listing needs no
+    request for it, so the wait does not keep it out."""
+    from backend.scraper.sources import trulyremote
+    from backend.scraper.targets import SharedFetch
+    ran = []
+
+    async def run(search, shared=None):
+        ran.append(await shared.get(None))
+        return {"jobs_found": 1, "new_jobs": 1, "error": None, "duration": 0}
+    monkeypatch.setattr(trulyremote, "run", run)
+    shared = SharedFetch(("trulyremote",))
+
+    async def listing():
+        return ["row"]
+    await shared.get(listing)
+    cd.refused("trulyremote", 429)
+    search = Search(name="T", search_mode="trulyremote")
+    test_db.add(search)
+    test_db.commit()
+    assert (await orch.run_search(search, shared=shared))["new_jobs"] == 1 and ran == [["row"]]
+    assert (await orch.run_search(search, shared=SharedFetch(("trulyremote",))))["not_asked"]

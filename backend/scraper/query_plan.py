@@ -206,6 +206,69 @@ class Plan:
         return len(self.queries) > 1
 
 
+def _next_turns(mine: list, last: list) -> Optional[list]:
+    """The order one board is to be asked its queries in, or None when it is owed nothing.
+
+    `last` is what the board did in the search's last run, in the order it was asked:
+    [(query, status)]. What it did not get to then comes first, in that order, and what it
+    answered goes to the end, so a board that refuses after a few requests works through every
+    term over the runs. The request it refused was not answered either and keeps its place, unless
+    it was the only one: a term that a board always refuses must not hold up the others."""
+    asked = [q for q, status in last if status not in ("cooldown", "skipped")]
+    left = [q for q, status in last if status in ("cooldown", "skipped")]
+    if len(asked) > 1 and dict(last)[asked[-1]] == "failed":
+        left.insert(0, asked.pop())
+    elif not left and not (asked and dict(last)[asked[-1]] == "failed"):
+        return None
+    turn = {q: n for n, q in enumerate(left + asked)}
+    return sorted(mine, key=lambda q: turn.get(q, -1))      # a term added since then goes first
+
+
+def in_turn(plan: Plan, last: list) -> list:
+    """`plan.queries` for a run, so that every term gets its turn on a board that did not get to
+    all of them last time. `last` is `query_breakdown["queries"]` of the search's last run.
+
+    A board that was not cut short takes any order, so one refusing board changes the order and
+    nothing else. Two that are owed different terms are asked in requests of their own: neither
+    waits for the other, and the one that refuses soon costs few requests."""
+    history: dict = {}
+    for e in last or []:
+        history.setdefault(e["source"], []).append(((e["term"], e["job_type"]), e["status"]))
+    plain = {}      # board -> its queries, as (term, job_type)
+    for q in plan.queries:
+        for board in q.sources:
+            plain.setdefault(board, []).append((q.term, q.job_type))
+    owed = {}
+    for board, mine in plain.items():
+        # The breakdown names the type a board filtered by; a board without the filter was asked
+        # each term once, so its term alone says which query it was.
+        named = {(q.term, q.type_on(board)): (q.term, q.job_type) for q in plan.queries if board in q.sources}
+        done = [(named[key], status) for key, status in history.get(board, []) if key in named]
+        turns = _next_turns(mine, done) if done else None
+        if turns is not None:
+            owed[board] = turns
+    if not owed:
+        return plan.queries
+    lanes: list = []        # [the order, its boards]
+    for board, turns in sorted(owed.items(), key=lambda kv: -len(kv[1])):
+        lane = next((x for x in lanes if [q for q in x[0] if q in set(turns)] == turns), None)
+        if lane is None:
+            lanes.append([list(turns), [board]])
+        else:
+            lane[1].append(board)
+    for q in plan.queries:      # the boards without a claim go along with the first order
+        if (q.term, q.job_type) not in lanes[0][0] and any(b not in owed for b in q.sources):
+            lanes[0][0].append((q.term, q.job_type))
+    lanes[0][1].extend(b for b in plain if b not in owed)
+    out = []
+    for step in range(max(len(order) for order, _ in lanes)):
+        for order, boards in lanes:
+            if step < len(order):
+                sources = tuple(b for b in plain if b in boards and order[step] in plain[b])
+                out.append(Query(*order[step], sources))
+    return out
+
+
 def _names(boards) -> str:
     from backend.scraper.orchestrator import source_label
     names = [source_label(b) for b in boards]
@@ -230,7 +293,8 @@ def expand(search) -> Plan:
     """The queries one run of this search makes, in the order it makes them.
 
     Every term is asked for the first employment type before any is asked for the second, so a
-    run that is stopped, or cut at MAX_QUERIES, has still asked for each term."""
+    run that is stopped, or cut at MAX_QUERIES, has still asked for each term. A run then puts
+    first what a board did not get to in the run before (`in_turn`)."""
     boards = [s for s in (search.sources or []) if s != "direct"]
     terms, types = effective_terms(search), effective_job_types(search)
     queries, unfiltered = [], set()

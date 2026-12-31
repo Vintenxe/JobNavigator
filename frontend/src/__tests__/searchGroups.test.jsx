@@ -248,6 +248,44 @@ describe('runs', () => {
   })
 })
 
+describe('the limit of new jobs of a search with one query', () => {
+  const one = { ...ONE, sources: ['linkedin'], job_types: null }
+  const limit = () => screen.queryByLabelText(/^New jobs per run/)
+  it('is shown while it is set, also as it is cleared, and says what empty means', async () => {
+    mockApi([{ ...one, group_budget: 2 }]); renderScreen(); await edit('One term')
+    expect(limit().value).toBe('2')
+    fireEvent.change(limit(), { target: { value: '' } })
+    expect(limit().value).toBe('')
+    expect(await screen.findByText(/The rest wait for the next run\. Empty = no limit\./)).toBeTruthy()
+    expect((await saved()).group_budget).toBeNull()
+  })
+  it('is not offered to a search that sets none', async () => {
+    mockApi([{ ...one, group_budget: null }]); renderScreen(); await edit('One term')
+    expect(limit()).toBeNull()
+  })
+})
+
+describe('what a stopped run leaves behind', () => {
+  beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }))
+  afterEach(() => vi.useRealTimers())
+  it.each([
+    ['keyword', 'Jobs it had already fetched are kept'],
+    ['apify', 'Nothing from this run was saved; the results Apify has already billed are lost'],
+    ['freehire', 'Nothing from this run was saved'],
+  ])('%s', async (search_mode, said) => {
+    mockApi([{ ...ONE, name: 'S', search_mode }]); renderScreen()
+    fireEvent.click(await screen.findByTitle(/^Run S now/))
+    active = [{ job_type: 'search_run', scope_key: 's1' }]
+    const stop = await screen.findByRole('button', { name: 'Stop S' })
+    expect(/Apify has already billed are lost/.test(stop.title)).toBe(search_mode === 'apify')
+    fireEvent.click(stop)
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/searches/s1/stop'))
+    active = []
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+    expect(await screen.findByText(`“S” stopped. ${said}`)).toBeTruthy()
+  })
+})
+
 describe('Test of a group', () => {
   beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }))
   afterEach(() => vi.useRealTimers())

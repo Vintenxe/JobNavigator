@@ -175,7 +175,7 @@ async def list_searches(ctx: Context, brief: bool = True) -> str:
     """All job-board searches with their configuration and the result of the last run.
 
     `query_plan` says how many queries a run makes. `last_query_breakdown` is the last run per
-    term and board (null when it made one query). `cooldowns` are the boards that are left
+    term and board (null when it made one query and left nothing out). `cooldowns` are the boards that are left
     alone for a while after they refused a request.
 
     `brief=false` adds the title and company filter lists of each search; they are long

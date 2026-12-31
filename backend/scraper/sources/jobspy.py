@@ -11,7 +11,7 @@ import asyncio
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -19,7 +19,7 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.countries import DEFAULT_COUNTRY, compose_location
 from backend.models.db import (
-    SessionLocal, Search, Job, get_existing_external_ids, get_global_title_exclude,
+    SessionLocal, ScrapeLog, Search, Job, get_existing_external_ids, get_global_title_exclude,
 )
 from backend.scraper import query_plan
 from backend.scraper._shared import cooldown, run_control
@@ -41,6 +41,23 @@ DEFAULT_GROUP_BUDGET = 500
 # waits for it.
 PREVIEW_RESULTS_PER_QUERY = 25
 PREVIEW_SECONDS = 270
+
+
+class _NoSearchInLogs(logging.Filter):
+    """The library logs a failed request with its URL, and that names the term and the place
+    searched for: in the query string, or in the path (Bayt). Glassdoor also names a place it
+    does not know."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        text = re.sub(r"\b(url: )\S+", r"\1(left out)", record.getMessage())
+        text = re.sub(r"\?[^\s)\"']+", "", text)
+        record.msg, record.args = re.sub(r"\blocation '.*' not found", "location not found", text), ()
+        return True
+
+
+# One logger per board module, each with the filter: one on the parent "jobspy" does not see them.
+for _module in ("linkedin", "indeed", "ziprecruiter", "google", "glassdoor", "bayt", "naukri", "bdjobs"):
+    logging.getLogger(f"jobspy.{_module}").addFilter(_NoSearchInLogs())
 
 
 def _clean(v):
@@ -375,6 +392,18 @@ def plan_requests(search, plan, proxy_url: str = None, limit: Optional[int] = No
     return out
 
 
+def _last_queries(search) -> list:
+    """The per-query entries of this search's last run that has any, in the order it asked."""
+    db = SessionLocal()
+    try:
+        runs = (db.query(ScrapeLog.query_breakdown)
+                .filter(ScrapeLog.search_id == search.id, ScrapeLog.query_breakdown.isnot(None))
+                .order_by(ScrapeLog.ran_at.desc()).limit(20))
+        return next((b["queries"] for (b,) in runs if b and b.get("queries")), [])
+    finally:
+        db.close()
+
+
 def _http_status(msg) -> Optional[int]:
     m = re.search(r"status code (\d{3})\b", str(msg or ""))
     return int(m.group(1)) if m else None
@@ -403,10 +432,12 @@ def _ask(kwargs: dict, refused: dict) -> tuple:
     raw = {str(b).lower(): msg
            for b, msg in ((getattr(jobs_df, "attrs", None) or {}).get("errors") or {}).items()}
     errors = _board_errors(_errors_of(jobs_df), jobs_df, ask)
+    delivered = _site_counts(jobs_df)
     for board in ask:
         status = _http_status(raw.get(board))
         if status in cooldown.REFUSALS:
-            cooldown.refused(board, status)
+            # A board that gave some pages first has not refused twice in a row.
+            cooldown.refused(board, status, served=bool(delivered.get(board)))
         elif board not in raw:
             cooldown.answered(board)
         # Naukri says 406 for a rate limit; it starts no cooldown but ends this run's requests.
@@ -636,19 +667,21 @@ def filter_rows(jobs_df, rules: Rules) -> list:
     return out
 
 
-def pick_new(merged: Merged, verdicts: list, known: set, queries: int, budget: Optional[int]) -> tuple:
+def pick_new(merged: Merged, verdicts: list, known: set, answers: list, budget: Optional[int]) -> tuple:
     """(the postings to add, how many the budget left out). The queries take turns, each giving
     its next posting, so the first term cannot use up what all of them share. What is left out is
     not stored: the next run finds it again."""
     wanted = {e for e, v in zip(merged.ids, verdicts) if v.kept and e not in known}
     if budget is None or len(wanted) <= budget:
         return wanted, 0
-    lines = [[] for _ in range(queries)]
+    # By term and type: boards asked in requests of their own (query_plan.in_turn) are one query.
+    names = [(a.query.term, a.query.job_type) for a in answers]
+    lines = {name: [] for name in names}
     for ext, found in merged.matches.items():
         if ext in wanted:
-            for query in dict.fromkeys(q for q, _ in found):
-                lines[query].append(ext)
-    picked, turns = set(), [iter(line) for line in lines]
+            for name in dict.fromkeys(names[q] for q, _ in found):
+                lines[name].append(ext)
+    picked, turns = set(), [iter(line) for line in lines.values()]
     while len(picked) < budget:
         for turn in turns:
             ext = next((e for e in turn if e not in picked), None)
@@ -658,9 +691,9 @@ def pick_new(merged: Merged, verdicts: list, known: set, queries: int, budget: O
 
 
 def _budget(search, plan) -> Optional[int]:
-    """The most new jobs a run may add; None for a one-query search, which results_wanted bounds
-    and which has nowhere to report what a budget left out."""
-    return (search.group_budget or DEFAULT_GROUP_BUDGET) if plan.grouped else None
+    """The most new jobs a run may add. A limit the user set always binds; without one, only a
+    search with several queries has one: results_wanted bounds the others."""
+    return search.group_budget or (DEFAULT_GROUP_BUDGET if plan.grouped else None)
 
 
 def _query_breakdown(plan, answers: list, merged: Merged, new_ids: set, counts: dict,
@@ -682,10 +715,12 @@ def _query_breakdown(plan, answers: list, merged: Merged, new_ids: set, counts: 
               "fetched": merged.fetched, "unique": unique, "new": len(new_ids), "known": 0,
               "duplicate": merged.fetched - unique, "filtered": 0, "over_budget": 0, **counts,
               "failed": sum(1 for e in entries if e["status"] == "failed")}
-    skipped = sum(1 for a in answers if a.boards and all(r["status"] == "skipped" for r in a.boards.values()))
+    asked_for = {(a.query.term, a.query.job_type) for a in answers
+                 if any(r["status"] != "skipped" for r in a.boards.values())}
+    skipped = sum(1 for q in plan.queries if (q.term, q.job_type) not in asked_for)
     notes = list(plan.notes) + list(notes)
     if skipped:
-        notes.append(f"{skipped} of {len(answers)} queries were not asked: the run ended first")
+        notes.append(f"{skipped} of {len(plan.queries)} queries were not asked: the run ended first")
     return {"totals": totals, "queries": entries, "notes": notes}
 
 
@@ -728,9 +763,10 @@ def _run_sync(search, proxy_url: str = None, shared=None) -> dict:
         breakdown = {s: {"seen": 0, "new": 0} for s in sources}
 
         plan = query_plan.expand(search)
-        requests = plan_requests(search, plan, proxy_url)
+        asking = replace(plan, queries=query_plan.in_turn(plan, _last_queries(search))) if plan.grouped else plan
+        requests = plan_requests(search, asking, proxy_url)
         logger.info(f"Running {'shared ' if shared is not None else ''}JobSpy search: {search.name} — "
-                    f"{len(requests)} {'query' if len(requests) == 1 else 'queries'}, sources={sources}")
+                    f"{len(plan.queries)} {'query' if len(plan.queries) == 1 else 'queries'}, sources={sources}")
         answers = fetch_answers(requests, shared, control)
         breakdown = _board_breakdown(answers, sources)
         merged = merge_answers(answers)
@@ -740,6 +776,8 @@ def _run_sync(search, proxy_url: str = None, shared=None) -> dict:
                   "duration": time.time() - start_time, "source_breakdown": breakdown}
         if control.stopped:
             result["stopped"] = True
+        if all(r["status"] == "cooldown" for a in answers for r in a.boards.values()):
+            result["not_asked"] = True
         if plan.grouped:
             result["error"] = _failure(answers)
         if merged.frame is None:
@@ -863,7 +901,7 @@ def _store(search, plan, answers, merged: Merged, breakdown: dict, result: dict,
     finally:
         db.close()
 
-    picked, over_budget = pick_new(merged, verdicts, existing_ids, len(answers), _budget(search, plan))
+    picked, over_budget = pick_new(merged, verdicts, existing_ids, answers, _budget(search, plan))
     # Per-board `seen` counted after filtering, so sum(seen) == jobs_found.
     jobs_found = sum(v.seen_ok for v in verdicts)
     if "site" in frame.columns:
@@ -972,7 +1010,7 @@ def _store(search, plan, answers, merged: Merged, breakdown: dict, result: dict,
 
         result.update(jobs_found=jobs_found, new_jobs=len(new_ids), ignored_jobs=ignored_jobs,
                       duration=time.time() - start_time)
-        if plan.grouped:
+        if plan.grouped or over_budget:
             wanted = len(kept)
             result["query_breakdown"] = _query_breakdown(
                 plan, answers, merged, new_ids,
@@ -984,6 +1022,8 @@ def _store(search, plan, answers, merged: Merged, breakdown: dict, result: dict,
         row = db.query(Search).filter(Search.id == search.id).first()
         if row:
             row.last_run_at = datetime.now(timezone.utc)
+        if control.stopped:     # while the descriptions were read, the longest part of many runs
+            result["stopped"] = True
         with control.committing(result):
             db.commit()
     finally:
@@ -1120,11 +1160,12 @@ def _describe(search, db, plan, answers, merged: Merged) -> dict:
                             else search.company_exclude or []),
         "jobs": jobs,
     }
-    if plan.grouped:
+    if _budget(search, plan) is not None:
         known = get_existing_external_ids(db)
         kept = {e for e, v in zip(merged.ids, verdicts) if v.kept}
-        new, over_budget = pick_new(merged, verdicts, known, len(answers), _budget(search, plan))
-        out["query_breakdown"] = _query_breakdown(
-            plan, answers, merged, new,
-            {"filtered": len(merged.ids) - len(kept), "over_budget": over_budget, "known": len(kept & known)})
+        new, over_budget = pick_new(merged, verdicts, known, answers, _budget(search, plan))
+        if plan.grouped or over_budget:
+            out["query_breakdown"] = _query_breakdown(
+                plan, answers, merged, new,
+                {"filtered": len(merged.ids) - len(kept), "over_budget": over_budget, "known": len(kept & known)})
     return out

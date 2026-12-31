@@ -108,8 +108,10 @@ def running(search_id, seconds: Optional[float] = None):
     control = RunControl(seconds)
     if key is not None:
         _active[key] = control
-        wanted = _stop_waiting.pop(key, None)
-        if wanted is not None and wanted == current_run_id():
+        # Another run (Run all, the schedule) may reach the search before the queued one does.
+        # The stop names the queued one, so it stays until that run starts.
+        if key in _stop_waiting and _stop_waiting[key] == current_run_id():
+            del _stop_waiting[key]
             control.stop()
     token = _current.set(control)
     try:

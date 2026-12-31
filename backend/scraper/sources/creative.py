@@ -64,7 +64,7 @@ _ARRANGEMENT = {"REMOTE": REMOTE, "HYBRID": HYBRID, "ONSITE": ONSITE}
 async def _gql(client: httpx.AsyncClient, url: str, query: str, variables: dict, headers=None) -> dict:
     resp = await client.post(url, json={"query": query, "variables": variables}, headers=headers)
     if resp.status_code >= 400:
-        raise BoardError(f"HTTP {resp.status_code} from {url}")
+        raise BoardError(f"HTTP {resp.status_code} from {url}", resp)
     body = resp.json()
     if body.get("errors"):
         raise BoardError("GraphQL: " + "; ".join(str(e.get("message"))[:160] for e in body["errors"][:2]))
@@ -99,7 +99,7 @@ async def _behance_headers(client: httpx.AsyncClient) -> dict:
         client.cookies.set("js_challenge_value", m.group(1), domain="www.behance.net")
         resp = await client.get(f"{_BEHANCE}/joblist")
     if resp.status_code >= 400:
-        raise BoardError(f"HTTP {resp.status_code}: Behance refused the job list page")
+        raise BoardError(f"HTTP {resp.status_code}: Behance refused the job list page", resp)
     token = str(uuid.uuid4())
     client.cookies.set("bcp", token, domain=".behance.net")
     return {"X-BCP": token, "X-Requested-With": "XMLHttpRequest",
@@ -253,7 +253,10 @@ def _wana_row(doc: dict) -> dict:
 async def _wana_list(client: httpx.AsyncClient, search: Search, limit: int) -> list:
     # The site's own config call hands every visitor this search-only key; the API host
     # sleeps when idle, so the first answer can take most of a minute.
-    cfg = (await client.get(_WANA_CONFIG, timeout=90)).json()
+    resp = await client.get(_WANA_CONFIG, timeout=90)
+    if resp.status_code >= 400:
+        raise BoardError(f"HTTP {resp.status_code} from the Wana Create configuration", resp)
+    cfg = resp.json()
     key, endpoint = cfg.get("api_key"), (cfg.get("endpoint") or "").rstrip("/")
     if not key or not endpoint.startswith("https://"):
         raise BoardError("Wana Create sent no search key")
@@ -267,7 +270,7 @@ async def _wana_list(client: httpx.AsyncClient, search: Search, limit: int) -> l
         resp = await client.get(f"{endpoint}/collections/jobs/documents/search",
                                 params=dict(params, page=page), headers={"X-TYPESENSE-API-KEY": key})
         if resp.status_code >= 400:
-            raise BoardError(f"HTTP {resp.status_code} from the Wana Create search")
+            raise BoardError(f"HTTP {resp.status_code} from the Wana Create search", resp)
         body = resp.json()
         hits = body.get("hits") or []
         rows += [_wana_row(h.get("document") or {}) for h in hits]
@@ -334,7 +337,7 @@ async def _ld_detail(client: httpx.AsyncClient, row: dict) -> str:
     """Fill `row` from the job page and return the page."""
     resp = await client.get(row["url"])
     if resp.status_code >= 400:
-        raise BoardError(f"HTTP {resp.status_code} from {row['url']}")
+        raise BoardError(f"HTTP {resp.status_code} from {row['url']}", resp)
     _apply_ld(row, _jobposting_ld(resp.text))
     return resp.text
 
@@ -357,7 +360,7 @@ async def _dribbble_list(client: httpx.AsyncClient, search: Search, limit: int) 
     """The keyword feed (about 50 newest). The feed item has no text; the job page's JSON-LD has it."""
     resp = await client.get(_DRIBBBLE_RSS, params={"keyword": term_of(search)})
     if resp.status_code >= 400:
-        raise BoardError(f"HTTP {resp.status_code} from the Dribbble feed")
+        raise BoardError(f"HTTP {resp.status_code} from the Dribbble feed", resp)
     rows = []
     for it in ET.fromstring(resp.content).findall("./channel/item"):
         m = _DRIBBBLE_TITLE.match(" ".join((it.findtext("title") or "").split()))
@@ -406,7 +409,7 @@ async def _artstation_list(client: httpx.AsyncClient, search: Search, limit: int
     for page in range(1, 6):
         resp = await client.get(_ARTSTATION_JOBS, params=dict(params, page=page))
         if resp.status_code >= 400:
-            raise BoardError(f"HTTP {resp.status_code} from the ArtStation jobs API")
+            raise BoardError(f"HTTP {resp.status_code} from the ArtStation jobs API", resp)
         jobs = resp.json().get("data") or []
         rows += [_artstation_row(j) for j in jobs]
         if len(jobs) < _ARTSTATION_PAGE or len(rows) >= limit:
@@ -424,7 +427,7 @@ async def _wwi_list(client: httpx.AsyncClient, search: Search, limit: int) -> li
     """The 100 newest indie game jobs; the feed takes no search, so the title filter narrows it."""
     resp = await client.get(_WWI_RSS)
     if resp.status_code >= 400:
-        raise BoardError(f"HTTP {resp.status_code} from the Work With Indies feed")
+        raise BoardError(f"HTTP {resp.status_code} from the Work With Indies feed", resp)
     rows = []
     for it in ET.fromstring(resp.content).findall("./channel/item"):
         m = _WWI_TITLE.match(" ".join((it.findtext("title") or "").split()))

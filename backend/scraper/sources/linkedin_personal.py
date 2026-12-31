@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.models.db import SessionLocal, Job, Search, get_existing_external_ids
 from backend.accounts.settings import get_setting
+from backend.scraper._shared import cooldown
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
 from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
@@ -759,11 +760,15 @@ async def _scrape_page_with_clicks(page, seen_ids: set, collection_name: str) ->
     return jobs
 
 
-async def _open_page(page, page_url: str, label: str, collected: list) -> bool:
+async def _open_page(page, page_url: str, label: str, collected: list, again: bool = False) -> bool:
     """Load one collection page. A failed load raises when no jobs are collected yet;
-    with jobs it returns False, and the caller stops and keeps them."""
+    with jobs it returns False, and the caller stops and keeps them. `again`: the second try
+    after a rate limit; a 429 now leaves LinkedIn Personal alone for a while (cooldown.py), for
+    this account only: LinkedIn refused its session, not the others'."""
     try:
-        await page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+        response = await page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+        if again:
+            cooldown.refused_by(cooldown.own_key("linkedin_personal"), response, served=bool(collected))
     except Exception as e:
         if not collected:
             raise
@@ -800,7 +805,7 @@ async def _scrape_collection(page, url: str, collection_name: str) -> list[dict]
 
         if await _handle_rate_limit(page, f"page {page_num + 1}"):
             rate_limit_hits += 1
-            if not await _open_page(page, page_url, f"{collection_name} page {page_num + 1}", all_jobs):
+            if not await _open_page(page, page_url, f"{collection_name} page {page_num + 1}", all_jobs, again=True):
                 break
             if await _check_rate_limit(page):
                 if rate_limit_hits >= 2 or not all_jobs:

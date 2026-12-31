@@ -25,7 +25,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from backend.analyzer.work_arrangement import HYBRID, ONSITE, REMOTE
 from backend.scraper._shared.html_text import html_to_text
 from backend.models.db import Search
-from backend.scraper._shared import job_boards
+from backend.scraper._shared import cooldown, job_boards
 from backend.scraper._shared.job_boards import Board, BoardError, annual_usd, employer_apply, make_row, pay_facts
 
 _SITE = "https://hiring.cafe"
@@ -133,8 +133,9 @@ async def _list(_client, search: Search, limit: int) -> list:
             resp = await session.get(page_url(url, page))
             if resp.status_code in (403, 429, 503):
                 if rows:
+                    cooldown.refused_by("hiring_cafe", resp, served=True)
                     break       # keep what the earlier pages gave
-                raise BoardError(f"hiring.cafe refused the request (HTTP {resp.status_code})")
+                raise BoardError(f"hiring.cafe refused the request (HTTP {resp.status_code})", resp)
             if resp.status_code >= 400:
                 raise BoardError(f"HTTP {resp.status_code} from hiring.cafe")
             props = page_data(resp.text)
@@ -163,13 +164,15 @@ async def _detail(_client, row: dict) -> None:
     can be read. Measured 2026-12-05: hiring.cafe had the text of every job tried, the employer
     readers of 4 in 14 (TCS, Workable, ClearCompany and BambooHR pages gave nothing)."""
     text = ""
-    if row.get("ref"):
+    if row.get("ref") and not cooldown.waiting(["hiring_cafe"]):
         try:
             async with _session() as session:
                 resp = await session.get(f"{_SITE}/api/job-description", params={"id": row["ref"]},
                                          headers={"Referer": f"{_SITE}/"})
             if resp.status_code == 200:
                 text = description_of(resp.json())
+            elif resp.status_code == 429:     # the other texts come from the employers' pages
+                cooldown.refused_by("hiring_cafe", resp, served=True)
         except Exception:
             text = ""
     if not text:

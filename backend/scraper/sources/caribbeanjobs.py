@@ -27,6 +27,7 @@ from backend.models.db import (
 from backend.accounts.settings import get_setting
 from backend.analyzer import salary_extractor
 from backend.analyzer.salary_extractor import extract_salary
+from backend.scraper._shared import cooldown
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored
 from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
@@ -48,6 +49,7 @@ _DETAIL_JITTER = 0.25
 # Test previews read at most this many detail pages, so one click can't fetch a hundred.
 PREVIEW_DETAIL_LIMIT = 20
 _DROP_PARAMS = {"page"}
+KEY = "caribbeanjobs"        # mode, Job.source and cooldown key
 _UA = "JobNavigator/1.0 (+https://github.com/vesaias/JobNavigator)"
 
 # The run error, Test error and health reason when the board answers with a Cloudflare
@@ -344,12 +346,13 @@ def _parse_detail(html: str, fallback: dict) -> dict:
 
 
 _RATE_LIMIT_TRIES = 3
+_RETRY_AFTER_CAP = 60.0      # seconds; a board that asks for more is left to a later run
 
 
 def _retry_after(resp) -> float:
     """The board's Retry-After in seconds (capped), or 0 when absent/unparseable."""
     try:
-        return min(float(resp.headers.get("Retry-After", "")), 60.0)
+        return min(float(resp.headers.get("Retry-After", "")), _RETRY_AFTER_CAP)
     except (TypeError, ValueError):
         return 0.0
 
@@ -359,7 +362,7 @@ async def _get(client: httpx.AsyncClient, url: str, params: dict | None = None):
     the run. The last response is returned either way; the caller raises for non-200."""
     resp = await client.get(url, params=params)
     for attempt in range(_RATE_LIMIT_TRIES - 1):
-        if resp.status_code != 429:
+        if resp.status_code != 429 or cooldown.waits_longer(resp, _RETRY_AFTER_CAP):
             return resp
         wait = _retry_after(resp) or 5.0 * (2 ** attempt)
         logger.warning(f"caribbeanjobs rate-limited (429); waiting {wait:.0f}s")
@@ -379,6 +382,7 @@ async def _fetch_keyword(client: httpx.AsyncClient, base: dict, keyword: str, wa
         if keyword:
             params["Keywords"] = keyword
         resp = await _get(client, LIST_URL, params=params)
+        cooldown.refused_by(KEY, resp, served=bool(out))
         if _is_cloudflare_challenge(resp):
             raise CloudflareChallenge(resp.status_code)
         resp.raise_for_status()
@@ -389,6 +393,7 @@ async def _fetch_keyword(client: httpx.AsyncClient, base: dict, keyword: str, wa
         out.extend(_parse_card(c) for c in cards)
         if not soup.select_one('link[rel="next"]'):
             break
+    cooldown.answered(KEY)
     return out[:wanted] if wanted > 0 else []
 
 
@@ -436,6 +441,8 @@ async def _fetch_details(client: httpx.AsyncClient, candidates: list[dict], cach
     sem = asyncio.Semaphore(_DETAIL_CONCURRENCY)
     details: dict[str, dict] = {}
     halt = {} if halt is None else halt
+    if not halt.get("reason") and cooldown.waiting([KEY]):
+        halt["reason"] = "left alone after an earlier refusal"   # its listing was read before that
 
     async def one(job: dict) -> None:
         if cache is not None and job["url"] in cache:
@@ -453,6 +460,7 @@ async def _fetch_details(client: httpx.AsyncClient, candidates: list[dict], cach
                     if not halt.get("reason"):
                         logger.warning(f"caribbeanjobs job pages {stop}; "
                                        f"the remaining job pages wait for the next run")
+                        cooldown.refused_by(KEY, resp, served=True)
                     halt["reason"] = stop
                     return
                 if resp.status_code == 200:

@@ -68,6 +68,7 @@ PREVIEW_LIMIT = 20
 MAX_RESULTS = 200
 _WAIT_STEP = 60          # the API holds one status request open for 60 s at most
 _MAX_WAIT = 15 * 60      # a run still going after this is aborted, so it stops billing
+_ABORT_TIMEOUT = 10      # seconds to tell Apify that nobody waits for a run any more
 _TERMINAL = {"SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"}
 # Spend cap per run (maxTotalChargeUsd): results × the board's price × a margin for
 # start and compute charges, never below a few cents, never above the ceiling.
@@ -530,26 +531,47 @@ async def _call(client: httpx.AsyncClient, method: str, path: str, **kw) -> dict
     return resp.json()
 
 
+async def _abort_started(client: httpx.AsyncClient, start: asyncio.Future) -> None:
+    """Abort the run that `start`, the request which starts it, returns."""
+    try:
+        run = (await asyncio.wait_for(start, _ABORT_TIMEOUT))["data"]
+    except (ApifyError, httpx.HTTPError):
+        return      # it never started
+    except asyncio.TimeoutError:
+        logger.warning("Apify did not say which run it had started; its own time limit and charge cap end it")
+        return
+    if run.get("status") in _TERMINAL:
+        return
+    try:
+        await _call(client, "POST", f"/actor-runs/{run['id']}/abort", timeout=_ABORT_TIMEOUT)
+    except (ApifyError, httpx.HTTPError) as e:
+        logger.warning(f"Apify abort of run {run['id']} failed: {type(e).__name__}: {e}")
+
+
 async def _run_actor(client: httpx.AsyncClient, actor: str, body: dict, limit: int,
                      max_charge_usd: float = _MAX_CHARGE_USD) -> list:
     """Start the actor, wait for it, return its dataset items (at most `limit`)."""
     # maxItems caps what a pay-per-result actor may charge for, whatever its input says;
     # maxTotalChargeUsd caps the money whatever the actor bills for; timeout makes the
     # platform end the run at our own deadline even if this process dies mid-poll.
-    run = (await _call(client, "POST", f"/acts/{actor.replace('/', '~')}/runs",
-                       params={"maxItems": limit, "maxTotalChargeUsd": max_charge_usd,
-                               "timeout": _MAX_WAIT},
-                       json=body))["data"]
-    deadline = time.monotonic() + _MAX_WAIT
-    while run.get("status") not in _TERMINAL:
-        if time.monotonic() > deadline:
-            try:
-                await _call(client, "POST", f"/actor-runs/{run['id']}/abort")
-            except (ApifyError, httpx.HTTPError) as e:
-                logger.warning(f"Apify abort of run {run['id']} failed: {e}")
-            raise ApifyError(f"run {run['id']} took longer than {_MAX_WAIT // 60} min and was aborted")
-        run = (await _call(client, "GET", f"/actor-runs/{run['id']}",
-                           params={"waitForFinish": _WAIT_STEP}))["data"]
+    start = asyncio.ensure_future(_call(
+        client, "POST", f"/acts/{actor.replace('/', '~')}/runs",
+        params={"maxItems": limit, "maxTotalChargeUsd": max_charge_usd, "timeout": _MAX_WAIT},
+        json=body))
+    try:
+        # Shielded: a stop that arrives during this request must still learn which run it started.
+        run = (await asyncio.shield(start))["data"]
+        deadline = time.monotonic() + _MAX_WAIT
+        while run.get("status") not in _TERMINAL:
+            if time.monotonic() > deadline:
+                raise ApifyError(f"run {run['id']} took longer than {_MAX_WAIT // 60} min and was aborted")
+            run = (await _call(client, "GET", f"/actor-runs/{run['id']}",
+                               params={"waitForFinish": _WAIT_STEP}))["data"]
+    except (asyncio.CancelledError, ApifyError, httpx.HTTPError):
+        # A user's stop, the run's timeout, a shutdown or a status that could not be read: nobody
+        # will read the results, so Apify must not go on collecting, and billing, them.
+        await asyncio.shield(_abort_started(client, start))
+        raise
     if run["status"] != "SUCCEEDED":
         detail = run.get("statusMessage") or ""
         raise ApifyError(f"run {run['id']} {run['status']}" + (f": {detail[:200]}" if detail else ""))

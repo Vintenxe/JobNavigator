@@ -17,7 +17,7 @@ from backend.scraper._shared.postings import resolve_short_links
 from backend.scraper._shared.sightings import Seen, report_sightings
 from backend.scraper._shared.browser import _get_browser, _new_page, _close_page, guarded_goto
 from backend.scraper._shared.filters import _apply_company_filters, include_hit
-from backend.scraper._shared import levels_jobs
+from backend.scraper._shared import cooldown, levels_jobs
 from backend.scraper._shared.link_kinds import EASY_APPLY
 from backend.scraper._shared.urls import host_matches
 
@@ -281,7 +281,9 @@ async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pag
     try:
         page = await _new_page(browser)
         response = await guarded_goto(page, _listing_url(url), wait_until="domcontentloaded", timeout=45000)
+        cooldown.refused_by("levels_fyi", response)
         _check_listing(response.status if response else None, await page.title())
+        cooldown.answered("levels_fyi")
 
         # Wait for job cards to render (client-side decryption + React render)
         try:

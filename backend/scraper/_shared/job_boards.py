@@ -30,6 +30,7 @@ from backend.accounts.settings import get_setting
 from backend.analyzer.work_arrangement import HYBRID, ONSITE, REMOTE
 from backend.countries import normalize_country, split_country_suffix, supported_countries
 from backend.models.db import SessionLocal, Job, Search, get_existing_external_ids
+from backend.scraper._shared import cooldown
 from backend.scraper._shared.analysis import analyze_inline, prefetch_h1b
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored
 from backend.scraper._shared.filters import (build_search_exclude_sets, company_included,
@@ -50,7 +51,20 @@ _DETAIL_CONCURRENCY = 3
 
 
 class BoardError(Exception):
-    """A board failure the run history shows as is."""
+    """A board failure the run history shows as is. `response` is the HTTP answer it was read
+    from: a 429 or 403 leaves the board alone for a while (cooldown.py)."""
+
+    def __init__(self, message: str, response=None):
+        super().__init__(message)
+        self.response = response
+
+
+class NoneAsked(BoardError):
+    """Every board of the search is waiting after a refusal; `breakdown` says until when."""
+
+    def __init__(self, breakdown: dict):
+        super().__init__("No board was asked: each one refused an earlier request and is left alone for a while")
+        self.breakdown = breakdown
 
 
 class PartialListing(BoardError):
@@ -204,16 +218,24 @@ def _error_text(e: BaseException) -> str:
 
 async def _collect(client: httpx.AsyncClient, search: Search, boards: dict, limit: int) -> tuple[list, dict]:
     """Every board concurrently: (unique rows, breakdown). A failed board writes `error` into
-    its breakdown row and the others still count."""
+    its breakdown row and the others still count. A board that refused lately is not asked, and
+    one that refuses now is left alone by the next runs."""
     if not boards:
         raise BoardError("no board selected")
-    keys = list(boards)
+    waiting = cooldown.waiting(list(boards))
+    left_out = {k: {"seen": 0, "new": 0, "error": cooldown.cooldown_text(waiting[k])} for k in boards if k in waiting}
+    keys = [k for k in boards if k not in waiting]
+    if not keys:
+        raise NoneAsked(left_out)
     outcomes = await asyncio.gather(*(boards[k].listing(client, search, limit) for k in keys),
                                     return_exceptions=True)
-    breakdown, rows, seen = {}, [], set()
+    breakdown, rows, seen = left_out, [], set()
     for key, outcome in zip(keys, outcomes):
         breakdown[key] = {"seen": 0, "new": 0}
-        if isinstance(outcome, BaseException):
+        if not isinstance(outcome, BaseException):
+            cooldown.answered(key)
+        else:
+            cooldown.refused_by(key, getattr(outcome, "response", None))
             breakdown[key]["error"] = _error_text(outcome)
             logger.warning(f"{key} for '{search.name}' failed: {breakdown[key]['error']}")
             if not isinstance(outcome, PartialListing):
@@ -230,17 +252,26 @@ async def _collect(client: httpx.AsyncClient, search: Search, boards: dict, limi
 
 async def _fill_details(client: httpx.AsyncClient, rows: list, boards: dict) -> None:
     """Run the board's detail query for each row that needs one. A row whose query fails
-    keeps its listing fields and gets `detail_error`."""
+    keeps its listing fields and gets `detail_error`. After a 429 the board's other pages are
+    not asked for; a 403 may be about one page, so only the listing's counts as a refusal."""
     sem = asyncio.Semaphore(_DETAIL_CONCURRENCY)
+    limited = set()
 
     async def one(r):
         detail = boards[r["source"]].detail
         if detail is None:
             return
         async with sem:
+            if r["source"] in limited:
+                r["detail_error"] = "not asked: the board had just answered HTTP 429"
+                return
             try:
                 await detail(client, r)
             except Exception as e:
+                response = getattr(e, "response", None)
+                if getattr(response, "status_code", None) == 429 and r["source"] not in limited:
+                    limited.add(r["source"])
+                    cooldown.refused_by(r["source"], response, served=True)
                 r["detail_error"] = _error_text(e)
                 logger.warning(f"{r['source']} detail failed for {r['url']}: {r['detail_error']}")
     await asyncio.gather(*(one(r) for r in rows))
@@ -392,8 +423,9 @@ async def run(search: Search, boards: dict, mounts=None) -> dict:
         logger.error(f"{mode} scrape failed for '{search.name}': {msg}")
         from backend.activity import log_activity
         log_activity("scrape", f"{mode} '{search.name}' failed: {msg}")
-        return {"jobs_found": 0, "new_jobs": 0, "error": msg, "duration": duration,
-                "source_breakdown": breakdown}
+        failed = {"jobs_found": 0, "new_jobs": 0, "error": msg, "duration": duration,
+                  "source_breakdown": breakdown}
+        return {**failed, "source_breakdown": e.breakdown, "not_asked": True} if isinstance(e, NoneAsked) else failed
 
 
 def _store(db, job: Job, ext_id: str, existing_ids: set, r: dict) -> bool:

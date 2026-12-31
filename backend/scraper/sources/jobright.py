@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.models.db import SessionLocal, Job, Search, get_existing_external_ids
 from backend.accounts.settings import get_setting, set_setting
+from backend.scraper._shared import cooldown
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
 from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
@@ -140,15 +141,17 @@ async def _fetch_recommendations(session_id: str, position: int, count: int = 20
             if resp.status_code == 401:
                 raise SessionExpiredError("Jobright returned 401 — session expired")
             if resp.status_code in (403, 429):
-                if attempt < MAX_RETRIES:
+                if attempt < MAX_RETRIES and not cooldown.waits_longer(resp, RETRY_BACKOFF[attempt]):
                     wait = RETRY_BACKOFF[attempt]
                     logger.warning(f"Jobright {resp.status_code} at position={position}, waiting {wait}s (retry {attempt + 1}/{MAX_RETRIES})")
                     await asyncio.sleep(wait)
                     continue
                 else:
                     logger.error(f"Jobright {resp.status_code} at position={position}, retries exhausted — stopping pagination")
+                    cooldown.refused_by(cooldown.own_key("jobright"), resp, served=position > 0)
                     return None  # signal caller to stop
             resp.raise_for_status()
+            cooldown.answered(cooldown.own_key("jobright"))
             data = resp.json()
             if not data.get("success"):
                 msg = data.get("message", "")
@@ -176,6 +179,8 @@ async def _fetch_search_ssr(keyword: str, location: str = "") -> tuple[list[dict
 
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.get(f"{SITE_BASE}/jobs/search", params=params)
+        if not cooldown.refused_by(cooldown.own_key("jobright"), resp):
+            cooldown.answered(cooldown.own_key("jobright"))
         resp.raise_for_status()
 
         match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', resp.text, re.DOTALL)
@@ -324,7 +329,7 @@ async def run(search: Search) -> dict:
                 search.location or "",
             )
             all_jobs = [_parse_job(r) for r in raw_list]
-            logger.info(f"Jobright search '{search.search_term}': {len(all_jobs)} jobs (total: {total})")
+            logger.info(f"Jobright search '{search.name}': {len(all_jobs)} jobs (total: {total})")
         else:
             # Paginate with a delay between pages; refresh=true on the first page forces
             # Jobright to regenerate its pool (cache empties after prior scrapes).

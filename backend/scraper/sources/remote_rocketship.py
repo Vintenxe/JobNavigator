@@ -30,7 +30,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from backend.analyzer.work_arrangement import HYBRID, ONSITE, REMOTE
 from backend.models.db import Search
-from backend.scraper._shared import job_boards
+from backend.scraper._shared import cooldown, job_boards
 from backend.scraper._shared.job_boards import Board, BoardError, annual_usd, employer_apply, make_row, pay_facts
 
 SITE_HOSTS = ("remoterocketship.com",)
@@ -149,8 +149,9 @@ async def _list(_client, search: Search, limit: int) -> list:
             resp = await session.get(page_url(url, page))
             if resp.status_code in (403, 429, 503):
                 if rows:
+                    cooldown.refused_by("remote_rocketship", resp, served=True)
                     break       # keep what the earlier pages gave
-                raise BoardError(f"Remote Rocketship refused the request (HTTP {resp.status_code})")
+                raise BoardError(f"Remote Rocketship refused the request (HTTP {resp.status_code})", resp)
             if resp.status_code >= 400:
                 raise BoardError(f"HTTP {resp.status_code} from Remote Rocketship")
             jobs = page_data(resp.text).get("initialJobOpenings") or []
