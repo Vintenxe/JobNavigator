@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.models.db import SessionLocal, Job, Search, get_existing_external_ids
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
+from backend.scraper._shared.errors import clean_error_text
 from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
@@ -387,7 +388,7 @@ async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pag
                     break
 
             except Exception as e:
-                logger.warning(f"levels.fyi pagination error: {e}")
+                logger.warning(f"levels.fyi pagination error: {clean_error_text(e)}")
                 break
 
             if page_count == 0 and page_num > 2:
@@ -450,7 +451,7 @@ async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pag
     except LevelsFyiPageError:
         raise
     except Exception as e:
-        logger.error(f"levels.fyi scraper error: {e}")
+        logger.error(f"levels.fyi scraper error: {clean_error_text(e)}")
         if debug:
             rejected.append({"title": "(error)", "url": url, "company": "", "reason": str(e)})
     finally:
@@ -718,12 +719,13 @@ async def run(search: Search, shared=None) -> dict:
 
     except Exception as e:
         duration = time.time() - start_time
-        logger.error(f"levels.fyi scrape failed for '{search.name}': {e}")
+        error = clean_error_text(e, limit=500) or type(e).__name__
+        logger.error(f"levels.fyi scrape failed for '{search.name}': {error}")
 
         from backend.activity import log_activity
-        log_activity("scrape", f"levels.fyi '{search.name}' failed: {e}")
+        log_activity("scrape", f"levels.fyi '{search.name}' failed: {error}")
 
-        return {"jobs_found": 0, "new_jobs": 0, "error": str(e), "duration": duration}
+        return {"jobs_found": 0, "new_jobs": 0, "error": error, "duration": duration}
     finally:
         if browser:
             await browser.close()

@@ -5,7 +5,7 @@ import logging
 from urllib.parse import parse_qs, unquote, urlparse
 
 from backend.scraper._shared.filters import _validate_job
-from backend.scraper._shared.url_safety import public_client
+from backend.scraper._shared.url_safety import loggable_url, public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.oracle_hcm")
 
@@ -126,7 +126,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
 
             resp = await client.get(api_url)
             if resp.status_code != 200:
-                logger.warning(f"Oracle HCM API returned {resp.status_code} for {api_origin}/.../{site}")
+                logger.warning(f"Oracle HCM API returned {resp.status_code} for {loggable_url(api_origin)}/.../{site}")
                 if debug:
                     rejected.append({"title": "(none)", "url": url, "selector": "oracle_hcm_api",
                                      "reason": f"HTTP {resp.status_code}"})
@@ -134,7 +134,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
             try:
                 data = json.loads(resp.text)
             except (ValueError, json.JSONDecodeError):
-                logger.warning(f"Oracle HCM: invalid JSON from {api_origin}/.../{site}")
+                logger.warning(f"Oracle HCM: invalid JSON from {loggable_url(api_origin)}/.../{site}")
                 break
 
             items = data.get("items", [])
@@ -170,7 +170,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
             if offset >= total or len(req_list) == 0:
                 break
 
-    logger.info(f"Oracle HCM: fetched {len(jobs)} jobs from {api_origin}/.../{site}")
+    logger.info(f"Oracle HCM: fetched {len(jobs)} jobs from {loggable_url(api_origin)}/.../{site}")
     if debug:
         return jobs, rejected
     return jobs

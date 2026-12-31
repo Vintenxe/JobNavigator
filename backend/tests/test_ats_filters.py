@@ -67,8 +67,9 @@ def test_greenhouse_reads_an_encoded_space_in_a_department_id():
     assert depts == {4030}
 
 
-def test_greenhouse_warns_once_per_url_naming_the_url_and_the_values(caplog):
-    """Two unreadable values, one warning — the line names the URL and both."""
+def test_greenhouse_warns_once_per_url_naming_the_board_and_the_parameter(caplog):
+    """Two unreadable values, one warning: the line names the board, the parameter and how many,
+    not the address's query, which holds the user's filters."""
     from backend.scraper.ats.greenhouse import _parse_greenhouse_url
     url = "https://job-boards.greenhouse.io/acme/?offices[]=abc&offices[]=x-1&departments[]=7"
     with caplog.at_level(logging.WARNING, logger="jobnavigator.scraper.ats.greenhouse"):
@@ -79,8 +80,9 @@ def test_greenhouse_warns_once_per_url_naming_the_url_and_the_values(caplog):
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     message = warnings[0].getMessage()
-    assert url in message
-    assert "abc" in message and "x-1" in message
+    assert "https://job-boards.greenhouse.io/acme/" in message
+    assert "2 unreadable" in message and "offices[]" in message
+    assert "abc" not in message and "x-1" not in message
 
 
 def test_greenhouse_says_nothing_when_every_id_reads():

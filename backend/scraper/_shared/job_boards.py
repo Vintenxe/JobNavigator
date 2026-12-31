@@ -34,6 +34,7 @@ from backend.models.db import SessionLocal, Job, Search, get_existing_external_i
 from backend.scraper._shared import cooldown
 from backend.scraper._shared.analysis import analyze_inline, prefetch_h1b
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored
+from backend.scraper._shared.errors import clean_error_text
 from backend.scraper._shared.filters import (build_search_exclude_sets, company_included,
                                              search_title_filters, title_kept)
 from backend.scraper._shared.job_facts import apply_job_facts
@@ -41,6 +42,7 @@ from backend.scraper._shared.link_kinds import EASY_APPLY, _on_board
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
 from backend.scraper._shared.sightings import FILTER, Seen, report_sightings
+from backend.scraper._shared.url_safety import public_client
 
 logger = logging.getLogger("jobnavigator.job_boards")
 
@@ -199,8 +201,8 @@ def too_old(r: dict, hours_old) -> Optional[str]:
 
 
 def http_client(mounts=None) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=httpx.Timeout(30), follow_redirects=True, mounts=mounts,
-                             headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+    """The boards' client: job links and redirects come from the boards, so it is the checked one."""
+    return public_client(mounts=mounts, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
 
 
 def _defer_over_budget(fresh: list, breakdown: dict, boards: dict) -> list:
@@ -234,7 +236,7 @@ def _defer_failed_details(fresh: list, breakdown: dict) -> list:
 
 
 def _error_text(e: BaseException) -> str:
-    return str(e) if isinstance(e, BoardError) else f"{type(e).__name__}: {e}"[:200]
+    return str(e) if isinstance(e, BoardError) else clean_error_text(f"{type(e).__name__}: {e}")
 
 
 async def _collect(client: httpx.AsyncClient, search: Search, boards: dict, limit: int) -> tuple[list, dict]:

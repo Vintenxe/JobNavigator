@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 from backend.scraper._shared.browser import _get_browser, _new_page, _close_page, guarded_goto
 from backend.scraper._shared.filters import _validate_job
+from backend.scraper._shared.url_safety import loggable_url
 from backend.analyzer.location import CA_REGIONS, COUNTRY_NAMES, US_REGIONS, fold
 
 logger = logging.getLogger("jobnavigator.scraper.ats.generic")
@@ -290,7 +291,7 @@ async def _card_location(el, title: str):
 async def _setup_route_blocks(page):
     """Block unwanted endpoints (e.g. eightfold similar_positions widget)."""
     async def _block_handler(route):
-        logger.info(f"Blocked request: {route.request.url}")
+        logger.info(f"Blocked request: {loggable_url(route.request.url)}")
         await route.abort()
     await page.route(re.compile(r"similar_positions"), _block_handler)
 

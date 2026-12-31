@@ -1,33 +1,24 @@
 """A JobSpy board that hard-fails must not look like one that found nothing. jobspy (1.4+) names
 each failed board in `jobs_df.attrs["errors"]`; these tests pin the per-source breakdown, warning
 flag and run summary built from it."""
-import sys
-import types
-
 import pytest
 
 from backend.models.db import ScrapeLog, Search
 
 
-def _fake_jobspy(rows, errors=None, warnings=None):
-    """Install a stand-in jobspy module whose scrape_jobs returns rows, with the board errors and
-    warnings in `attrs` the way the real library (1.4+) reports them."""
+def _fake_jobspy(monkeypatch, rows, errors=None, warnings=None):
+    """jobspy.scrape_jobs returns `rows`, with the board errors and warnings in `attrs` the way the
+    real library (1.4+) reports them. The real package stays loaded (compose_location() reads
+    jobspy.model) and pytest puts its scrape_jobs back."""
+    import jobspy
     import pandas as pd
-
-    # compose_location() imports jobspy.model; load the real one before the
-    # stand-in shadows the package, so this file also passes when run alone.
-    import jobspy.model  # noqa: F401
 
     def scrape_jobs(**kwargs):
         df = pd.DataFrame(rows)
         df.attrs = {"errors": dict(errors or {}), "warnings": dict(warnings or {})}
         return df
 
-    mod = types.ModuleType("jobspy")
-    mod.scrape_jobs = scrape_jobs
-    mod.model = sys.modules["jobspy.model"]
-    sys.modules["jobspy"] = mod
-    return mod
+    monkeypatch.setattr(jobspy, "scrape_jobs", scrape_jobs)
 
 
 def _row(site, title, company, url):
@@ -71,7 +62,7 @@ LINKEDIN_JOB_TYPE_WARNING = "job_type isn't supported, ignoring it"
 def test_breakdown_counts_each_board(test_db, monkeypatch):
     from backend.scraper.sources.jobspy import _run_sync
 
-    _fake_jobspy([
+    _fake_jobspy(monkeypatch, [
         _row("indeed", "Program Manager", "Acme", "https://indeed.test/a"),
         _row("indeed", "Delivery Manager", "Acme", "https://indeed.test/b"),
         _row("linkedin", "Product Manager", "Beta", "https://linkedin.test/c"),
@@ -91,7 +82,7 @@ def test_breakdown_records_a_refused_board(test_db, monkeypatch):
     """Each failed board is recorded; an undiagnosed HTTP failure is condensed to its status code."""
     from backend.scraper.sources.jobspy import GOOGLE_BLOCKED, _run_sync
 
-    _fake_jobspy([_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")],
+    _fake_jobspy(monkeypatch, [_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")],
                  errors={"linkedin": RATE_LIMITED, "google": GOOGLE_NO_DATA})
     search = _search(test_db, ["indeed", "linkedin", "google"])
 
@@ -140,7 +131,7 @@ def test_google_that_returned_rows_records_no_error(test_db, monkeypatch):
     """A Google board that returned rows was not blocked; a "no job data" error came from a later page."""
     from backend.scraper.sources.jobspy import _run_sync
 
-    _fake_jobspy([_row("google", "Program Manager", "Acme", "https://google.test/a")],
+    _fake_jobspy(monkeypatch, [_row("google", "Program Manager", "Acme", "https://google.test/a")],
                  errors={"google": GOOGLE_NO_DATA})
     result = _run_sync(_search(test_db, ["google"]))
 
@@ -154,12 +145,12 @@ def test_google_that_returned_rows_records_no_error(test_db, monkeypatch):
     [],  # every board failed: the early return
     [_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")],
 ])
-async def test_the_test_run_reports_each_failed_board(test_db, rows):
+async def test_the_test_run_reports_each_failed_board(test_db, rows, monkeypatch):
     """Before this, a failed board simply disappeared from the Test run result."""
     from backend.api.routes_searches import test_search
     from backend.scraper.sources.jobspy import GOOGLE_BLOCKED, ZIP_RECRUITER_REDIRECTED
 
-    _fake_jobspy(rows, errors={"zip_recruiter": ZIP_REDIRECTED, "google": GOOGLE_NO_DATA})
+    _fake_jobspy(monkeypatch, rows, errors={"zip_recruiter": ZIP_REDIRECTED, "google": GOOGLE_NO_DATA})
     search = _search(test_db, ["indeed", "zip_recruiter", "google"])
 
     out = await test_search(str(search.id), db=test_db)
@@ -172,10 +163,10 @@ async def test_the_test_run_reports_each_failed_board(test_db, rows):
 
 
 @pytest.mark.asyncio
-async def test_the_test_run_reports_only_boards_it_asked_for(test_db):
+async def test_the_test_run_reports_only_boards_it_asked_for(test_db, monkeypatch):
     from backend.api.routes_searches import test_search
 
-    _fake_jobspy([_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")],
+    _fake_jobspy(monkeypatch, [_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")],
                  errors={"zip_recruiter": ZIP_FORBIDDEN})
     search = _search(test_db, ["linkedin", "indeed"])
 
@@ -189,7 +180,7 @@ def test_a_run_reports_only_boards_it_asked_for(test_db, monkeypatch):
     """The scheduled path merges errors with setdefault, so it would add a foreign board too."""
     from backend.scraper.sources.jobspy import _run_sync
 
-    _fake_jobspy([_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")],
+    _fake_jobspy(monkeypatch, [_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")],
                  errors={"zip_recruiter": ZIP_FORBIDDEN})
 
     result = _run_sync(_search(test_db, ["indeed"]))
@@ -201,7 +192,7 @@ def test_a_run_reports_only_boards_it_asked_for(test_db, monkeypatch):
 def test_breakdown_records_an_indeed_failure(test_db, monkeypatch):
     from backend.scraper.sources.jobspy import _run_sync
 
-    _fake_jobspy([_row("linkedin", "Product Manager", "Beta", "https://linkedin.test/c")],
+    _fake_jobspy(monkeypatch, [_row("linkedin", "Product Manager", "Beta", "https://linkedin.test/c")],
                  errors={"indeed": "response status code 503"})
     search = _search(test_db, ["indeed", "linkedin"])
 
@@ -217,6 +208,7 @@ def test_a_board_warning_does_not_fail_it(test_db, monkeypatch):
     from backend.scraper.sources.jobspy import _run_sync
 
     _fake_jobspy(
+        monkeypatch,
         [_row("linkedin", "Product Manager", "Beta", "https://linkedin.test/c"),
          _row("indeed", "Program Manager", "Acme", "https://indeed.test/a")],
         warnings={"linkedin": [LINKEDIN_JOB_TYPE_WARNING, "empty page at start=25"]},
@@ -242,7 +234,7 @@ def test_a_run_with_a_dropped_country_says_so(test_db, monkeypatch):
     """jobspy 1.4 dropped ten countries with no Indeed site; such a search fails with a reason."""
     from backend.scraper.sources.jobspy import _run_sync
 
-    _fake_jobspy([_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")])
+    _fake_jobspy(monkeypatch, [_row("indeed", "Program Manager", "Acme", "https://indeed.test/a")])
     result = _run_sync(_search(test_db, ["indeed"], country="bulgaria"))
 
     assert result["new_jobs"] == 0
@@ -250,11 +242,11 @@ def test_a_run_with_a_dropped_country_says_so(test_db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_test_run_with_a_dropped_country_is_a_400(test_db):
+async def test_the_test_run_with_a_dropped_country_is_a_400(test_db, monkeypatch):
     from fastapi import HTTPException
     from backend.api.routes_searches import test_search
 
-    _fake_jobspy([])
+    _fake_jobspy(monkeypatch, [])
     search = _search(test_db, ["indeed"], country="bulgaria")
     with pytest.raises(HTTPException) as exc:
         await test_search(str(search.id), db=test_db)
@@ -340,7 +332,7 @@ def test_a_board_whose_rows_the_filter_rejects_is_not_reported_empty(test_db, mo
     from backend.scraper.sources.jobspy import _run_sync
 
     rows = [_row("google", f"Recruiter {i}", "Acme", f"https://google.test/{i}") for i in range(12)]
-    _fake_jobspy(rows)
+    _fake_jobspy(monkeypatch, rows)
     search = _search(test_db, ["google"])
     search.title_include_keywords = ["program manager"]     # rejects all 12
     test_db.commit()
@@ -365,11 +357,10 @@ def test_a_frame_without_a_site_column_reports_no_evidence(test_db, monkeypatch)
     from backend.scraper.orchestrator import empty_sources
     from backend.scraper.sources.jobspy import _run_sync
 
-    mod = _fake_jobspy([])
     rows = [_row("indeed", "Program Manager", "Acme", "https://indeed.test/a"),
             _row("linkedin", "Product Manager", "Beta", "https://linkedin.test/b")]
     frame = pd.DataFrame(rows).drop(columns=["site"])
-    mod.scrape_jobs = lambda **kwargs: frame
+    monkeypatch.setattr("jobspy.scrape_jobs", lambda **kwargs: frame)
     search = _search(test_db, ["indeed", "linkedin"])
 
     result = _run_sync(search)
@@ -385,7 +376,7 @@ def test_an_empty_frame_is_evidence_that_every_board_returned_nothing(test_db, m
     from backend.scraper.orchestrator import empty_sources
     from backend.scraper.sources.jobspy import _run_sync
 
-    _fake_jobspy([])
+    _fake_jobspy(monkeypatch, [])
     search = _search(test_db, ["indeed", "linkedin"])
 
     result = _run_sync(search)
@@ -402,7 +393,7 @@ def test_a_board_that_returned_nothing_is_still_reported_empty(test_db, monkeypa
     from backend.scraper.orchestrator import empty_sources
     from backend.scraper.sources.jobspy import _run_sync
 
-    _fake_jobspy([_row("linkedin", "Program Manager", "Beta", "https://linkedin.test/a")])
+    _fake_jobspy(monkeypatch, [_row("linkedin", "Program Manager", "Beta", "https://linkedin.test/a")])
     search = _search(test_db, ["indeed", "linkedin"])
 
     result = _run_sync(search)

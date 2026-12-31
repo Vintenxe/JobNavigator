@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 from backend.scraper._shared.browser import _USER_AGENT
 from backend.scraper._shared.filters import _validate_job
-from backend.scraper._shared.errors import raise_if_board_gone
+from backend.scraper._shared.errors import clean_error_text, raise_if_board_gone
 from backend.scraper._shared.urls import host_matches
 from backend.scraper._shared.url_safety import public_client
 
@@ -91,9 +91,9 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
                     )
                     if m:
                         loc_names.add(m.group(1))
-                logger.info(f"Ashby: resolved groups={group_names}, locs={loc_names}")
+                logger.info(f"Ashby: resolved {len(group_names)} group and {len(loc_names)} location names")
             except Exception as e:
-                logger.warning(f"Ashby: could not resolve filter names: {e}")
+                logger.warning(f"Ashby: could not resolve filter names: {clean_error_text(e)}")
 
         for posting in data.get("jobs", []):
             if not posting.get("isListed", True):

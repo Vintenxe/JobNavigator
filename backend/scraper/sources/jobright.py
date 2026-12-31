@@ -14,7 +14,9 @@ from backend.models.db import SessionLocal, Job, Search, get_existing_external_i
 from backend.accounts.settings import get_setting, set_setting
 from backend.scraper._shared import cooldown
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
+from backend.scraper._shared.errors import clean_error_text
 from backend.scraper._shared.job_facts import apply_job_facts
+from backend.scraper._shared.url_safety import size_cap
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
 from backend.scraper._shared.sightings import Seen, report_sightings
@@ -38,6 +40,12 @@ MAX_RETRIES = 3
 RETRY_BACKOFF = [15, 45, 90]  # seconds to wait on each retry
 
 
+def _client(timeout: float = 30) -> httpx.AsyncClient:
+    """Only Jobright's own two hosts are asked, and a redirect is not followed: these requests
+    carry the login or the session cookie."""
+    return httpx.AsyncClient(timeout=timeout, follow_redirects=False, event_hooks=size_cap())
+
+
 def _get_setting(db, key, default=""):
     return get_setting(db, key, default)
 
@@ -49,7 +57,7 @@ def _save_setting(db, key, value):
 
 async def _login(email: str, password: str) -> str:
     """Log in to Jobright.ai and return SESSION_ID cookie."""
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with _client() as client:
         resp = await client.post(
             f"{API_BASE}/swan/auth/login/pwd",
             json={"email": email, "password": password},
@@ -89,7 +97,7 @@ async def _ensure_session(force_relogin: bool = False) -> str:
         # normal (cache depleted) — refresh=true on the first fetch handles it.
         if session_id and not force_relogin:
             try:
-                async with httpx.AsyncClient(timeout=15) as client:
+                async with _client(15) as client:
                     resp = await client.get(
                         f"{API_BASE}/swan/recommend/list/jobs?position=0&count=1",
                         cookies={"SESSION_ID": session_id},
@@ -132,7 +140,7 @@ async def _fetch_recommendations(session_id: str, position: int, count: int = 20
     if refresh:
         params["refresh"] = "true"
     for attempt in range(MAX_RETRIES + 1):
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with _client() as client:
             resp = await client.get(
                 f"{API_BASE}/swan/recommend/list/jobs",
                 params=params,
@@ -177,7 +185,7 @@ async def _fetch_search_ssr(keyword: str, location: str = "") -> tuple[list[dict
     if location:
         params["location"] = location
 
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with _client() as client:
         resp = await client.get(f"{SITE_BASE}/jobs/search", params=params)
         if not cooldown.refused_by(cooldown.own_key("jobright"), resp):
             cooldown.answered(cooldown.own_key("jobright"))
@@ -550,10 +558,11 @@ async def run(search: Search) -> dict:
 
     except Exception as e:
         duration = time.time() - start_time
-        logger.error(f"Jobright scrape failed for '{search.name}': {e}")
+        error = clean_error_text(e, limit=500) or type(e).__name__
+        logger.error(f"Jobright scrape failed for '{search.name}': {error}")
         from backend.activity import log_activity
-        log_activity("scrape", f"Jobright '{search.name}' failed: {e}")
-        return {"jobs_found": 0, "new_jobs": 0, "error": str(e), "duration": duration}
+        log_activity("scrape", f"Jobright '{search.name}' failed: {error}")
+        return {"jobs_found": 0, "new_jobs": 0, "error": error, "duration": duration}
 
 
 async def preview(search, db) -> dict:

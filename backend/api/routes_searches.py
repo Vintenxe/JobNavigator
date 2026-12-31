@@ -17,6 +17,7 @@ from backend.api.routes_companies import _CompanyInputError, _checked_resume_ids
 from backend.redact import scrub
 from backend.scraper import query_plan, search_modes as _modes, source_options
 from backend.scraper._shared import cooldown, run_control
+from backend.scraper._shared.errors import clean_error_text
 from backend.scraper._shared.filters import include_hit
 
 logger = logging.getLogger("jobnavigator.routes_searches")
@@ -701,7 +702,7 @@ async def test_search(search_id: str, db: Session = Depends(get_db)):
                     result = await source.preview(test_search_obj, test_db)
                 _store("done", result)
             except Exception as e:
-                logger.error(f"Test run {run_id} failed: {type(e).__name__ if keyword else e}")
+                logger.error(f"Test run {run_id} failed: {type(e).__name__ if keyword else clean_error_text(e)}")
                 # Another source's text is its own; JobSpy's can name the term it asked for.
                 _store("done", {"error": "The Test failed; see server logs for details." if keyword else str(e)})
             finally:

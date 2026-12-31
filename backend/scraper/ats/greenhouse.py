@@ -9,7 +9,7 @@ from urllib.parse import urlparse, parse_qs
 from backend.scraper._shared.urls import host_matches
 from backend.scraper._shared.filters import _validate_job
 from backend.scraper._shared.errors import raise_if_board_gone
-from backend.scraper._shared.url_safety import public_client
+from backend.scraper._shared.url_safety import loggable_url, public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.greenhouse")
 
@@ -29,7 +29,7 @@ def _parse_greenhouse_url(url: str) -> tuple[str, set[int], set[int]]:
     qs = parse_qs(parsed.query)
     dept_ids = set()
     office_ids = set()
-    discarded: list[str] = []
+    discarded: list[str] = []   # the parameter of each unreadable id, not the id: it goes to the log
 
     def _collect(keys: tuple[str, ...], into: set[int]) -> None:
         for key in keys:
@@ -41,7 +41,7 @@ def _parse_greenhouse_url(url: str) -> tuple[str, set[int], set[int]]:
                 try:
                     into.add(int(squeezed))
                 except ValueError:
-                    discarded.append(v)
+                    discarded.append(keys[0])
 
     _collect(("departments[]", "departments%5B%5D"), dept_ids)
     _collect(("offices[]", "offices%5B%5D"), office_ids)
@@ -51,7 +51,7 @@ def _parse_greenhouse_url(url: str) -> tuple[str, set[int], set[int]]:
     if discarded:
         logger.warning(
             f"Greenhouse: ignored {len(discarded)} unreadable filter id(s) "
-            f"{discarded} in URL {url}"
+            f"({', '.join(sorted(set(discarded)))}) in the address of {loggable_url(url)}"
         )
 
     return company_slug, dept_ids, office_ids
@@ -98,7 +98,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
         return []
 
     api_url = f"https://boards-api.greenhouse.io/v1/boards/{company_slug}/jobs?content=true"
-    logger.info(f"Greenhouse API: {api_url} depts={filter_dept_ids} offices={filter_office_ids}")
+    logger.info(f"Greenhouse API: {api_url} dept_filter={len(filter_dept_ids)} office_filter={len(filter_office_ids)}")
 
     jobs = []
     rejected = []
@@ -126,9 +126,9 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
                     pid = d.get("parent_id")
                     if did in filter_dept_ids or pid in filter_dept_ids:
                         match_dept_ids.add(did)
-            logger.info(f"Greenhouse: expanded dept filter {filter_dept_ids} -> {match_dept_ids}")
+            logger.info(f"Greenhouse: expanded dept filter {len(filter_dept_ids)} -> {len(match_dept_ids)} ids")
             if not match_dept_ids:
-                logger.warning(f"Greenhouse: department IDs {filter_dept_ids} not found in API data — URL may use stale IDs. Visit the board page, re-select filters, and copy the new URL.")
+                logger.warning(f"Greenhouse: none of the {len(filter_dept_ids)} department IDs of {company_slug} found in API data — URL may use stale IDs. Visit the board page, re-select filters, and copy the new URL.")
 
         # Expand parent office IDs to include children (same pattern as departments).
         # Also collect matched office names for location.name dedup filtering.
@@ -144,9 +144,9 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
                         name = o.get("name", "")
                         if name:
                             match_office_names.add(name)
-            logger.info(f"Greenhouse: expanded office filter {filter_office_ids} -> {match_office_ids} names={match_office_names}")
+            logger.info(f"Greenhouse: expanded office filter {len(filter_office_ids)} -> {len(match_office_ids)} ids")
             if not match_office_ids:
-                logger.warning(f"Greenhouse: office IDs {filter_office_ids} not found in API data — URL may use stale IDs. Visit the board page, re-select filters, and copy the new URL.")
+                logger.warning(f"Greenhouse: none of the {len(filter_office_ids)} office IDs of {company_slug} found in API data — URL may use stale IDs. Visit the board page, re-select filters, and copy the new URL.")
 
         # All known office names across every posting — distinguishes a location.name that's itself
         # an office (e.g. "Remote Canada") from a city under a matching parent office ("New York, NY" under "United States").
