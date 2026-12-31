@@ -88,7 +88,7 @@ export default function CoverLetterEditor() {
   const [rVoice, setRVoice] = useState('')
   const [rLength, setRLength] = useState('standard')
   const [err, setErr] = useState('')
-  const { toasts, push: pushToast, dismiss: dismissToast } = useToasts()
+  const { toasts, push: pushToast, dismiss: dismissToast, dropUndo } = useToasts()
   const [pdfErr, setPdfErr] = useState(false); const [pdfNonce, setPdfNonce] = useState(0)
   const [headOpen, setHeadOpen] = useState(() => loadUI().headOpen ?? false)
   const [recipOpen, setRecipOpen] = useState(() => loadUI().recipOpen ?? false)
@@ -99,18 +99,27 @@ export default function CoverLetterEditor() {
   const prevBlob = useRef(null)
   const loaded = useRef(false)
 
+  // Puts a loaded letter on the screen, under what is not known to be stored: `before` is what was
+  // pending when it was asked for, which the answer may not have yet.
+  const show = (d, before) => {
+    const now = { ...d, ...before, ...saver.pending(id) }
+    setDoc(d); setData({ ...EMPTY, ...(now.json_data || {}) })
+    setTemplate(now.template || ''); setFormat(now.page_format || 'letter'); setSavedAt(d.updated_at)
+    dropUndo()
+  }
   useEffect(() => {
     let dead = false
     loaded.current = false
+    const before = saver.pending(id)
     api.get(`/cover-letters/${id}`).then(({ data: d }) => {
       if (dead) return
-      setDoc(d); setData({ ...EMPTY, ...(d.json_data || {}) })
-      setTemplate(d.template || ''); setFormat(d.page_format || 'letter'); setSavedAt(d.updated_at)
+      show(d, before)
       setRSource(d.from_persona ? 'persona' : (d.resume_id || ''))
       setRVoice(d.voice || ''); setRLength(d.length || 'standard')
       loaded.current = true
     }).catch((e) => { if (!dead) setErr(e?.response?.status === 404 ? 'This letter no longer exists.' : 'Couldn’t load this letter — try again.') })
     return () => { dead = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id])
 
   // Template/paper pickers, Regenerate source list and voice list settle as one; `metaReady`
@@ -148,7 +157,12 @@ export default function CoverLetterEditor() {
     return () => { window.removeEventListener('beforeunload', onLeave); saver.flush() }
   }, [saver])
 
+  // While a run rewrites this letter, nothing can be typed into it: the run replaces the text, and
+  // an edit sent after it has ended would put the old text back over the new.
+  const locked = useRef(false)
+  locked.current = regening
   const update = (mutator) => {
+    if (locked.current) return
     setData((prev) => {
       const next = JSON.parse(JSON.stringify(prev))
       mutator(next)
@@ -221,6 +235,11 @@ export default function CoverLetterEditor() {
   }
 
   const regenRun = useRef(null)   // run_id of the regenerate in flight
+  // An edit that could not be stored must not be sent once the letter is rewritten. It is set
+  // aside before the run, and owed again only if the run fails and the old text stays.
+  const aside = useRef({})
+  const setAside = async () => { await saver.settle(); aside.current = { ...aside.current, ...saver.forget(id, 'json_data') } }
+  const takeBack = () => { if (aside.current.json_data) saver.save(id, aside.current); aside.current = {} }
   // A regenerate outlives this component but `regening` did not: a reload left an
   // idle-looking editor while an LLM call rewrote the document underneath, and the
   // letter then changed with no notice (R4-T2B-02). Ask the server what is live for
@@ -232,14 +251,16 @@ export default function CoverLetterEditor() {
       const run = (data || []).find((r) => r.job_type === 'generate_cover_letter' && r.scope_key === `cl:${id}`)
       if (dead || !run) return
       regenRun.current = run.run_id || null
-      setRegening(true)
+      setRegening(true); setAside()
     }).catch(() => { /* silent: worst case the editor looks idle, as it did before */ })
     return () => { dead = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id])
   const regenerate = async () => {
     if (regening || !rSource) return
     setRegening(true); setErr('')
     try {
+      await setAside()
       const { data: started } = await api.post('/cover-letters/generate', {
         resume_id: rSource, job_id: doc.job_id, voice: rVoice, length: rLength,
         cover_letter_id: id,       // rewrite this draft in place
@@ -247,7 +268,7 @@ export default function CoverLetterEditor() {
       track('letter_generated', { voice: voiceId(rVoice) })
       regenRun.current = started?.run_id || null   // read its status below
     } catch (e) {
-      setRegening(false)
+      setRegening(false); takeBack()
       setErr(e?.response?.data?.detail || 'Regeneration failed')
       pushToast({ kind: 'error', msg: e?.response?.data?.detail || 'Regeneration failed' })   // visible above the modal scrim
     }
@@ -270,24 +291,27 @@ export default function CoverLetterEditor() {
           if (dead) return
           if (runFailed(run)) {
             clearInterval(iv)
-            setRegening(false)
+            setRegening(false); takeBack()
             setErr(`Regeneration failed — ${runFailureReason(run)}`)
             pushToast({ kind: 'error', msg: `Regeneration failed — ${runFailureReason(run)}` })
             return
           }
           // reload FIRST: clearing the interval before a GET that throws left
           // `regening` true for ever with no poll to clear it (modal locked)
+          const before = saver.pending(id)   // a template picked meanwhile: the run leaves it alone
           const { data: d } = await api.get(`/cover-letters/${id}`)
           if (dead) return
           clearInterval(iv)
-          setDoc(d); setData({ ...EMPTY, ...(d.json_data || {}) })
-          setTemplate(d.template || ''); setFormat(d.page_format || 'letter'); setSavedAt(d.updated_at)
+          aside.current = {}
+          show(d, before)
+          if (!Object.keys(saver.pending(id)).length) setSaveErr('')
           setRVoice(d.voice || ''); setRLength(d.length || 'standard')
           setRegening(false); setRegenOpen(false)
         }
       } catch { /* retry */ }
     }, 2000)
     return () => { dead = true; clearInterval(iv) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [regening, id, pushToast])
 
   // Escape closes the modal via the shared hook; this handler additionally closes
@@ -417,7 +441,7 @@ export default function CoverLetterEditor() {
 
       {/* split body */}
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
-        <section className="v2-scroll" style={{ flex: '0 0 47%', borderRight: '1px solid var(--line)', overflow: 'auto', padding: '14px 20px 24px', display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0 }}>
+        <section className="v2-scroll" inert={regening ? '' : undefined} aria-busy={regening} style={{ flex: '0 0 47%', borderRight: '1px solid var(--line)', overflow: 'auto', padding: '14px 20px 24px', display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0 }}>
 
           <Card title="Header" open={headOpen} onToggle={() => setHeadOpen((v) => !v)}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 10 }}>
