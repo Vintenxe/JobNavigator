@@ -1786,7 +1786,8 @@ def _job_to_dict(j: Job, tailored_resume_id=None, in_flight: list[str] | None = 
     # Stored by résumé id, served by the résumé's current name (score_keys.py).
     scores, report, best_cv = display(j.cv_scores or {}, j.scoring_report, j.best_cv,
                                       j.cv_score_names, names)
-    numeric_scores = [v for v in scores.values() if isinstance(v, (int, float))]
+    # `_skipped: true` marks a job without text; as a bool it would count as a score of 1
+    numeric_scores = [v for v in scores.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
     best_score = max(numeric_scores) if numeric_scores else 0
     facts = facts or {"matched_by": [], "possible_copy_of": None, "stale": {},
                       "score_state": _score_state(j, (set(), set()))}

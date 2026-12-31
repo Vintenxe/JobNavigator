@@ -880,7 +880,9 @@ def prep_bundle(app_id: str, db: Session = Depends(get_db)):
             add("- Location: " + job.location + (" (remote)" if job.remote else ""))
         sal = money(job.salary_min, job.salary_max)
         if sal:
-            add("- Listed salary: " + sal)
+            from backend.api.routes_jobs import _salary_state
+            add(("- Estimated salary (from the employer's H-1B filings, not the posting): "
+                 if _salary_state(job) == "estimated" else "- Listed salary: ") + sal)
         if job_link(job):
             add("- Posting: " + job_link(job))
     add("- Stage: " + (app.status or "applied").capitalize())
@@ -949,6 +951,7 @@ def _app_to_dict(a: Application, lookup=None, tailored=None, has_cover_letter=Fa
                  names: dict | None = None) -> dict:
     """Serialize an Application; pass lookup={lowercase: Company} (from build_company_lookup) to populate company_canonical for alias-aware grouping, else it falls back to the raw company name. `names` ({résumé id: name}, score_keys.resume_names) is loaded once by a list caller."""
     from backend.analyzer.score_keys import display_best
+    from backend.api.routes_jobs import _pay, _salary_state
     job = a.job
     raw = job.company if job else None
     canonical_co = (lookup or {}).get((raw or "").lower())
@@ -975,6 +978,10 @@ def _app_to_dict(a: Application, lookup=None, tailored=None, has_cover_letter=Fa
         "location": job.location if job else None,
         "salary_min": job.salary_min if job else None,
         "salary_max": job.salary_max if job else None,
+        # as on the job (routes_jobs): the pay as stated, and whether the yearly figure is only an estimate
+        "salary_state": _salary_state(job) if job else "unknown",
+        "salary_source": job.salary_source if job else None,
+        "pay": _pay(job) if job else None,
         "source": job.source if job else None,
         "has_cached_page": bool(job.cached_page_html) if job else False,
         "discovered_at": job.discovered_at.isoformat() if (job and job.discovered_at) else None,
