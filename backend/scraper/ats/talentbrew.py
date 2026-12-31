@@ -5,7 +5,7 @@ import re
 from urllib.parse import urlparse
 
 from backend.scraper._shared.filters import _validate_job
-from backend.scraper._shared.url_safety import public_client
+from backend.scraper._shared.url_safety import loggable_url, public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.talentbrew")
 
@@ -67,7 +67,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
         elif debug:
             rejected.append({"title": title, "url": full_url, "selector": "talentbrew_ajax", "reason": reason})
 
-    logger.info(f"TalentBrew AJAX: parsed {len(jobs)} valid jobs from {url[:80]}...")
+    logger.info(f"TalentBrew AJAX: parsed {len(jobs)} valid jobs from {loggable_url(url)}")
     if debug:
         return jobs, rejected
     return jobs

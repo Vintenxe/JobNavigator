@@ -99,7 +99,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
     filter_dept = filters.get("department", "").lower()
     filter_loc = filters.get("workLocation", "").lower()
 
-    logger.info(f"Rippling API: {api_url} dept_filter='{filter_dept}' loc_filter='{filter_loc}'")
+    logger.info(f"Rippling API: {api_url} filters={sorted(filters) or 'none'}")
 
     jobs = []
     rejected = []

@@ -6,7 +6,7 @@ import re
 from urllib.parse import urlparse
 
 from backend.scraper._shared.filters import _validate_job
-from backend.scraper._shared.url_safety import public_client
+from backend.scraper._shared.url_safety import loggable_url, public_client
 
 logger = logging.getLogger("jobnavigator.scraper.ats.phenom")
 
@@ -101,8 +101,9 @@ async def scrape(raw_url: str, debug: bool = False) -> list[dict] | tuple:
     ddo_key = base_payload.get("ddoKey", "refineSearch")
     base_payload.setdefault("ddoKey", ddo_key)
 
-    logger.info(f"Phenom API: endpoint={endpoint} ddoKey={ddo_key}")
-    logger.info(f"Phenom API: selected_fields={base_payload.get('selected_fields', 'NONE')}")
+    selected = base_payload.get("selected_fields")
+    logger.info(f"Phenom API: endpoint={loggable_url(endpoint)} ddoKey={ddo_key}")
+    logger.info(f"Phenom API: selected_fields={sorted(selected) if isinstance(selected, dict) else 'none'}")
 
     jobs = []
     rejected = []
@@ -154,7 +155,7 @@ async def scrape(raw_url: str, debug: bool = False) -> list[dict] | tuple:
             if offset >= total:
                 break
 
-    logger.info(f"Phenom API: fetched {len(jobs)} jobs from {endpoint}")
+    logger.info(f"Phenom API: fetched {len(jobs)} jobs from {loggable_url(endpoint)}")
     if debug:
         return jobs, rejected
     return jobs

@@ -11,10 +11,12 @@ from backend.models.db import (
 )
 from backend.redact import scrub
 from backend.scraper._shared.browser import _get_browser, _new_page, _close_page, guarded_goto
+from backend.scraper._shared.errors import clean_error_text
 from backend.scraper._shared.filters import _apply_company_filters
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored, _normalize_url
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.sightings import FILTER, Seen, report_sightings
+from backend.scraper._shared.url_safety import loggable_url
 from backend.scraper.ats import (
     workday, greenhouse, lever, ashby, oracle_hcm,
     phenom, talentbrew, rippling, smartrecruiters, meta, google, amazon, uber, generic,
@@ -209,7 +211,9 @@ async def _fetch_postings(company, target_urls: list, browser) -> tuple[list, li
                     unique_jobs.append(j)
         except Exception as e:
             message = scrub(f"{target_url}: {type(e).__name__}: {e}")
-            logger.warning(f"Scrape error on {message}")
+            # The run's own record keeps the address; the log gets it without the filters in it.
+            logger.warning(f"Scrape error on {loggable_url(target_url)}: "
+                           f"{scrub(clean_error_text(f'{type(e).__name__}: {e}'))}")
             url_errors.append(message)
     return unique_jobs, url_errors
 

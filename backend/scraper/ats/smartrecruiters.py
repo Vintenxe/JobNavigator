@@ -84,7 +84,7 @@ async def scrape(url: str, debug: bool = False) -> list[dict] | tuple:
             filter_suffix += f"&{key}={vals[0]}"
             forwarded_filters[key] = vals[0]
 
-    logger.info(f"SmartRecruiters API: {api_base} filters={forwarded_filters or 'none'}")
+    logger.info(f"SmartRecruiters API: {api_base} filters={sorted(forwarded_filters) or 'none'}")
 
     jobs: list[dict] = []
     rejected: list[dict] = []
