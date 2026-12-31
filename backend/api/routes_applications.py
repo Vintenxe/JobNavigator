@@ -48,8 +48,9 @@ class ApplicationCreate(BaseModel):
     status: Optional[str] = None          # applied|interview|offer (Log-application modal)
     applied_at: Optional[str] = None      # ISO date/datetime for back-dated entries
     location: Optional[str] = None        # optional; the feed's territorial filter reads it
-    # The résumé that was sent, kept as it is now. Left out: the job's tailored copy, else the
-    # base résumé called `cv_version_used`. null: not known yet, nothing is kept.
+    # The résumé that was sent, kept as it is now. Left out: the base résumé (or the job's tailored
+    # copy) called `cv_version_used`; without a name, the job's tailored copy. null: not known yet,
+    # nothing is kept.
     resume_id: Optional[str] = None
 
 
@@ -378,7 +379,11 @@ def create_application(
         app.applied_at = applied_at
     db.add(app)
     if "resume_id" not in data.model_fields_set:
-        chosen = submitted.tailored_copy(db, job.id) or submitted.named_resume(db, data.cv_version_used)
+        named, tailored = (data.cv_version_used or "").strip(), submitted.tailored_copy(db, job.id)
+        if not named or (tailored and tailored.name == named):
+            chosen = tailored
+        else:   # the caller says what was sent: never record another résumé in its place
+            chosen = submitted.named_resume(db, named)
     submitted.record(db, app, chosen)
     db.commit()
 
@@ -548,6 +553,10 @@ def update_application(app_id: str, updates: dict, db: Session = Depends(get_db)
     if "status" in updates and updates["status"] not in VALID_STATUSES:
         raise HTTPException(status_code=400,
                             detail=f"status must be one of {sorted(VALID_STATUSES)}")
+    # The name belongs to the kept version: changed alone, it would name a résumé that was not sent.
+    if app.resume_version_id is not None and updates.get("cv_version_used", app.cv_version_used) != app.cv_version_used:
+        raise HTTPException(status_code=409, detail="What was sent is recorded with this application. "
+                                                    "POST /applications/{id}/submitted replaces it.")
     changed = False
     undo = bool(updates.pop("undo", False))   # the toast's Undo: reverse the last move, do not log a new one
     if "status" in updates:

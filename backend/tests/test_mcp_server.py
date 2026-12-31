@@ -515,3 +515,10 @@ def test_pdf_link_for_both_documents(client, test_db):
     assert set(out) == {"resume", "cover_letter"}
     assert out["resume"]["path"].startswith(f"/api/resumes/{tailored.id}/pdf?link=")
     assert out["cover_letter"]["url"].startswith(f"http://testserver/api/cover-letters/{letter.id}/pdf?link=")
+
+
+def test_get_persona_says_what_a_hidden_section_is_for():
+    """Its reply keeps hidden sections, because update_persona needs the whole of a part back."""
+    from backend import mcp_server
+    said = mcp_server.get_persona.__doc__
+    assert '"hidden": true' in said and "do not use its content" in said and "suggested_bullets" in said

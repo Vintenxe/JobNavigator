@@ -233,12 +233,30 @@ def test_export_covers_all_or_the_chosen_ones(client, test_db):
     assert client.get("/api/resumes/export?ids=,").status_code == 422
 
 
+def test_a_copy_per_application_still_exports_in_one_file(client, test_db):
+    base = add(test_db, {"summary": "x"})
+    test_db.add_all([Resume(name=f"c{n}", is_base=False, parent_id=base.id, template="inter", json_data={"summary": "x"})
+                     for n in range(1100)])
+    test_db.commit()
+    r = client.get("/api/resumes/export")
+    assert r.status_code == 200, r.text[:200]
+    doc = r.json()
+    assert len(doc["resumes"]) == 1101
+    # a chain of copies as long as the file must not end the import
+    for above, row in zip(doc["resumes"], doc["resumes"][1:]):
+        row["parent_id"] = above["id"]
+    doc["resumes"].reverse()
+    assert send(client, doc)["created"] == 1101
+    test_db.expire_all()
+    assert test_db.query(Resume).filter(Resume.parent_id.is_(None)).count() == 2
+
+
 def test_an_export_that_could_not_be_imported_is_refused(client, test_db, monkeypatch):
     add(test_db), add(test_db, name="Other")
     monkeypatch.setattr(rr, "BACKUP_MAX_RESUMES", 1)
     r = client.get("/api/resumes/export")
     assert r.status_code == 400 and "Choose them with ids" in r.json()["detail"]
-    monkeypatch.setattr(rr, "BACKUP_MAX_RESUMES", 100)
+    monkeypatch.setattr(rr, "BACKUP_MAX_RESUMES", 2000)
     monkeypatch.setattr(rr, "BACKUP_MAX_BYTES", 500)
     r = client.get("/api/resumes/export")
     assert r.status_code == 400 and "Choose fewer résumés" in r.json()["detail"]
@@ -250,7 +268,7 @@ def test_an_export_that_could_not_be_imported_is_refused(client, test_db, monkey
     (None, "not a JobNavigator résumé backup"), ({"format": "other", "version": 1, "resumes": []}, "not a JobNavigator"),
     ({**one(), "version": 2}, "has version 2"), ({**one(), "version": True}, "has version True"),
     ({**one(), "resumes": []}, "holds no résumés"), ({**one(), "resumes": {"a": 1}}, "holds no résumés"),
-    ({**one(), "resumes": [{}] * 101}, "101 résumés, 100 at most"),
+    ({**one(), "resumes": [{}] * 2001}, "2001 résumés, 2000 at most"),
 ])
 def test_a_file_that_is_not_a_backup_is_refused(client, test_db, doc, message):
     assert message in send(client, doc, status=400)["detail"]
@@ -269,6 +287,8 @@ def test_a_file_that_is_too_large_is_refused(client, monkeypatch):
     ({"name": "x", "json_data": {"summary": "x" * 600_000}}, "too large"),
     ({"name": "x", "json_data": {"summary": "a\x00b"}}, "null character"),
     ({"name": "x", "json_data": {"summary": "\ud800"}}, "cannot be stored"),
+    ({"name": "x", "json_data": {"summary": float("inf")}}, "a number that cannot be stored"),
+    ({"name": "x", "json_data": {"rows": [float("nan")]}}, "a number that cannot be stored"),
 ])
 def test_one_bad_resume_stops_the_import_and_is_named(client, test_db, row, message):
     doc = one()
@@ -306,6 +326,34 @@ def test_parents_are_found_in_any_order_and_a_circle_is_broken(client, test_db):
     assert sum(by_name[n].parent_id is not None for n in "XY") == 1
 
 
+@pytest.mark.parametrize("row", [
+    {"name": "a\ud800b"}, {"template": "x\ud800"}, {"page_format": "\ud800"},
+    {"versions": [{"json_data": {}, "reason": "a\x00b"}]}, {"versions": [{"json_data": {}, "reason": "a\ud800"}]},
+    {"versions": [{"json_data": {"summary": float("inf")}}]}])
+def test_text_that_cannot_be_stored_is_cleaned_or_left_out(client, test_db, row):
+    for dry_run in (True, False):
+        r = client.post("/api/resumes/import", content=json.dumps({"document": one(**row), "dry_run": dry_run}),
+                        headers={"content-type": "application/json"})
+        assert r.status_code == 200 and r.json()["ok"], r.text
+    kept = [test_db.query(Resume).one().name, *(v.reason for v in test_db.query(ResumeVersion))]
+    assert not any(c < " " or "\ud800" <= c <= "\udfff" for text in kept for c in text)
+
+
+def test_a_version_number_that_cannot_be_encoded_is_still_answered(client):
+    r = client.post("/api/resumes/import", content=json.dumps({"document": {**one(), "version": "\ud800"}}),
+                    headers={"content-type": "application/json"})
+    assert r.status_code == 400 and "has version" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("value,said", [(float("inf"), "number"), ("a\x00b", "null character"), ("\ud800", "text")])
+def test_a_resume_the_database_cannot_hold_is_refused(client, test_db, value, said):
+    row = add(test_db, {"summary": "S"})
+    body = json.dumps({"name": "x", "json_data": {"summary": value}})
+    for method, url in (("post", "/api/resumes"), ("patch", f"/api/resumes/{row.id}")):
+        r = getattr(client, method)(url, content=body, headers={"content-type": "application/json"})
+        assert r.status_code == 400 and said in r.json()["detail"]
+
+
 def test_names_never_clash(client, test_db):
     add(test_db, name="One")
     doc = one()
@@ -317,6 +365,14 @@ def test_a_future_or_unreadable_time_becomes_now(client, test_db):
     (got,) = send(client, one(created_at="2999-01-01T00:00:00+00:00", updated_at="yesterday"))["resumes"]
     row = test_db.get(Resume, uuid.UUID(got["id"]))
     assert row.updated_at.year < 2999 and row.created_at.year < 2999
+
+
+@pytest.mark.parametrize("bad", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-10:00", "0001-01-01", "1969-12-31T00:00:00Z"])
+def test_a_time_outside_any_calendar_becomes_now(client, test_db, bad):
+    (got,) = send(client, one(created_at=bad, updated_at=bad, versions=[{"json_data": {}, "created_at": bad}]))["resumes"]
+    row, version = test_db.get(Resume, uuid.UUID(got["id"])), test_db.query(ResumeVersion).one()
+    now = datetime.now(timezone.utc).year
+    assert {row.created_at.year, row.updated_at.year, version.created_at.year} <= {now, now - 1}
 
 
 # ── accounts ─────────────────────────────────────────────────────────────────

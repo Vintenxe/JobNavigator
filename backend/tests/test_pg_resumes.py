@@ -90,3 +90,58 @@ def test_what_was_sent_outlives_the_resume(database, request):
             assert job.status == "saved"
     finally:
         db.close()
+
+
+# An empty date with an offset is a year BC in UTC, which PostgreSQL stores and no query can read.
+BC = "0001-01-01T00:00:00+01:00"
+
+
+@pytest.mark.parametrize("row", [
+    {"created_at": BC}, {"updated_at": BC}, {"versions": [{"json_data": {}, "created_at": BC}]}, {"name": "a\ud800"},
+    {"versions": [{"json_data": {}, "reason": "a\x00b"}]}, {"versions": [{"json_data": {}, "reason": "a\ud800"}]},
+    {"json_data": {"summary": float("inf")}}])
+def test_an_import_leaves_nothing_the_database_cannot_give_back(pg_fresh, row):
+    doc = {"format": "jobnavigator-resumes", "version": 1, "resumes": [{"name": "D", "json_data": {"summary": "s"}, **row}]}
+    db = m.SessionLocal()
+    try:
+        owner = db.query(m.Account).filter(m.Account.role == "owner").first().id
+        with use_account(owner, session=db):
+            before = db.query(m.Resume).count()
+            result = rr.import_resumes({"document": doc}, db=db)
+            assert result["ok"] or "cannot be stored" in result["resumes"][0]["errors"][0]
+            db.expunge_all()
+            assert len(db.query(m.Resume).all()) == before + result["created"]
+            db.query(m.ResumeVersion).all()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["scheduled", "button"])
+async def test_the_cleanup_keeps_a_job_someone_applied_to(pg_fresh, monkeypatch, how):
+    """One such job made every cleanup fail: its application cannot lose its job."""
+    from datetime import timedelta
+    from backend import main, scheduler
+    db = m.SessionLocal()
+    try:
+        owner = db.query(m.Account).filter(m.Account.role == "owner").first().id
+        with use_account(owner, session=db):
+            old = m.utcnow() - timedelta(days=4000)
+            sent, plain = (m.Job(external_id=x, company="A", title=x, url=f"https://a.example/{x}", status="skip", discovered_at=old)
+                           for x in ("sent", "plain"))
+            db.add_all([sent, plain])
+            db.flush()
+            db.add(m.Application(job_id=sent.id))
+            db.commit()
+            if how == "scheduled":
+                await scheduler._job_cleanup_for_account()
+            else:
+                work = []
+                monkeypatch.setattr(main, "launch_background", lambda kind, func, **k: work.append(func) or "run")
+                await main.trigger_job_cleanup()
+                assert (await work[0]()).startswith("1 skipped job deleted")
+            db.expire_all()
+            assert [j.title for j in db.query(m.Job)] == ["sent"]
+            assert db.query(m.Application).count() == 1
+    finally:
+        db.close()

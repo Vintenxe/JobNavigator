@@ -165,6 +165,32 @@ def test_which_resume_is_frozen(client, test_db):
     assert test_db.query(Application).count() == 6
 
 
+def test_a_named_resume_wins_over_the_tailored_copy(client, test_db):
+    """The caller says what was sent; another résumé must never be recorded in its place."""
+    _resume(test_db, "Backend CV", summary="BASE")
+    for n, named, sent in ((1, "Backend CV", "Backend CV"), (2, "Copy 2", "Copy 2"), (3, "", "Copy 3"), (4, "Paper CV", None)):
+        _resume(test_db, f"Copy {n}", _job(test_db, n), summary="TAILORED")
+        assert _log(client, n, cv_version_used=named).status_code == 200
+        row = next(a for a in _apps(client) if a["title"] == f"Engineer {n}")
+        assert (row["submitted_resume"] or {}).get("name") == sent, n
+        assert row["cv_version_used"] == (sent or named)
+    kept = {v.json_data["summary"] for v in test_db.query(ResumeVersion)}
+    assert kept == {"BASE", "TAILORED"} and test_db.query(ResumeVersion).count() == 3
+
+
+def test_the_name_of_what_was_sent_stays(client, test_db):
+    _resume(test_db, "Backend CV")
+    app = _log(client, 1, cv_version_used="Backend CV").json()["id"]
+    r = client.patch(f"/api/applications/{app}", json={"cv_version_used": "Data CV", "notes": "n", "status": "interview"})
+    assert r.status_code == 409 and "/submitted" in r.json()["detail"]
+    row = _apps(client)[0]
+    assert (row["submitted_resume"]["name"], row["notes"], row["status"]) == ("Backend CV", None, "applied")
+    r = client.patch(f"/api/applications/{app}", json={"cv_version_used": "Backend CV", "notes": "n"})   # sent back unchanged
+    assert r.status_code == 200 and r.json()["notes"] == "n"
+    bare = _log(client, 2, cv_version_used="Typed").json()["id"]                 # nothing was kept, so the label is free
+    assert client.patch(f"/api/applications/{bare}", json={"cv_version_used": "Other"}).json()["cv_version_used"] == "Other"
+
+
 def test_what_was_sent_can_be_recorded_later(client, test_db, pdfs):
     job = _job(test_db)
     app = _log(client, resume_id=None).json()["id"]

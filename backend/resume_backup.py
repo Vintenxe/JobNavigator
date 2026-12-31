@@ -17,7 +17,7 @@ from backend.resume_document import with_ids
 from backend.resume_versions import MAX_VERSIONS, REASON_MAX
 
 FORMAT, VERSION = "jobnavigator-resumes", 1
-MAX_RESUMES = 100
+MAX_RESUMES = 2000        # one tailored copy per application adds up; MAX_BYTES bounds the work
 MAX_BYTES = 10 * 1024 * 1024
 MAX_NAME = 300
 PAGE_FORMATS = ("letter", "a4")
@@ -27,12 +27,16 @@ PAGE_FORMATS = ("letter", "a4")
 # measured against a job and settings the file does not carry.
 KEPT_KEYS = {"_tailor_notes": str, "_tailor_context": dict, "_tailor_review": list}
 
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_NUL_RE = re.compile(r"(?<!\\)(?:\\\\)*\\u0000")
+# Also half of a surrogate pair: neither PostgreSQL nor a JSON reply can hold one.
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
 
 
 class BackupError(ValueError):
     """The file as a whole cannot be read; the message is for the user."""
+
+
+def _clean(value) -> str:
+    return _CONTROL_RE.sub(" ", str(value))
 
 
 def _content(json_data) -> dict:
@@ -73,7 +77,7 @@ def _rows(document) -> list:
         raise BackupError("This is not a JobNavigator résumé backup")
     version = document.get("version")
     if version != VERSION or isinstance(version, bool):
-        raise BackupError(f"This backup has version {str(version)[:20]}; this release reads version {VERSION}")
+        raise BackupError(f"This backup has version {_clean(version)[:20]}; this release reads version {VERSION}")
     rows = document.get("resumes")
     if not isinstance(rows, list) or not rows:
         raise BackupError("The backup holds no résumés")
@@ -89,15 +93,17 @@ def _rows(document) -> list:
 
 
 def _when(value):
-    """A time of the file, or None when it is missing, unreadable or in the future."""
+    """A time of the file in UTC, or None when it is missing, unreadable, in the future or before
+    1970. An empty date ("0001-01-01") with an offset is a year BC in UTC: PostgreSQL stores it, and
+    then no query can read the row."""
     try:
         when = datetime.fromisoformat(value) if isinstance(value, str) else None
-    except ValueError:
+        if when is None:
+            return None
+        when = (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if when is None:
-        return None
-    when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
-    return when if when <= utcnow() else None
+    return when if when.year >= 1970 and when <= utcnow() else None
 
 
 def _parents(rows: list) -> list:
@@ -122,9 +128,15 @@ def _parents(rows: list) -> list:
 
 
 def _parents_first(parents: list) -> list[int]:
-    def depth(n):
-        return 0 if parents[n] is None else 1 + depth(parents[n])
-    return sorted(range(len(parents)), key=depth)
+    order, done = [], set()
+    for n in range(len(parents)):
+        chain = []
+        while n is not None and n not in done:
+            done.add(n)
+            chain.append(n)
+            n = parents[n]
+        order += reversed(chain)
+    return order
 
 
 def import_document(db, document, *, templates, default_template: str, check_json, dry_run: bool) -> dict:
@@ -164,8 +176,6 @@ def import_document(db, document, *, templates, default_template: str, check_jso
 def _problem(json_data, check_json) -> str | None:
     if not isinstance(json_data, dict):
         return "The résumé has no content (json_data)"
-    if _NUL_RE.search(json.dumps(json_data)):   # PostgreSQL refuses it in JSONB
-        return "The content holds a null character"
     return check_json(json_data)
 
 
@@ -176,7 +186,7 @@ def _plan(db, row: dict, parent_in_file, entry: dict, taken: set, templates, def
     if not isinstance(name, str) or not name.strip():
         errors.append("The résumé has no name")
         name = entry["name"]
-    name = _CONTROL_RE.sub(" ", name).strip()[:MAX_NAME] or entry["name"]
+    name = _clean(name).strip()[:MAX_NAME] or entry["name"]
     if name in taken:
         base, n = f"{name} (imported)", 2
         name = base
@@ -191,7 +201,7 @@ def _plan(db, row: dict, parent_in_file, entry: dict, taken: set, templates, def
     template = row.get("template")
     if template not in templates:
         if template:
-            warn(f"This install has no template \"{str(template)[:60]}\"; {default_template} is used")
+            warn(f"This install has no template \"{_clean(template)[:60]}\"; {default_template} is used")
         template = default_template
     page_format = row.get("page_format") or "letter"
     if page_format not in PAGE_FORMATS:
@@ -237,7 +247,7 @@ def _versions(value, templates, check_json, warn) -> list[dict]:
     out = []
     for v in (value if isinstance(value, list) else [None])[:MAX_VERSIONS]:
         if isinstance(v, dict) and not _problem(v.get("json_data"), check_json):
-            out.append({"reason": str(v.get("reason") or "import")[:REASON_MAX],
+            out.append({"reason": _clean(v.get("reason") or "import")[:REASON_MAX],
                         "template": v["template"] if v.get("template") in templates else None,
                         "page_format": v["page_format"] if v.get("page_format") in PAGE_FORMATS else None,
                         "json_data": copy.deepcopy(_content(v["json_data"])),
