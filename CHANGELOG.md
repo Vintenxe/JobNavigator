@@ -26,8 +26,10 @@ Releases are named major.minor ("3.0"); tags before 3.0 carry a `.0` patch (`v2.
 - **Found by, and what the posting states:** a job lists every search, term and board that found it, and its pay in its own currency and period, employment type, dates, requisition number, clearance and benefits with the sentence they came from. New feed filters and saved views use them; estimates are always marked.
 - **A job one search filtered out returns** when another search that keeps it finds it.
 - **Scores with provenance:** depth, model and time per résumé, **Out of date** with the reason, failed runs with a retry, requirements as met / partly / not met / not verified, blockers apart from points to verify and preferences.
+- **Résumés per search**, as companies have them; a job several searches found is scored when any of them says so. **Jobs per automatic pass** limits automatic scoring, and Stats › Run history shows what a run cost, as an estimate.
 - **Scoring profile** in Persona: clearance, certifications (earned, in progress, planned), lowest pay, employment types, relocation, goals; used for scoring only.
 - **Résumé sections** can be moved, hidden, renamed and added, in all templates, PDF and Word; earlier versions; JSON backup and import with a preview.
+- **Cover letters are checked** against your résumé after they are written: claims that nothing supports are listed under **Check these before you send it**. The letter itself is not changed.
 - **USAJOBS search mode** (opt-in, own key per account). Built against excerpts of the official documentation and test data only; see `docs/vintenxe/USAJOBS.md`.
 - **Applications:** next action with a date, a checklist, the exact résumé and letter sent, and a CSV or JSON export.
 - **Settings › Configuration:** a printable summary, and export and import of searches and settings without secrets. **Companies** can be exported and imported too, and their Test reports each address.
