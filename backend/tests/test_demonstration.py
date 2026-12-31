@@ -34,8 +34,10 @@ def demo(request, monkeypatch):
     """(HTTP client, owner id) on either database."""
     if request.param == "sqlite":
         client = request.getfixturevalue("api_client")
+        from backend.seed import seed_settings
         s = m.SessionLocal()
         owner = m.get_owner_id(s)
+        seed_settings(s)
         s.close()
         yield client, owner
         return
@@ -163,7 +165,8 @@ def test_the_whole_path(demo, boards, model):  # noqa: F811
 
     # A Full report: requirements at the end of a long posting and the confirmed facts reach the model.
     from backend.analyzer.cv_scorer import score_single_job
-    _in_account(owner, lambda: score_single_job(first["id"], None, "full"))
+    summary = _in_account(owner, lambda: score_single_job(first["id"], None, "full"))
+    assert summary.endswith("full"), summary
     prompt = model[-1]
     assert "able to obtain a Secret clearance" in prompt and "characters left out" in prompt
     for private in ("555-0100", "sam@example.com", "female", "disability"):
