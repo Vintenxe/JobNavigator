@@ -262,3 +262,19 @@ def test_the_three_sites_that_need_curl_use_the_checked_session():
     for session, timeout in ((workday._client(12), 12), (hiring_cafe._session(), 40), (remote_rocketship._session(), 40)):
         assert isinstance(session, PublicSession)
         assert (session.impersonate, session.timeout, session.allow_redirects) == ("chrome", timeout, False)
+
+
+@pytest.mark.asyncio
+async def test_an_h1b_lookup_follows_no_redirect_inside(monkeypatch):
+    from backend.analyzer import h1b_checker as h
+    from backend.scraper._shared import url_safety
+    made = []
+    real = url_safety.public_client
+    monkeypatch.setattr(url_safety, "public_client", lambda *a, **k: made.append(1) or real(*a, **k))
+
+    async def refuse(self, request):
+        raise url_safety.UnsafeURLError("inside")
+    monkeypatch.setattr(url_safety._PublicTransport, "handle_async_request", refuse)
+    with pytest.raises(url_safety.UnsafeURLError):
+        await h._fetch_h1bdata("Acme")
+    assert made
