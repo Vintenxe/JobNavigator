@@ -83,6 +83,24 @@ def resolve_llm_config(feature: str = "", db=None) -> dict:
             db.close()
 
 
+# A longer Retry-After is not waited for inside a call: asking again sooner would only be refused.
+MAX_RETRY_AFTER = 60
+
+
+def _retry_after(e: Exception) -> float | None:
+    """The seconds the provider's Retry-After header asks for, or None."""
+    headers = getattr(getattr(e, "response", None), "headers", None)
+    try:
+        value = headers.get("retry-after")
+    except AttributeError:
+        return None
+    if not isinstance(value, str):
+        return None
+    from backend.scraper._shared.cooldown import parse_retry_after
+    wait = parse_retry_after(value)
+    return wait.total_seconds() if wait is not None else None
+
+
 async def call_llm(prompt: str, system: str, max_tokens: int = 1200,
                    cached_prefix: str | None = None,
                    provider: str | None = None, model: str | None = None,
@@ -126,8 +144,12 @@ async def call_llm(prompt: str, system: str, max_tokens: int = 1200,
             if isinstance(e, NonRetryableLLMError):
                 logger.warning(f"LLM primary failed, not retrying: {e}")
                 break
+            asked = _retry_after(e) or 0
+            if asked > MAX_RETRY_AFTER:
+                logger.warning(f"LLM primary asks to wait {asked:.0f}s, not retrying: {e}")
+                break
             if attempt < MAX_ATTEMPTS:
-                wait = BACKOFF_BASE ** attempt  # 2, 4, 8
+                wait = max(BACKOFF_BASE ** attempt, asked)  # 2, 4, 8
                 logger.warning(f"LLM primary attempt {attempt}/{MAX_ATTEMPTS} failed: {e}, retrying in {wait}s")
                 await asyncio.sleep(wait)
             else:
@@ -150,8 +172,12 @@ async def call_llm(prompt: str, system: str, max_tokens: int = 1200,
                 if isinstance(e, NonRetryableLLMError):
                     logger.error(f"LLM fallback failed, not retrying: {e}")
                     break
+                asked = _retry_after(e) or 0
+                if asked > MAX_RETRY_AFTER:
+                    logger.error(f"LLM fallback asks to wait {asked:.0f}s, not retrying: {e}")
+                    break
                 if attempt < MAX_ATTEMPTS:
-                    wait = BACKOFF_BASE ** attempt
+                    wait = max(BACKOFF_BASE ** attempt, asked)
                     logger.warning(f"LLM fallback attempt {attempt}/{MAX_ATTEMPTS} failed: {e}, retrying in {wait}s")
                     await asyncio.sleep(wait)
                 else:
@@ -328,6 +354,12 @@ def _openai_client(api_key: str, base_url: str | None, feature: str | None = Non
     # Never None: the SDK would then read OPENAI_API_KEY, which must not reach OpenRouter,
     # OpenCode Go or LM Studio; OpenAI's own env key is resolved by `_openai_key` first (B3).
     return AsyncOpenAI(api_key=api_key or "", base_url=base_url, default_headers=headers)
+
+
+def _cut_off(yes: bool) -> dict:
+    """{"truncated": True} for a reply that stopped at the output cap, for a caller that can tell
+    the user so; nothing otherwise. The subscription CLIs do not report it."""
+    return {"truncated": True} if yes else {}
 
 
 def _claude_effort_kwargs(effort: str) -> dict:
@@ -557,6 +589,7 @@ async def _call_claude_api(prompt: str, system: str, model: str, api_key: str,
             "cache_read_tokens": getattr(usage, "cache_read_input_tokens", 0) or 0,
             "cache_write_tokens": getattr(usage, "cache_creation_input_tokens", 0) or 0,
         },
+        **_cut_off(response.stop_reason == "max_tokens"),
     }
 
 
@@ -658,6 +691,7 @@ async def _call_openai(prompt: str, system: str, model: str, api_key: str, max_t
             "cache_read_tokens": 0,
             "cache_write_tokens": 0,
         },
+        **_cut_off(choice.finish_reason == "length"),
     }
 
 
@@ -806,4 +840,5 @@ async def _call_ollama(prompt: str, system: str, model: str, max_tokens: int, ef
             "cache_read_tokens": 0,
             "cache_write_tokens": 0,
         },
+        **_cut_off(data.get("done_reason") == "length"),
     }

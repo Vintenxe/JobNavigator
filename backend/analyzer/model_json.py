@@ -48,6 +48,11 @@ def first_json_object(text: str):
     return None
 
 
+def _no_constant(name: str):
+    """json.loads reads NaN and Infinity, which are not JSON and which Postgres refuses to store."""
+    raise json.JSONDecodeError(f"{name} is not JSON", "", 0)
+
+
 def parse_model_json(raw_response: str) -> dict:
     """The first balanced {...} in a raw model reply (string/escape aware), falling back to the whole reply; raises json.JSONDecodeError when neither parses."""
     last_err = None
@@ -55,7 +60,7 @@ def parse_model_json(raw_response: str) -> dict:
         if not candidate:
             continue
         try:
-            return json.loads(candidate)
+            return json.loads(candidate, parse_constant=_no_constant)
         except json.JSONDecodeError as e:
             last_err = e
     raise last_err or json.JSONDecodeError("no JSON object found", raw_response or "", 0)
