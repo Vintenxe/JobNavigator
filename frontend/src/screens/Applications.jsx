@@ -270,8 +270,9 @@ export default function Applications() {
       if (patchSeq.current[id] !== seq) return   // a newer PATCH on this row is already in flight or has landed
       setApps((p) => p.map((a) => (a.id === id ? { ...a, ...data } : a)))   // merge the server's canonical row (status_transitions, updated_at, …)
     } catch (e) {
-      if (patchSeq.current[id] !== seq) return
-      console.error(e); pushToast({ kind: 'error', msg: 'Could not save that change' + errSuffix(e) }); load()
+      console.error(e); pushToast({ kind: 'error', msg: 'Could not save that change' + errSuffix(e) })
+      if (patchSeq.current[id] === seq) load()   // a newer PATCH brings the stored row itself
+      return false
     }
   }
   const exportApps = async (format) => {

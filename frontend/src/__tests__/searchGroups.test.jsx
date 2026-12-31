@@ -211,6 +211,17 @@ describe('new search', () => {
 describe('runs', () => {
   const cooling = [{ source: 'linkedin', label: 'LinkedIn', until: new Date(Date.now() + 45 * 60000).toISOString(), reason: 'HTTP 429' }]
 
+  it('says that the last run was stopped, with or without a warning', async () => {
+    const run = { last_run_at: new Date().toISOString(), last_run_stopped: true }
+    mockApi([{ ...ONE, ...run }, { ...GROUP, ...run, last_query_breakdown: BREAKDOWN },
+      { ...ONE, ...run, id: 's3', name: 'Refused', last_source_errors: [{ source: 'indeed', label: 'Indeed', error: '403' }] },
+      { ...ONE, ...run, id: 's4', name: 'Finished', last_run_stopped: false }]); renderScreen()
+    expect(await screen.findByText(/last run just now, stopped$/)).toBeTruthy()
+    expect(screen.getByText(/last run just now, stopped: 9 fetched, 4 new$/)).toBeTruthy()
+    expect(screen.getByText('Indeed failed (403) on the last run · last run stopped')).toBeTruthy()
+    expect(screen.getByText(/last run just now$/)).toBeTruthy()
+  })
+
   it('shows the last run by term, with no results apart from failed and waiting', async () => {
     mockApi([{ ...GROUP, last_run_at: new Date().toISOString(), last_query_breakdown: BREAKDOWN, cooldowns: cooling }]); renderScreen()
     expect(await screen.findByText(/last run just now: 9 fetched, 4 new$/)).toBeTruthy()
