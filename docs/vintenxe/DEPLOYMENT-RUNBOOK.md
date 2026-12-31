@@ -27,7 +27,17 @@ needed, and record it here. Look at these first, because this candidate touches 
 | Secrets | `<NAME>_FILE` is read for the names in `.env.example` | Can replace environment variables that Infisical injects; optional |
 | Access log | Query strings are dropped from the app's own access log | A reverse proxy in front has its own log: check it |
 
-Then build from a clean checkout of the approved commit, in the operator's own pipeline, and record the
+**The code comes from two places.** With the repository's `docker-compose.yml`, `./backend` is mounted over
+the code in the backend image, and the images are named `ghcr.io/vesaias/…`, the original project's. So:
+
+- changing an image digest alone neither deploys nor rolls back the backend code; the **checkout** must move too;
+- `docker compose pull` fetches the original project's dashboard, without the new screens. Build this
+  fork's images under your own names (an override file with `image:` and `JN_RUNNER_IMAGE_PREFIX`), or build
+  on the host;
+- for a deployment that a digest fully describes, take the `./backend` mount out in the override file, and
+  keep a volume for `/root/.linkedin_api`. r3 may have done this already.
+
+Build from a clean checkout of the approved commit, in the operator's own pipeline, and record the
 digests. The backend image was **not** built during development (no access to the Debian mirrors); the
 frontend and runner-manager images were. GitHub Actions is not active on the fork: enable it, or build
 elsewhere, and require a green run of `ci.yml` first.
@@ -35,7 +45,8 @@ elsewhere, and require a green run of `ci.yml` first.
 ## 2. Before staging
 
 - [ ] Commit to deploy: `<sha>`; review of the pull request finished; CI green.
-- [ ] Present production state written down: image digests (`docker inspect --format '{{.Image}}' <container>`),
+- [ ] Present production state written down: the commit of the checkout and whether it has local changes
+      (`git rev-parse HEAD`, `git status --short`), whether `./backend` is mounted, image digests (`docker inspect --format '{{.Image}}' <container>`),
       checksums of compose, `.env` and proxy files (`sha256sum`), database version and size, `GET /health`.
 - [ ] A backup restored somewhere and counted: a backup nobody restored does not count.
 - [ ] Row counts taken for comparison:
@@ -71,7 +82,7 @@ a restored copy still holds credentials in `settings`, so blank them before the 
 | Stored custom rubric, schema and tailoring prompts | byte for byte as before |
 | USAJOBS with the operator's own key, only if approved | the first-Test list in `USAJOBS.md` |
 | Company with an internal address, `file://`, a redirect to an internal host | refused |
-| Logs of the whole session | no key, token, `?link=`, résumé text or search term |
+| Logs of the whole session | no key, token, `?link=`, résumé text or search term; company page addresses may appear, without their query |
 | Scheduler on for one hour, with one harmless search | runs once per interval, no overlap |
 | Rollback, section 5 | works on the staging copy |
 
@@ -84,7 +95,8 @@ normal start.
 
 1. Pause automatic runs in Settings (note the present values) and wait until nothing runs (Stats › Runs).
 2. Take and verify a fresh backup with the established procedure, outside the app as well.
-3. Replace **only** the backend, frontend and runner images by digest, for this compose project:
+3. Move the checkout to the approved commit (local changes saved first) **and** switch the backend, frontend
+   and runner images to the recorded digests, then, for this compose project only:
    `docker compose -p <project> up -d --no-deps <service>`. Leave the database, proxy, volumes and other
    projects alone.
 4. Watch the log until `/health` answers with schema `ok`. If the start stops with `MigrationFailed` or
@@ -98,7 +110,7 @@ normal start.
 
 | Situation | Do |
 |---|---|
-| Startup refused, or a problem in the first hour | Put the previous image digests back. The old code runs on the upgraded database: tested with the baseline release (start, read, score data, delete, start the candidate again) |
+| Startup refused, or a problem in the first hour | Put the previous commit **and** the previous image digests back (section 1: one without the other mixes two versions). The old code runs on the upgraded database: tested with the baseline release (start, read, score data, delete, start the candidate again) |
 | Résumés were reordered or hidden meanwhile | Same, but the old code prints hidden sections again and leaves added sections out. Check every résumé before sending one, or restore |
 | A search has several terms | The old code asks the first term only |
 | Two openings with different requisition numbers | Stay as they are; the old code treats new ones as copies again |

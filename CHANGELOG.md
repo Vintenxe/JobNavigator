@@ -22,7 +22,7 @@ Releases are named major.minor ("3.0"); tags before 3.0 carry a `.0` patch (`v2.
 
 ### Added
 - **Searches with several terms and job types:** one keyword search takes up to 25 terms, each on or off, and several job types; the editor shows how many requests that makes. Results are merged before filtering and scoring, a limit caps the new jobs of one run, and **Last run by term** shows what each term and board gave. A search saved before stays one literal term. A run can be stopped, several searches paused together, and searches grouped by category.
-- **Boards that refuse are left alone:** a 429 or 403 is remembered per board across runs and accounts, honoring Retry-After where the board sends one.
+- **Boards that refuse are left alone:** a 429 or 403 is remembered across runs, honoring Retry-After where the board sends one: for the whole install where a board knows only this server, per account where it is asked with an account's own login or key (LinkedIn Personal, Jobright, USAJOBS).
 - **Found by, and what the posting states:** a job lists every search, term and board that found it, and its pay in its own currency and period, employment type, dates, requisition number, clearance and benefits with the sentence they came from. New feed filters and saved views use them; estimates are always marked.
 - **A job one search filtered out returns** when another search that keeps it finds it.
 - **Scores with provenance:** depth, model and time per résumé, **Out of date** with the reason, failed runs with a retry, requirements as met / partly / not met / not verified, blockers apart from points to verify and preferences.

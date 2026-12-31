@@ -80,7 +80,7 @@ You can have several base résumés (say, one for data roles, one for management
 
 ### Sections of a résumé
 
-In the résumé editor, drag a section or use its ▲▼ buttons to change the order, **Hide** it, rename it, or **Add section** for certifications, clearances or anything else (text, bullet lists, or entries with a date and a place). Every template, the PDF and the Word file follow the order. A hidden section is left out of the preview, downloads, scoring, tailoring, letters and autofill. **Reset order** keeps the content.
+In the résumé editor, drag a section or use its ▲▼ buttons to change the order, **Hide** it, rename it, or **Add section** for certifications, clearances or anything else (text, bullet lists, or entries with a date and a place). Every built-in template, the PDF and the Word file follow the order; a template of your own needs a small change first, and the editor says so. A hidden section is left out of the preview, downloads, scoring, tailoring, letters and autofill. **Reset order** keeps the content.
 
 Tailoring works on a copy. Company, title, dates, education and credentials do not change, and a number, credential or skill that your résumé does not support is put back and listed in the review. Suggested bullets are questions: answering one adds *your* text, and nothing is added on its own. If Settings shows that your tailoring prompt still invites made-up bullets (an old default), you can review and reset it there.
 
@@ -139,7 +139,7 @@ From a row you can:
 
 The details of a job list what the posting states: pay in its own currency and period, employment type, posting and closing dates, clearance and benefits with the sentence that says so, and the requisition number. What it does not state reads "Not stated". An estimate from H-1B filings is always marked as an estimate. **More** filters by these; a line above the list says when a filter hides jobs only because they do not say. **Views** saves a set of filters under a name.
 
-A score says where it came from: depth, model, time. It is marked **Out of date**, with the reason, when the résumé, your scoring profile, the posting or the rubric changed since; nothing is scored again until you ask. In a Full report each requirement is met, partly met, not met or not verified: "not verified" means nobody has said, and is not a gap.
+A score says where it came from: depth, model, time. It is marked **Out of date**, with the reason, when the résumé, your scoring profile, the posting or the rubric changed since; nothing is scored again until you ask. New jobs are scored when their search or company says so, and a **saved** job without a score gets a Full score at the next scheduled scrape, as before. In a Full report each requirement is met, partly met, not met or not verified: "not verified" means nobody has said, and is not a gap.
 
 One posting is one job, however many sites list it: a copy (the same posting under another link, the same role in another city, or a repost) is listed on the original's row under **Also listed** and kept out of the feed; Settings › Copies of a posting can send any kind to New instead. Two listings that name different requisition numbers are two openings: both stay in the feed, marked **May repeat**. **Open** and the preview use the employer's own posting whenever one is known; the **Link** filter (Direct, Board link; Easy Apply counts as Direct) shows which jobs have one, and a mock LinkedIn account (step 8) finds it for LinkedIn listings. A job's posting is checked when you open it: a closed one gets a red dot on its card and **Closed posting** in its panel, and the **Posting** filter (Open / Closed) appears once one is found.
 
@@ -147,7 +147,7 @@ The posting preview is an iframe. Sites that refuse framing stay blank unless th
 
 ## 6. Applications
 
-Saved jobs appear in **Applications** with stages (applied, interview, offer, rejected). Move them along the stepper, add notes and interviews, a next action with its date, and a checklist, and read the status history. When you mark a job applied, the exact résumé and letter are kept as sent, whatever you edit later. **Export** gives a CSV or JSON file. Stats builds the funnel and Sankey from these transitions. Every stage change has an undo.
+Saved jobs appear in **Applications** with stages (applied, interview, offer, rejected). Move them along the stepper, add notes and interviews, a next action with its date, and a checklist, and read the status history. When you mark a job applied and it has a tailored résumé, that version and the letter are kept as sent, whatever you edit later. Without a tailored copy, pick the résumé you sent under **What you sent**; the app does not guess. **Export** gives a CSV or JSON file. Stats builds the funnel and Sankey from these transitions. Every stage change has an undo.
 
 ## 7. The Chrome extension ("The Navigator")
 
@@ -167,6 +167,8 @@ It gives you:
 - **Autofill**: on ATS application forms it fills fields from your Persona and drafts answers to free-text questions with the LLM (toggle in the popup).
 
 If you change the extension's files later, remove and re-add it; a plain reload does not pick up new URL patterns.
+
+Without the extension (a browser it does not support, or a locked-down machine), nothing else is lost: open **Applications › + Log application**, paste the posting's link and choose whether it goes to the feed or straight to your applications, and copy answers from your Persona by hand. The extension is written for Chrome and other Chromium browsers. Firefox and browsers built on it, such as Zen, are not supported: the manifest declares its background part as a service worker only. This was read from the code, not tried.
 
 ## 8. Optional integrations
 
@@ -194,7 +196,7 @@ One install can hold up to five accounts, for a household or a couple of friends
 
 ## 9. Scheduling, backups, upkeep
 
-**Settings › Configuration** shows every search and the main settings on one page you can print, and saves them to a file without keys, tokens, contact details or addresses. Importing a file shows the differences first; searches arrive paused and nothing is overwritten unless you tick it.
+**Settings › Configuration** shows every search and the main settings on one page you can print, and saves them to a file without keys, tokens, contact details, or server and email addresses. A search's own web link and location are in it. Importing a file shows the differences first; searches arrive paused and nothing is overwritten unless you tick it.
 
 Settings › Pipeline › Scheduler holds every interval and cron: scraping, email polling, backups, cleanup of old unsaved jobs, auto-reject of stale applications. Each cron field explains itself and offers presets. The scrape interval counts from the last scheduled scrape, so restarts do not reset it; one that is overdue runs two minutes after the backend starts. Crons (backups, cleanup) run only while the machine is on.
 
@@ -214,6 +216,6 @@ docker compose exec -T db sh -c 'pg_restore -U $POSTGRES_USER -d $POSTGRES_DB --
 
 To try a copy of your data elsewhere without it scraping, mailing or backing up as the real install, set `JN_SCHEDULER_DISABLED=1` in that copy's `.env`; the scheduler then does not start (manual runs still work).
 
-Update: `git pull && docker compose pull && docker compose up -d` (or `--build` if you build from source). Tables and settings migrate on startup; nothing to run by hand. `git pull` alone is not enough — the images must be pulled or rebuilt; an image older than the code is reported in the backend log, on `/health` (`image_outdated`) and in the dashboard's health line.
+Update: `git pull && docker compose pull && docker compose up -d` (or `--build` if you build from source). **On a fork, always build** (`git pull && docker compose up --build -d`): `docker-compose.yml` names the images of the original project, so `pull` would put its dashboard in front of the fork's backend. Tables and settings migrate on startup; nothing to run by hand. `git pull` alone is not enough — the images must be pulled or rebuilt; an image older than the code is reported in the backend log, on `/health` (`image_outdated`) and in the dashboard's health line.
 
 Update check: off by default. In Settings › Updates, pick New releases or New commits on `main` to be told when one is available; it never updates by itself. The commit mode reads the clone's commit from `.git`, which Compose mounts read-only into the backend; an install without a git clone gets "running commit unknown". Commits on `main` have no prebuilt images, so after `git pull` run `docker compose up --build -d` instead of `pull`. While it is Off, no request goes to GitHub.

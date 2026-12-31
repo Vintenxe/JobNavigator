@@ -106,7 +106,8 @@ imported the real package.
   when the posting's text raises it. Setting `scoring_candidate_context` (default `true`) turns it off.
 - `jobs.score_meta`: `{key: {"depth", "report_depth", "scored_at", "resume_name", "resume_hash",
   "context_hash", "posting_hash", "rubric_hash", "schema_hash", "provider", "model", "truncated",
-  "validation", "run_id"}}`, keyed like `cv_scores`.
+  "validation", "authorization_raised", "run_id"}}`, keyed like `cv_scores`; `jobs.posting_hash` keeps
+  the current posting's hash, so finding out-of-date scores reads no texts.
 - API: `score_meta: {display name: {..., "stale": [reasons], "report_current": bool}}`. Reasons:
   `resume_changed | context_changed | posting_changed | rubric_changed | resume_deleted`. Nothing is
   rescored on its own.
@@ -138,20 +139,21 @@ imported the real package.
 
 - [x] Baseline audit, subsystem maps, this plan
 - [x] Foundation: schema, strict migrations, backup on schema change, sightings, facts, cooldown, PG tests
-- [ ] §1 search groups: backend
-- [ ] §1 search groups: screen
-- [ ] §2 facts, provenance, filters: backend
-- [ ] §2/§3 job feed: screen
-- [ ] §3 scoring: backend
-- [ ] §3 scoring profile: screen
-- [ ] §4 résumé document: backend
-- [ ] §4 résumé editor: screen
-- [ ] §5 security findings
-- [ ] §6 USAJOBS (P1, disabled by default, fixtures only)
-- [ ] §7 configuration export/import, tracker gaps, cost labels (P1)
-- [ ] §8 company Test diagnostics (P1)
-- [ ] Independent review of the whole diff, fixes
-- [ ] Demonstration on synthetic data, final suites, report, runbook, draft PR
+- [x] §1 search groups: backend
+- [x] §1 search groups: screen
+- [x] §2 facts, provenance, filters: backend
+- [x] §2/§3 job feed: screen
+- [x] §3 scoring: backend
+- [x] §3 scoring profile: screen
+- [x] §4 résumé document: backend
+- [x] §4 résumé editor: screen
+- [x] §5 security findings
+- [x] §6 USAJOBS (P1, disabled by default, fixtures only)
+- [x] §7 configuration export/import, tracker gaps, cost labels (P1)
+- [x] §8 company Test diagnostics (P1)
+- [x] Independent review of the whole diff, fixes
+- [x] Audit of the brief against code and tests, gaps closed or disclosed in the report
+- [x] Demonstration on synthetic data, final suites, report, runbook, draft PR
 
 ## 6. Rollback
 
