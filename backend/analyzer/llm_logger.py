@@ -8,6 +8,7 @@ from uuid import UUID
 
 from backend.models.db import SessionLocal, LlmCallLog
 from backend.analyzer.llm_cost import calc_cost
+from backend.redact import scrub
 
 logger = logging.getLogger("jobnavigator.llm_logger")
 
@@ -46,7 +47,7 @@ def log_llm_call(
                 cost_usd=cost,
                 duration_ms=duration_ms,
                 success=success,
-                error=(error[:500] if error else None),  # truncate long error strings
+                error=(scrub(error)[:500] if error else None),  # truncate long error strings
             )
             db.add(row)
             db.commit()

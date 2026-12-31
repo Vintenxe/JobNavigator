@@ -13,6 +13,7 @@ from backend.countries import (DEFAULT_COUNTRY, normalize_country,
 from backend.models.db import get_db, Search, ScrapeLog, Job, JobSighting, is_acknowledged
 from backend.accounts.owned import get_owned_or_404
 from backend.accounts.settings import get_setting
+from backend.redact import scrub
 from backend.scraper import query_plan, search_modes as _modes
 from backend.scraper._shared import cooldown, run_control
 from backend.scraper._shared.filters import include_hit
@@ -296,8 +297,9 @@ def _group_fields(updates: dict, mode, search=None) -> None:
             updates[listed] = None
 
 
-@router.post("")
-def create_search(data: SearchCreate, db: Session = Depends(get_db)):
+def checked_payload(data: SearchCreate) -> dict:
+    """The columns of a new search, or an HTTPException that says what is wrong with it. Shared by
+    the form and the configuration import (routes_config.py)."""
     payload = data.model_dump()
     _checked_direct_url(payload.get("direct_url"))
     mode = _writable_mode(payload.get("search_mode") or "keyword")
@@ -318,7 +320,12 @@ def create_search(data: SearchCreate, db: Session = Depends(get_db)):
         # A paid source starts paused unless the client asked for an active search, so
         # nothing bills before the user has looked at the boards and Results wanted.
         payload["active"] = False
-    search = Search(**payload)
+    return payload
+
+
+@router.post("")
+def create_search(data: SearchCreate, db: Session = Depends(get_db)):
+    search = Search(**checked_payload(data))
     db.add(search)
     db.commit()
     return _search_to_dict(search)
@@ -900,7 +907,8 @@ def _search_to_dict(s: Search, last_log=None, waiting: Optional[dict] = None) ->
             getattr(last_log, "ran_at", None), s.warning_acknowledged_at),
         "created_at": s.created_at.isoformat() if s.created_at else None,
         # most recent ScrapeLog for this search (None until it has run once)
-        "last_error": (last_log.error if last_log else None),
+        "last_error": (scrub(last_log.error) if last_log else None),
+        "last_run_stopped": bool(last_log and (last_log.query_breakdown or {}).get("stopped")),
         "last_run_warning": (bool(last_log.is_warning) if last_log else False),
         # Boards that hard-failed on the last run, e.g.
         # [{"source": "zip_recruiter", "label": "ZipRecruiter", "error": "403"}]
@@ -908,7 +916,8 @@ def _search_to_dict(s: Search, last_log=None, waiting: Optional[dict] = None) ->
         "last_jobs_found": (last_log.jobs_found if last_log else None),
         "last_new_jobs": (last_log.new_jobs if last_log else None),
         # Per term, type and board (null after a one-query run); this account's own terms.
-        "last_query_breakdown": (last_log.query_breakdown if last_log else None),
+        "last_query_breakdown": (last_log.query_breakdown if last_log and (last_log.query_breakdown or {}).get("totals")
+                                 else None),
         # Its boards that are left alone after a refusal: [{source, label, until, reason}]
         "cooldowns": _cooldown_rows(cooldown.waiting(boards) if waiting is None else waiting, boards),
         "last_duration": (last_log.duration_seconds if last_log else None),

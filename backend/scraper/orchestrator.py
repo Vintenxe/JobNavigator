@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
+from backend.redact import scrub
 from backend.models.db import (
     SessionLocal,
     Search,
@@ -316,16 +317,19 @@ def _record_search_log(db, search: Search, result: dict, run_id=None, started_at
     # QA V-02: the scheduled batch passes its start time, so the interval is measured
     # start to start (see targets._elapsed_due).
     search.last_run_at = started_at or datetime.now(timezone.utc)
+    queries = result.get("query_breakdown")
+    if result.get("stopped"):   # the user ended it: neither an error nor a quiet day
+        queries = {**(queries or {"totals": {}, "queries": [], "notes": []}), "stopped": True}
     log = ScrapeLog(
         search_id=search.id,
         source=_source_for_search(search),
         jobs_found=result.get("jobs_found", 0),
         new_jobs=result.get("new_jobs", 0),
-        error=result.get("error"),
+        error=scrub(result.get("error")),
         # R3-A-03 plus the silent zero: see run_is_warning().
         is_warning=run_is_warning(result, breakdown),
         source_breakdown=breakdown,
-        query_breakdown=result.get("query_breakdown"),
+        query_breakdown=queries,
         duration_seconds=result.get("duration", 0),
         run_id=run_id,
     )
@@ -557,8 +561,25 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
 
 # ── Single-search trigger (API) ─────────────────────────────────────────────
 
+def _record_failed_search(search_id, error: Exception) -> None:
+    """The ScrapeLog row of a manual run that raised, in a session of its own (the run's may be
+    broken). Never raises: the run's own error is the one to report."""
+    import uuid
+    try:
+        db = SessionLocal()
+        try:
+            search = db.query(Search).filter(Search.id == search_id).first()
+            if search is not None:
+                _record_search_log(db, search, {"error": str(error) or type(error).__name__}, run_id=uuid.uuid4())
+        finally:
+            db.close()
+    except Exception as e:
+        logger.warning(f"Could not record the failed run of search {search_id}: {type(e).__name__}")
+
+
 async def _run_search_by_id(search_id: str, auto_score: Optional[bool] = None) -> dict:
     """Fetch one search by ID and dispatch (used by the API trigger endpoint); writes a ScrapeLog row and runs analyze_unscored_jobs if scoring is enabled and new jobs were found. Returns None if the search isn't found."""
+    from backend.scraper._shared.run_control import SearchAlreadyRunning
     db = SessionLocal()
     try:
         search = db.query(Search).filter(Search.id == search_id).first()
@@ -586,6 +607,12 @@ async def _run_search_by_id(search_id: str, auto_score: Optional[bool] = None) -
             result = await run_search(search, proxy_url=proxy_url)
         except ValueError:
             return  # unknown mode: silent return
+        except SearchAlreadyRunning:
+            raise       # the other run writes the row
+        except Exception as e:
+            # A run that failed or timed out is in the history like a scheduled one.
+            _record_failed_search(search_id, e)
+            raise
 
         breakdown = result.get("source_breakdown") or None
         failed_sources = source_errors(breakdown)

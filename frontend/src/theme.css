@@ -2696,6 +2696,22 @@
    ScoreRing's busy arc, which are progress indicators, not decoration. */
 @media (prefers-reduced-motion: reduce) { .jn-v2 * { transition-duration:0s !important; } }
 
+/* A page made for the printer (ConfigPanel.jsx): never on screen, and on paper it takes the
+   place of the app, black on white whatever the theme. */
+.jn-print { display:none; }
+@media print {
+  body:has(> .jn-print) > *:not(.jn-print) { display:none !important; }
+  html:has(.jn-print), body:has(> .jn-print) { height:auto !important; overflow:visible !important; background:#fff !important; }
+  .jn-print { display:block; color:#000; background:#fff; font:11px/1.45 Arial, sans-serif; }
+  .jn-print h1 { font-size:20px; margin:0 0 2px; }
+  .jn-print h2 { font-size:15px; margin:18px 0 6px; border-bottom:1px solid #999; break-after:avoid; }
+  .jn-print h3 { font-size:12px; font-weight:700; margin:10px 0 3px; break-after:avoid; }
+  .jn-print table { width:100%; border-collapse:collapse; }
+  .jn-print th { width:32%; text-align:left; font-weight:400; color:#444; vertical-align:top; padding:2px 10px 2px 0; }
+  .jn-print td { vertical-align:top; padding:2px 0; overflow-wrap:anywhere; white-space:pre-wrap; }
+  .jn-print tr { break-inside:avoid; }
+}
+
 /* ── The caption face (round 7 #4) ───────────────────────────────────────────
    98.css's "Pixelated MS Sans Serif" IS the MS Sans Serif bitmap converted to a
    webfont. It was dropped app-wide in round 6 because a bitmap face only renders

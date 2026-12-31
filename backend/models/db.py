@@ -603,6 +603,11 @@ class Application(AccountScoped, Base):
     last_email_received = Column(DateTime(timezone=True), nullable=True)
     last_email_snippet = Column(Text, nullable=True)
     status_transitions = Column(JSON, default=[])  # [{from, to, at, source}]
+    # What was sent, as it was then (backend/submitted.py); null = not recorded.
+    resume_version_id = Column(UUID(as_uuid=True), ForeignKey("resume_versions.id", ondelete="SET NULL"),
+                               nullable=True)
+    submitted_letter = Column(JSON(none_as_null=True), nullable=True)
+    checklist = Column(JSON(none_as_null=True), nullable=True)   # [{text, done}], the user's own steps
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     job = relationship("Job", back_populates="applications")
@@ -794,13 +799,15 @@ class Resume(AccountScoped, Base):
 
 class ResumeVersion(AccountScoped, Base):
     """An earlier state of a résumé's content, taken before a step that replaces it (tailoring,
-    a review, an import, a restore). Capped per résumé; see backend/resume_versions.py."""
+    a review, an import, a restore), or as it was sent with an application. Capped per résumé;
+    see backend/resume_versions.py."""
     __tablename__ = "resume_versions"
     __table_args__ = (Index("ix_resume_versions_resume_created", "resume_id", "created_at"),)
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     account_id = _account_fk()
-    resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id", ondelete="CASCADE"), nullable=False)
+    # Null once the résumé is deleted: only for a version an application was sent with.
+    resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id", ondelete="CASCADE"), nullable=True)
     reason = Column(String(40), nullable=False)
     template = Column(String, nullable=True)
     page_format = Column(String, nullable=True)

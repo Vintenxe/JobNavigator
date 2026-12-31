@@ -32,6 +32,7 @@ from backend.analyzer.score_keys import (
     PERSONA, is_resume_key, key_for, label_map, names_for, resume_names,
 )
 from backend.analyzer.scoring_context import RULES_VERSION
+from backend.redact import scrub
 
 SKIPPED = "_skipped"      # the no-text sentinel kept in cv_scores
 
@@ -169,7 +170,7 @@ def apply_score_result(job, result, cv_texts, depth: str) -> bool:
 
 def note_failure(job, reason: Optional[str]) -> None:
     """Record why the last attempt failed (None: it did not). Scores of earlier runs stay."""
-    job.score_error = str(reason)[:500] if reason else None
+    job.score_error = scrub(reason)[:500] if reason else None
     job.score_error_at = datetime.now(timezone.utc) if reason else None
 
 

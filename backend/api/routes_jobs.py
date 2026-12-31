@@ -1450,6 +1450,8 @@ async def update_job(job_id: str, updates: dict, background_tasks: BackgroundTas
             app = Application(job_id=job.id, status="applied",
                               status_transitions=[{"from": None, "to": "applied", "at": datetime.now(timezone.utc).isoformat(), "source": "ui"}])
             db.add(app)
+            from backend import submitted
+            submitted.record(db, app, submitted.tailored_copy(db, job.id))
             db.commit()
             created_application_id = str(app.id)
 

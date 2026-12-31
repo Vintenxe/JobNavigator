@@ -9,6 +9,7 @@ from backend.analyzer.llm_client import call_llm, llm_feature
 from backend.analyzer.llm_logger import log_llm_call
 from backend.analyzer.model_json import UNPARSEABLE_MESSAGE, parse_model_json
 from backend.models.db import SessionLocal, Job
+from backend.redact import scrub
 from backend.accounts.settings import get_setting
 from backend.scraper._shared.link_kinds import job_link
 from backend.scraper._shared.levels_jobs import is_levels_job
@@ -409,7 +410,7 @@ async def _assess(job, cv_texts: dict, job_text: str, cfg) -> dict:
             logger.warning(f"Job {job.id}: scoring reply {attempt}/2 not usable ({len(resp.get('text') or '')} characters): {error}")
         except Exception as e:
             error = str(e) or type(e).__name__
-            logger.error(f"LLM call failed: {e}")
+            logger.error(f"LLM call failed: {scrub(e)}")
             raise ScoringFailed(error)
         finally:
             try:
