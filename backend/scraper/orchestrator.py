@@ -7,6 +7,7 @@ manual run of one search (_run_search_by_id) or company feeds only the caller's 
 import asyncio
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -28,8 +29,14 @@ async def run_search(search: Search, proxy_url: Optional[str] = None, shared=Non
     returns the module's result dict, or raises ValueError on an unknown mode.
 
     `shared` (MT-8 `SharedFetch`) is passed only to the shareable modes and only when set, and
-    `proxy_url` only to the modes that take one, so a single search calls exactly as before."""
+    `proxy_url` only to the modes that take one, so a single search calls exactly as before.
+
+    One search has one run at a time, whichever trigger started it: a second one raises
+    `run_control.SearchAlreadyRunning`. A user's stop ends a source that runs itself in a thread
+    (`mode.stops_itself`) at its next step, with what it has; any other source is cancelled the
+    way the timeout does it, and stores nothing (they commit once, at the end)."""
     import importlib
+    from backend.scraper._shared import cooldown, run_control
     from backend.scraper.search_modes import get_mode
     mode = get_mode(search.search_mode)
     if mode is None:
@@ -43,6 +50,12 @@ async def run_search(search: Search, proxy_url: Optional[str] = None, shared=Non
             "error": f"{search.search_mode} has no scraper (jobs arrive from the Chrome extension)",
             "duration": 0,
         }
+    if not mode.asks_boards:
+        # A source of one site: left alone as a whole. The others leave out single boards.
+        waiting = cooldown.waiting([mode.key]).get(mode.key)
+        if waiting:
+            return {"jobs_found": 0, "new_jobs": 0, "duration": 0,
+                    "error": f"{mode.label} was not asked: {cooldown.cooldown_text(waiting)}"}
     module = importlib.import_module(f"backend.scraper.sources.{mode.module}")
     kwargs = {}
     if mode.takes_proxy:
@@ -50,14 +63,40 @@ async def run_search(search: Search, proxy_url: Optional[str] = None, shared=Non
     if mode.shareable and shared is not None:
         kwargs["shared"] = shared
     minutes = search_timeout_minutes()
+    stopped = {"jobs_found": 0, "new_jobs": 0, "error": None, "duration": 0, "stopped": True}
+    with run_control.running(getattr(search, "id", None), minutes * 60) as control:
+        if control.stopped:
+            return stopped
+        start = time.time()
+        try:
+            async with asyncio.timeout(minutes * 60) as limit:
+                if not mode.stops_itself:
+                    loop = asyncio.get_running_loop()
+                    control.on_stop(lambda: loop.call_soon_threadsafe(_end_now, limit, loop))
+                return await module.run(search, **kwargs)
+        except asyncio.TimeoutError:
+            if control.stopped and not mode.stops_itself:
+                return {**stopped, "duration": time.time() - start}
+            # The scheduler runs one scrape at a time: a search that never returns stops
+            # every later run. Cancel it and report the failure on its ScrapeLog row. A run
+            # that stored its jobs in this very moment did finish.
+            result = control.abandon()
+            if result is not None:
+                return result
+            raise RuntimeError(
+                f"Search did not finish in {minutes} min and was cancelled"
+                " (JN_SEARCH_TIMEOUT_MINUTES)") from None
+        except asyncio.CancelledError:
+            # The app is shutting down: a worker thread must not store anything after this.
+            control.abandon()
+            raise
+
+
+def _end_now(limit: asyncio.Timeout, loop) -> None:
     try:
-        return await asyncio.wait_for(module.run(search, **kwargs), minutes * 60)
-    except asyncio.TimeoutError:
-        # The scheduler runs one scrape at a time: a search that never returns stops
-        # every later run. Cancel it and report the failure on its ScrapeLog row.
-        raise RuntimeError(
-            f"Search did not finish in {minutes} min and was cancelled"
-            " (JN_SEARCH_TIMEOUT_MINUTES)") from None
+        limit.reschedule(loop.time())
+    except RuntimeError:
+        pass    # the run ended in the meantime
 
 
 def search_timeout_minutes() -> int:
@@ -106,7 +145,21 @@ def source_label(key: str) -> str:
     if k in SOURCE_LABELS:
         return SOURCE_LABELS[k]
     from backend.scraper.sources.apify import PRESETS   # Apify boards name themselves
-    return PRESETS[k].label if k in PRESETS else str(key or "")
+    if k in PRESETS:
+        return PRESETS[k].label
+    from backend.scraper.search_modes import SEARCH_MODES   # a source of one site
+    return SEARCH_MODES[k].label if k in SEARCH_MODES else str(key or "")
+
+
+def cooldown_sources(search) -> list:
+    """The keys this search's boards have in the cooldown store (_shared/cooldown.py): the boards
+    of a JobSpy or creative search, the mode key for a source of one site. A source that sees a
+    429 or 403 calls `cooldown.refused(key, status, retry_after)` with the same key."""
+    from backend.scraper.search_modes import get_mode
+    mode = get_mode(search.search_mode)
+    if mode is None or not mode.runnable:
+        return []
+    return list(search.sources or []) if mode.asks_boards else [mode.key]
 
 
 def source_errors(breakdown) -> list:
@@ -159,6 +212,8 @@ def run_is_warning(result: dict, breakdown) -> bool:
     The per-board test matters because the total hides it: LinkedIn 40 plus
     Indeed 0 sums to 40, and the run used to be recorded as healthy.
     """
+    if result.get("stopped"):
+        return bool(source_errors(breakdown))    # it was ended on purpose, not quiet
     return bool(
         source_errors(breakdown)
         or empty_sources(breakdown)
@@ -182,6 +237,7 @@ def summarize_search_run(label: str, result: dict) -> str:
     found = result.get("jobs_found", 0)
     new = result.get("new_jobs", 0)
     breakdown = result.get("source_breakdown")
+    queries = result.get("query_breakdown")
     log_id = result.get("scrape_log_id")
     if log_id:
         db = SessionLocal()
@@ -191,6 +247,7 @@ def summarize_search_run(label: str, result: dict) -> str:
                 found = row.jobs_found or 0
                 new = row.new_jobs or 0
                 breakdown = row.source_breakdown
+                queries = row.query_breakdown
         except Exception as e:          # a summary must never break the run
             logger.warning(f"Could not read back ScrapeLog {log_id}: {e}")
         finally:
@@ -200,6 +257,16 @@ def summarize_search_run(label: str, result: dict) -> str:
     filtered = filtered_count(breakdown)
     if filtered:
         summary += f", {filtered} filtered out"
+    # A search with several terms: how many, never which (run summaries are kept and exported).
+    totals = (queries or {}).get("totals") or {}
+    if totals:
+        summary += f" ({totals.get('terms')} terms, {totals.get('queries')} queries"
+        for key, what in (("duplicate", "duplicates"), ("over_budget", "over the limit")):
+            if totals.get(key):
+                summary += f", {totals[key]} {what}"
+        summary += ")"
+    if result.get("stopped"):
+        summary += " · stopped"
     # Name the boards that hard-failed, so "9 seen, +0 new" can't be mistaken
     # for a quiet day on every configured source.
     failed = describe_source_errors(breakdown)
@@ -258,6 +325,7 @@ def _record_search_log(db, search: Search, result: dict, run_id=None, started_at
         # R3-A-03 plus the silent zero: see run_is_warning().
         is_warning=run_is_warning(result, breakdown),
         source_breakdown=breakdown,
+        query_breakdown=result.get("query_breakdown"),
         duration_seconds=result.get("duration", 0),
         run_id=run_id,
     )
@@ -284,8 +352,9 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
     from backend.accounts.background import account_session, acting_as
     from backend.accounts.context import current_account
     from backend.scraper.search_modes import is_extension
+    from backend.scraper._shared.run_control import SearchAlreadyRunning
     from backend.scraper.targets import (
-        group_targets, is_shareable_search, load_active, reusable_key, search_due,
+        QueryFetches, by_priority, group_targets, is_shareable_search, load_active, reusable_key, search_due,
         search_fetch_params, search_key, search_target_due, shared_fetch_for,
         split_search_targets,
     )
@@ -294,7 +363,7 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
     skip_search_ids = set(getattr(skip, "search_ids", None) or ())
     skip_company_ids = set(getattr(skip, "company_ids", None) or ())
     try:
-        searches = load_active(db, Search, account_ids)
+        searches = by_priority(load_active(db, Search, account_ids))
         from backend.models.db import Company
         companies = load_active(db, Company, account_ids)
         # Plain (id, name, account) per search: later commits expire the rows (T5-01).
@@ -343,6 +412,7 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
         targets = split_search_targets(group_targets(runnable, _key))
         logger.info(f"Running {len(runnable)} active searches as {len(targets)} targets")
         sweep_accounts = []
+        already_running = []
 
         now = datetime.now(timezone.utc)
         from backend.scraper.sources.company_pages import _row_still_there
@@ -364,9 +434,12 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
             run_id = uuid.uuid4()
             # Every shareable target gets a SharedFetch, even with one subscriber, so a later
             # run (another account's Run all, the scheduled scrape) can reuse it; per-account
-            # modes (own session, paid Apify) keep calling their source directly.
-            shared = (shared_fetch_for(target.key, search_fetch_params(target.subscribers))
-                      if reusable_key(target.key) else None)
+            # modes (own session, paid Apify) keep calling their source directly. A search with
+            # several queries shares each of them on its own.
+            if reusable_key(target.key):
+                shared = shared_fetch_for(target.key, search_fetch_params(target.subscribers))
+            else:
+                shared = QueryFetches() if target.key[:2] == ("keyword", "own") else None
             for search in target.subscribers:
                 sid, sname, account = ident[id(search)]
                 # QA F10 / R1-05: each subscriber works in a fresh session of its own
@@ -382,6 +455,10 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
                         try:
                             kwargs = {"shared": shared} if shared is not None else {}
                             result = await run_search(search, proxy_url=proxy_url, **kwargs)
+                        except SearchAlreadyRunning:
+                            logger.info(f"Search '{sname}' skipped: another run of it is in progress")
+                            already_running.append(sname)
+                            continue
                         except ValueError as e:
                             # Unknown search_mode — log and skip, don't abort the whole batch
                             logger.warning(f"Search '{sname}': {e}, skipping")
@@ -470,7 +547,10 @@ async def run_all(force: bool = False, account_ids=None, skip=None):
         # Handed to the caller so a manual run's summary can say what did not run
         # (companies with no URLs, or — scheduler only — companies not yet due), and the
         # scheduled run's summary which accounts hit errors.
-        return {"companies": company_summary, "errors": errors}
+        outcome = {"companies": company_summary, "errors": errors}
+        if already_running:
+            outcome["already_running"] = already_running
+        return outcome
     finally:
         db.close()
 

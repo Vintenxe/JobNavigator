@@ -914,6 +914,9 @@ async def trigger_all_scrapes():
             if len(skipped) > 4:
                 shown += f", +{len(skipped) - 4} more"
             summary += f" - {len(skipped)} skipped: {shown}"
+        busy = outcome.get("already_running") or []
+        if busy:
+            summary += f" - {len(busy)} left out, already running: {', '.join(busy[:4])}"
         return summary
 
     try:
