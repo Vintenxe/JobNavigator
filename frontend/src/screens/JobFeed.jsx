@@ -4,13 +4,20 @@ import api from '../api'
 import { useToasts, ToastStack } from '../Toast'
 import ConfirmDialog from '../ConfirmDialog'
 import { useEscape, useSettled, useSingleOpen, useWarm, NBSP, DASH } from '../hooks'
-import { LINK_KINDS, closedTag, linkKindParam, linkTag, openLink } from '../linkKinds'
+import { LINK_KINDS, closedTag, linkTag, openLink, webLink } from '../linkKinds'
 import { isShortcut, track } from '../telemetry'
-import { Button, Card, Check as UICheck, CheckGlyph, CopyGlyph, CrossGlyph, Dot, FooterRow, GlyphBadge, HeaderRow, Heading, Helper, IconButton, Input, kb, Label, Link, Menu, MenuItem, Meter, ModalPanel, NavLink, PageTitle, Pill, Row, Rule, ScoreRing, SearchInput, SectionHead, Segmented, Spinner, TableHead, TableRow, Tag, ZOOM_MAX, ZOOM_MIN, ZoomFloater } from '../ui'
+import { Button, Card, Check as UICheck, CheckGlyph, CopyGlyph, CrossGlyph, Dot, FooterRow, GlyphBadge, HeaderRow, Heading, Helper, IconButton, Input, kb, Label, Link, Menu, MenuItem, Meter, ModalPanel, NavLink, PageTitle, Pill, Row, Rule, ScoreRing, SearchInput, SectionHead, Segmented, Spinner, Tag, VisuallyHidden, ZOOM_MAX, ZOOM_MIN, ZoomFloater } from '../ui'
 import TailorNotes from './TailorNotes'
 import { ANALYZE, NO_BASES_HINT, SCORE_RESUME, TAILOR, activityText, noScoreSource,feedActivity, flightDetail, flightTypes, ghostTabs, tabBusy, tabBusyHint, tailorMarkTitle } from './feedActivity'
 import { PICK_KEY, clickMods, clickSelection } from './rowSelect'
 import { useApifyBoards, apifySourceLabel } from '../apifyBoards'
+import { payLabel } from '../jobFacts'
+import { requirementCounts, requirementSummary, scoreState, staleText, SCORE_STATES } from '../scoreView'
+import { FILTER_DEFAULTS as DEFAULTS, SALARY_STATES, cleanFilters, filterParams, hiddenUnknowns, moreCount, onlyStatus } from '../feedFilters'
+import { addView, deleteView, loadViews, renameView, storeViews } from '../savedViews'
+import { Check, Drop, HiddenUnknowns, MoreFilters, ViewsMenu } from './FeedFilters'
+import JobFacts from './JobFacts'
+import { Breakdown, Findings, Provenance, Requirements, ScoreStrip } from './ScoreReport'
 
 const FILTERS_KEY = 'v2_feed_filters'
 const SORT_KEY = 'v2_feed_sort'
@@ -58,11 +65,6 @@ const scoreEntries = (j) => Object.entries(j.cv_scores || {}).filter(([, v]) => 
 const bestScore = (j) => { const e = scoreEntries(j); return e.length ? Math.max(...e.map(([, v]) => v)) : 0 }
 const scoredCount = (j) => scoreEntries(j).length
 const isTailoredName = (n) => n === 'Tailored'
-const fmtSalary = (min, max) => {
-  if (!min && !max) return null
-  const f = (v) => `$${Math.round(v / 1000)}K`
-  return min && max && min !== max ? `${f(min)} - ${f(max)}` : f(min || max)
-}
 const H1B = {
   likely: { label: 'H-1B Likely', c: 'var(--good)' },
   possible: { label: 'H-1B Possible', c: 'var(--muted)' },
@@ -110,54 +112,6 @@ const everyText = (min) => {
   if (!h) return part(r, 'minute')
   return r ? `${part(h, 'hour')} ${part(r, 'minute')}` : part(h, 'hour')
 }
-const DEFAULTS = { status: ['new'], company: [], source: [], h1b_verdict: [], location: [], arrangement: [], link_kind: [], open_state: [], min_score: '', min_salary: '', max_salary: '' }
-
-// small dropdown shell (trigger pill + panel + backdrop). Flips to right-align
-// when the panel would overflow the viewport's right edge.
-//
-// `inset` wraps field-row popups (Score, Salary) in the same 11px gutter list-menu items get from MenuItem's padding,
-// so all six popups share one inner content edge (17px in from the panel border).
-function Drop({ label, active, open, onToggle, children, width = 216, trigger, onClear, inset }) {
-  const ref = useRef(null)
-  const [pos, setPos] = useState(null)
-  useLayoutEffect(() => {
-    if (!open || !ref.current) { setPos(null); return }
-    const r = ref.current.getBoundingClientRect()
-    // fixed positioning escapes the list/detail clip; flip left when it would
-    // overflow the right edge, and keep it on-screen
-    const left = (r.left + width > window.innerWidth - 12) ? Math.max(8, r.right - width) : r.left
-    setPos({ left, top: r.bottom + 5 })
-  }, [open, width])
-  return (
-    <div ref={ref} style={{ position: 'relative', flex: '0 0 auto' }}>
-      {trigger ? trigger(onToggle) : (
-        <Pill on={active} onClick={onToggle} ariaExpanded={open} ariaHaspopup="menu">
-          {label}
-          {active && onClear
-            ? <span onClick={(e) => { e.stopPropagation(); onClear() }} title="Clear" style={{ fontSize: 11, opacity: 0.7 }}>✕</span>
-            : <span style={{ fontSize: 10, opacity: 0.6 }}>▾</span>}
-        </Pill>
-      )}
-      {open && pos && (
-        <>
-          <div onClick={onToggle} style={{ position: 'fixed', inset: 0, zIndex: 44 }} />
-          <Menu className="v2-scroll" style={{ position: 'fixed', left: pos.left, top: pos.top, zIndex: 45, width, maxHeight: 360, overflowY: 'auto', overflowX: 'hidden', boxSizing: 'border-box' }}>
-            {inset ? <div style={{ padding: '6px 11px' }}>{children}</div> : children}
-          </Menu>
-        </>
-      )}
-    </div>
-  )
-}
-function Check({ on, label, count, onClick }) {
-  return (
-    <MenuItem ellipsis onClick={onClick} hint={count} hintMono
-      icon={<UICheck checked={on} />}>
-      {label}
-    </MenuItem>
-  )
-}
-
 // pick modifier: ⌘ on macOS, Ctrl elsewhere (matches rowClick's metaKey||ctrlKey).
 // Shared with the Applications list, which carries the same selection gestures.
 const SHORTCUTS = [['j / f / ↓', 'Next job'], ['k / g / ↑', 'Previous job'], ['s', 'Save / unsave'], ['x', 'Skip'], ['a', 'Mark applied'], ['e / o', 'Open posting'], ['r', 'Rescore'], ['t', 'Tailor résumé'], ['c', 'Cover letter'], ['Esc', 'Close menus'], [`${PICK_KEY}-click`, 'Select'], ['Shift-click', 'Select range']]
@@ -172,7 +126,7 @@ export default function V2JobFeed() {
   const [loadError, setLoadError] = useState(false)   // a failed list is not an empty one
   const [filters, setFilters] = useState(() => {
     let f = DEFAULTS
-    try { const s = JSON.parse(localStorage.getItem(FILTERS_KEY)); if (s) f = { ...DEFAULTS, ...s } } catch {}
+    try { f = cleanFilters(JSON.parse(localStorage.getItem(FILTERS_KEY))) } catch {}
     // ?company=<name> scopes the feed to one company (from Companies → View in feed)
     try { const c = new URLSearchParams(window.location.search).get('company'); if (c) f = { ...f, company: [c] } } catch {}
     return f
@@ -214,10 +168,12 @@ export default function V2JobFeed() {
   const [reportTab, setReportTab] = useState(0)   // per-job: reports differ per résumé, so this resets
   const [reqFilter, setReqFilter] = useState(() => loadUI().reqFilter ?? 'all')
   const [showMatched, setShowMatched] = useState(() => loadUI().showMatched ?? false)
+  const [lightFor, setLightFor] = useState(null)   // the job whose Light-only scores are unfolded under the band
+  const [factsOpen, setFactsOpen] = useState(() => loadUI().factsOpen ?? false)
   const [breakdownOpen, setBreakdownOpen] = useState(() => loadUI().breakdownOpen ?? true)
   const [keywordOpen, setKeywordOpen] = useState(() => loadUI().keywordOpen ?? true)
   const [reqOpen, setReqOpen] = useState(() => loadUI().reqOpen ?? true)
-  useEffect(() => { try { localStorage.setItem(UI_KEY, JSON.stringify({ headOpen, reportOpen, breakdownOpen, keywordOpen, reqOpen, reqFilter, showMatched })) } catch {} }, [headOpen, reportOpen, breakdownOpen, keywordOpen, reqOpen, reqFilter, showMatched])
+  useEffect(() => { try { localStorage.setItem(UI_KEY, JSON.stringify({ headOpen, reportOpen, factsOpen, breakdownOpen, keywordOpen, reqOpen, reqFilter, showMatched })) } catch {} }, [headOpen, reportOpen, factsOpen, breakdownOpen, keywordOpen, reqOpen, reqFilter, showMatched])
   const [viewCached, setViewCached] = useState(__DEMO__)
   const [cachedHtml, setCachedHtml] = useState(null)
   // Posting zoom. `postZoom` is what the frames render at whether or not the
@@ -258,6 +214,11 @@ export default function V2JobFeed() {
   const [openCounts, setOpenCounts] = useState({})        // {open, closed}: the Posting menu (still_open.py)
   const [linkKindCounts, setLinkKindCounts] = useState({})   // {direct|board|easy_apply: n}, own filter lifted
   const [statusCounts, setStatusCounts] = useState({})   // {status: n} — counted with the Status filter itself lifted
+  // the facts' counts by value, and the searches that found the jobs ([{ id, name, count }])
+  const [factCounts, setFactCounts] = useState({ salary_state: {}, employment_type: {}, clearance: {}, posted: {}, score_state: {}, repeats: 0 })
+  const [finders, setFinders] = useState([])
+  const [views, setViews] = useState(loadViews)
+  const [said, setSaid] = useState('')          // read out, never drawn: which view was applied
   const [facetsOk, setFacetsOk] = useState(false)        // the facets answered at least once (T7-08)
   const [scrapeEvery, setScrapeEvery] = useState(null)   // scrape_interval_minutes, for the never-scraped empty state
   const [scoreBands, setScoreBands] = useState({})       // {"70": n, …} — what each Score preset would leave
@@ -289,6 +250,7 @@ export default function V2JobFeed() {
   const [rescoreOpts, setRescoreOpts] = useState([])
   const [rescoreSel, setRescoreSel] = useState([])
   const [rescoreDepth, setRescoreDepth] = useState('full')
+  const [fullScope, setFullScope] = useState('best')   // scoring_full_scope: 'each' = one Full call per résumé
   const scoreWatchRef = useRef([])
   const pendingRef = useRef({})   // {jobId:{title,company}} → completion toast
   const seenActiveRef = useRef(new Map())   // jobId → Set(op types) confirmed in-flight (avoids first-tick false completion)
@@ -320,23 +282,7 @@ export default function V2JobFeed() {
   const setNum = (key, v) => { setNumDraft((p) => ({ ...p, [key]: v })); clearTimeout(numTimer.current); numTimer.current = setTimeout(() => setF({ [key]: v }), 400) }
   // The one filter set the list and every filter menu share. The default view is the
   // OPEN set (new + saved); skipped/applied/ignored need an explicit Status filter.
-  const facetParams = useMemo(() => {
-    const p = {}
-    if (filters.status.length) p.status = filters.status.join(',')   // nothing picked = every status; the first-run default is New (DEFAULTS)
-    if (filters.company.length) p.company = filters.company.join(',')
-    if (filters.source.length) p.source = filters.source.join(',')
-    if (filters.h1b_verdict.length) p.h1b_verdict = filters.h1b_verdict.join(',')
-    if (filters.location.length) p.location = filters.location.join(',')
-    if (filters.arrangement.length) p.arrangement = filters.arrangement.join(',')
-    if (filters.link_kind.length) p.link_kind = linkKindParam(filters.link_kind)
-    if (filters.open_state.length === 1) p.open_state = filters.open_state[0]   // both = no filter
-    if (filters.min_score !== '') p.min_score = filters.min_score
-    if (filters.min_salary) p.min_salary = Number(filters.min_salary) * 1000
-    if (filters.max_salary) p.max_salary = Number(filters.max_salary) * 1000
-    if (dSearch) p.title_search = dSearch
-    if (searchId) p.search_id = searchId
-    return p
-  }, [filters, dSearch, searchId])
+  const facetParams = useMemo(() => filterParams(filters, { title: dSearch, searchId }), [filters, dSearch, searchId])
   // Read through a ref so `loadFacets` keeps one identity: it is a useSettled loader
   // and an effect dependency, and a new function each render would re-run both.
   const facetParamsRef = useRef(facetParams); facetParamsRef.current = facetParams
@@ -358,7 +304,13 @@ export default function V2JobFeed() {
     setLinkKindCounts(Object.fromEntries(named(data.link_kinds).map((x) => [x.name, x.count])))
     setOpenCounts(Object.fromEntries(named(data.open_states).map((x) => [x.name, x.count])))
     setFacetsOk(true)
-    setScoreBands(Object.fromEntries(named(data.score_bands).map((x) => [x.name, x.count])))
+    const counts = (rows) => Object.fromEntries(named(rows).map((x) => [x.name, x.count]))
+    setScoreBands(counts(data.score_bands))
+    setFactCounts({
+      salary_state: counts(data.salary_states), employment_type: counts(data.employment_types), clearance: counts(data.clearances),
+      posted: counts(data.posted_bands), score_state: counts(data.score_states), repeats: counts(data.possible_copies).true ?? 0,
+    })
+    setFinders((data.searches || []).filter((x) => x && x.id))
   }).catch(() => { /* silent: the filter menus; the list itself shows its own error state */ }), [])
   // The screen-level facets settle as one, so the header doesn't flash "0 open roles" before each answers.
   const { ready: facetsReady } = useSettled([
@@ -568,8 +520,8 @@ export default function V2JobFeed() {
     try { const { data } = await api.patch(`/jobs/${job.id}`, changes); refreshStats(); return data || true }
     catch (e) { console.error(e); pushToast({ kind: 'error', msg: `Couldn't update "${job.title}"` }); fetchJobs(); return false }
   }, [patchLocal, fetchJobs, refreshStats, pushToast])
-  const watchForScore = useCallback((id) => {
-    if (id && !scoreWatchRef.current.some((w) => w.id === id)) scoreWatchRef.current = [...scoreWatchRef.current, { id, until: Date.now() + 90000 }]
+  const watchForScore = useCallback((id, error) => {
+    if (id && !scoreWatchRef.current.some((w) => w.id === id)) scoreWatchRef.current = [...scoreWatchRef.current, { id, error: error || null, until: Date.now() + 90000 }]
   }, [])
   // "Applied" is compound — the PATCH also creates an Application and, for an unknown company, a Company row.
   // `created` carries those ids so Undo can delete them; an already-applied/known-company job reports nothing.
@@ -589,7 +541,7 @@ export default function V2JobFeed() {
       } catch (e) { console.error(e); pushToast({ kind: 'error', msg: `Couldn't undo that — "${job.title}" is unchanged` }); fetchJobs() }
     } })
   }, [pushToast, fetchJobs, refreshStats])
-  const saveJob = async (j) => { const willSave = !j.saved, ps = j.status, pv = j.saved; if (willSave && scoredCount(j) === 0) watchForScore(j.id); if (await patchRemote(j, { saved: willSave, status: willSave ? 'saved' : 'new' })) { showUndo(j, ps, pv, `${willSave ? 'Saved' : 'Unsaved'} "${j.title}"`); if (willSave) track('job_saved') } }
+  const saveJob = async (j) => { const willSave = !j.saved, ps = j.status, pv = j.saved; if (willSave && scoredCount(j) === 0) watchForScore(j.id, j.score_error); if (await patchRemote(j, { saved: willSave, status: willSave ? 'saved' : 'new' })) { showUndo(j, ps, pv, `${willSave ? 'Saved' : 'Unsaved'} "${j.title}"`); if (willSave) track('job_saved') } }
   const skipJob = async (j) => { const ps = j.status, pv = j.saved; if (await patchRemote(j, { status: 'skip' })) { showUndo(j, ps, pv, `Skipped "${j.title}"`); track('job_skipped') } }
   const opened = (j) => track('job_opened', { link_kind: j?.link_kind || 'none' })
   const applyJob = async (j) => {
@@ -657,22 +609,24 @@ export default function V2JobFeed() {
   // rescoreJob holds { label, jobs:[...] } — one job or a bulk set
   // `preferDepth` is for the one caller that is asking for a specific depth (the
   // report band's "Full report" — a Light score has nothing to open)
-  const loadRescoreOpts = useCallback(async (preferDepth) => {
+  // `preferId`: the résumé whose score is to be made again, so that one is ticked, not the default
+  const loadRescoreOpts = useCallback(async (preferDepth, preferId) => {
     setRescoreDepth(preferDepth || defaultDepth)
     try {
       const [rz, st] = await Promise.all([api.get('/resumes?is_base=true'), api.get('/settings')])
       const opts = (rz.data || []).map((r) => ({ id: r.id, name: r.name, note: 'base' }))
       if (personaAvailable) opts.push({ id: 'persona', name: 'Persona', note: 'from Persona' })
       setRescoreOpts(opts)
-      const def = st.data?.default_resume_id
+      const def = opts.some((o) => o.id === preferId) ? preferId : st.data?.default_resume_id
       setRescoreSel(def && opts.some((o) => o.id === def) ? [def] : opts.map((o) => o.id))
       const depth = st.data?.scoring_default_depth === 'full' ? 'full' : 'light'
       setDefaultDepth(depth)
+      setFullScope(st.data?.scoring_full_scope === 'each' ? 'each' : 'best')
       setRescoreDepth(preferDepth || depth)
     // this list IS the modal — an empty body with a dead Score button would explain nothing
     } catch (e) { console.error(e); setRescoreOpts([]); setRescoreSel([]); pushToast({ kind: 'error', msg: 'Could not load your résumés — nothing to score against.' }) }
   }, [personaAvailable, defaultDepth, pushToast])
-  const openRescore = useCallback((job, preferDepth) => { setRescoreJob({ verb: scoredCount(job) > 0 ? 'Rescore' : 'Score', title: job.title, company: job.company, jobs: [job] }); loadRescoreOpts(preferDepth) }, [loadRescoreOpts])
+  const openRescore = useCallback((job, preferDepth, preferId) => { setRescoreJob({ verb: scoredCount(job) > 0 ? 'Rescore' : 'Score', title: job.title, company: job.company, jobs: [job] }); loadRescoreOpts(preferDepth, preferId) }, [loadRescoreOpts])
   const runRescore = useCallback(async () => {
     const target = rescoreJob
     if (!target || !rescoreSel.length) return
@@ -798,7 +752,10 @@ export default function V2JobFeed() {
   // sign-in overlays above the shell then never see it (R4-E2E-01).
   // No INPUT guard here, so Escape still works from inside a filter menu's search box.
   const escOpen = menu != null || rowMenu != null || headMenu || shortcutsOpen || picker != null || rescoreJob != null
-  useEscape(() => { setMenu(null); setRowMenu(null); setHeadMenu(false); setShortcutsOpen(false); setPicker(null); setRescoreJob(null) }, !confirm && escOpen)
+  useEscape(() => {
+    // closing a filter menu from inside it puts the keyboard back on the pill that opened it
+    document.activeElement?.closest?.('[data-drop]')?.querySelector('[aria-haspopup]')?.focus()
+    setMenu(null); setRowMenu(null); setHeadMenu(false); setShortcutsOpen(false); setPicker(null); setRescoreJob(null) }, !confirm && escOpen)
 
   // keyboard
   useEffect(() => {
@@ -970,7 +927,8 @@ export default function V2JobFeed() {
         if (now > it.until) continue
         try {
           const { data } = await api.get(`/jobs/${it.id}`)
-          if (data.cv_scores && Object.keys(data.cv_scores).length) { setJobs((prev) => prev.map((j) => j.id === it.id ? data : j)); setDetail((d) => (d && d.id === it.id ? data : d)) }
+          // a score, or a failure that is not the one the job already had
+          if ((data.cv_scores && Object.keys(data.cv_scores).length) || (data.score_state === 'failed' && data.score_error !== it.error)) { setJobs((prev) => prev.map((j) => j.id === it.id ? data : j)); setDetail((d) => (d && d.id === it.id ? data : d)) }
           else keep.push(it)
         } catch { keep.push(it) }
       }
@@ -979,6 +937,25 @@ export default function V2JobFeed() {
     const h = setInterval(tick, 3000)
     return () => clearInterval(h)
   }, [])
+
+  // Jobs a background scoring pass has picked say so (`score_state`) but have no run of their own to
+  // follow, so a few at a time are read again until their state changes.
+  const claimedIds = jobs.filter((j) => j.score_state === 'scoring' && !(j.in_flight || []).length).map((j) => j.id)
+  const claimedKey = claimedIds.join(',')
+  useEffect(() => {
+    if (!claimedKey) return undefined
+    const all = claimedKey.split(',')
+    let at = 0
+    const h = setInterval(() => {
+      const batch = [...new Set([0, 1, 2, 3].map((k) => all[(at + k) % all.length]))]
+      at = (at + batch.length) % all.length
+      batch.forEach((id) => api.get(`/jobs/${id}`).then(({ data }) => {
+        if (data.score_state === 'scoring') return
+        setJobs((prev) => prev.map((j) => (j.id === id ? data : j))); setDetail((d) => (d && d.id === id ? data : d))
+      }).catch(() => { /* asked again on a later turn */ }))
+    }, 6000)
+    return () => clearInterval(h)
+  }, [claimedKey])
 
   // in-flight poll: tracked tailor/analyze ops → refetch + completion toast when they finish
   useEffect(() => {
@@ -1045,6 +1022,28 @@ export default function V2JobFeed() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobs.map((j) => ((j.in_flight || []).length ? j.id : null)).filter(Boolean).join(','), watchExtra.join(',')])
 
+  // ── saved views ──
+  const viewState = { filters, sort: sortBy, title: search.trim() }
+  const keepViews = (next) => {
+    setViews(next)
+    if (!storeViews(next)) pushToast({ kind: 'error', msg: 'This browser did not keep the view. It is gone after a reload; free some storage and save it again.' })
+  }
+  const applyView = (v) => {
+    clearTimeout(numTimer.current)   // a number still being typed belongs to the filters this replaces
+    setFilters(cleanFilters(v.filters)); setSortBy(v.sort); setSearch(v.title || ''); setDSearch(v.title || ''); setSearchId('')
+    setSel(0); setMenu(null); setSaid(`Showing the view ${v.name}`)
+  }
+  const saveView = (name) => {
+    // the ?search= scope is a filter too: kept as "Found by", which holds the same jobs
+    const found = searchId && !filters.found_by.length ? [searchId] : filters.found_by
+    keepViews(addView(views, name, { ...viewState, filters: { ...filters, found_by: found } }))
+    setSaid(`Saved the view ${name}`)
+  }
+  const removeView = (v) => setConfirm({
+    title: `Delete the view “${v.name}”?`, body: 'Only the saved filters go. No job changes.', label: 'Delete view', danger: true,
+    onConfirm: () => { setConfirm(null); keepViews(deleteView(views, v.id)); setSaid(`Deleted the view ${v.name}`) },
+  })
+
   const setF = (patch) => { setFilters((f) => ({ ...f, ...patch })); setSel(0) }
   const togF = (key, val) => setF({ [key]: filters[key].includes(val) ? filters[key].filter((x) => x !== val) : [...filters[key], val] })
   // the list head's select-all cell: `all` is every shown row picked, `some` is any
@@ -1058,24 +1057,27 @@ export default function V2JobFeed() {
   const visaTitle = d ? (d.h1b_company_lca_count ? `Based on ${d.h1b_company_lca_count} H-1B filings` : 'No H-1B filings on record') : ''
   const visaCol = d ? (d.h1b_verdict === 'likely' ? 'var(--good)' : d.h1b_verdict === 'unlikely' ? 'var(--warn)' : 'var(--muted)') : ''
 
+  const dPay = payLabel(d)
   // ── detail report derivation ──
   const reports = d ? scoreEntries(d).map(([name, score]) => ({ name, score, tailored: isTailoredName(name), rpt: (d.scoring_report || {})[name] })).sort((a, b) => b.score - a.score) : []
   const best = reports[0]
   const active = reports[Math.min(reportTab, Math.max(0, reports.length - 1))]
   const rpt = active?.rpt
   const reqRows = rpt?.requirement_mapping || []
-  const reqMet = reqRows.filter((r) => r.matched).length
   const coverage = rpt?.keyword_coverage_pct
   // the collapsed band header is one résumé's story — the best one
   const bandReq = best?.rpt?.requirement_mapping || []
-  const bandMet = bandReq.filter((r) => r.matched).length
+  const bandCounts = requirementCounts(bandReq)
   const bandCov = best?.rpt?.keyword_coverage_pct
   // What is in flight for the open job, and what it is working on (feedActivity.js).
   // The rule: a report that EXISTS is never hidden by a run — a scored job keeps
   // its band, its tabs and its ring while it is scored again, and the run shows
   // as a trailing item on the band instead of a takeover.
   const dAct = feedActivity(d)
-  const running = dAct.running
+  const running = dAct.running || d?.score_state === 'scoring'   // a background pass has it, too
+  const dState = scoreState(d, running)
+  const metaOf = (name) => (d?.score_meta || {})[name]
+  const bestStale = staleText(metaOf(best?.name)?.stale)
   const dActText = activityText(dAct)
   const dActInk = dAct.tone === 'ai' ? 'var(--ai)' : 'var(--accent)'
   const dScored = reports.length > 0
@@ -1088,12 +1090,15 @@ export default function V2JobFeed() {
   // The report only *covers* the posting while the top is standing. Collapsed, the whole band is
   // display:none, so a still-set `reportOpen` must not keep hiding the posting too.
   const reportCovers = reportShown && !anaCollapsed
+  // Without a report the band unfolds a short list instead: each résumé's number and how it was made.
+  const lightOpen = !hasReport && dScored && lightFor === d.id
+  const toggleBand = hasReport ? () => { setReportOpen((v) => !v); if (!reportOpen && best) setReportTab(Math.max(0, reports.indexOf(best))) }
+    : () => setLightFor(lightOpen ? null : d.id)
   const anaHint = anaCollapsed ? 'Show job details & analysis' : 'Hide job details & analysis — posting only'
   const dCached = cachedAvail   // hoisted above the frame effects, which need it too
   // T7-08: no job in any status under the other (default, empty) filters = never scraped into
   const neverScraped = facetsOk && !dSearch && !searchId
-    && ['company', 'source', 'h1b_verdict', 'location', 'arrangement', 'link_kind', 'open_state'].every((k) => !(filters[k] || []).length)
-    && filters.min_score === '' && !filters.min_salary && !filters.max_salary
+    && onlyStatus(filters)
     && Object.values(statusCounts).reduce((a, n) => a + (Number(n) || 0), 0) === 0
 
   return (
@@ -1192,7 +1197,7 @@ export default function V2JobFeed() {
         <Drop label={`Link${filters.link_kind.length ? ` · ${filters.link_kind.length}` : ''}`} active={filters.link_kind.length > 0} onClear={() => setF({ link_kind: [] })} open={menu === 'link'} onToggle={() => setMenu(menu === 'link' ? null : 'link')} width={196}>
           {LINK_KINDS.map((k) => <Check key={k.key} on={filters.link_kind.includes(k.key)} label={k.label} count={k.kinds.reduce((n, kind) => n + (linkKindCounts[kind] ?? 0), 0)} onClick={() => togF('link_kind', k.key)} />)}
         </Drop>
-        <Drop inset label={filters.min_score !== '' ? `Score ≥ ${filters.min_score}` : 'Score ≥'} active={filters.min_score !== ''} onClear={() => setF({ min_score: '' })} open={menu === 'score'} onToggle={() => setMenu(menu === 'score' ? null : 'score')} width={234}>
+        <Drop inset tall label={filters.min_score !== '' ? `Score ≥ ${filters.min_score}${filters.score_state.length ? ' · 1' : ''}` : filters.score_state.length === 1 ? `Score · ${SCORE_STATES.find(([k]) => k === filters.score_state[0])[1]}` : filters.score_state.length ? `Score · ${filters.score_state.length}` : 'Score ≥'} active={filters.min_score !== '' || filters.score_state.length > 0} onClear={() => setF({ min_score: '', score_state: [] })} open={menu === 'score'} onToggle={() => setMenu(menu === 'score' ? null : 'score')} width={234}>
           <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
             {/* each preset carries what it would leave, counted over the other active filters */}
             {[70, 80, 90].map((n) => <Pill key={n} size="sm" on={filters.min_score === String(n)} onClick={() => setF({ min_score: String(n) })} style={{ flex: 1 }} title={`${scoreBands[String(n)] ?? 0} job${(scoreBands[String(n)] ?? 0) === 1 ? '' : 's'} score ${n} or better`}>{n}<span style={{ fontSize: 10.5, opacity: 0.55 }}>{scoreBands[String(n)] ?? 0}</span></Pill>)}
@@ -1203,8 +1208,16 @@ export default function V2JobFeed() {
               ariaLabel="Minimum score" style={{ flex: 1, minWidth: 0 }} />
           </div>
           <Helper size="xs" style={{ marginTop: 8 }}>Also hides unscored jobs</Helper>
+          <Rule style={{ margin: '10px 0 6px' }} />
+          <div role="group" aria-label="State of the score" style={{ margin: '0 -11px' }}>
+            {SCORE_STATES.map(([k, label]) => (
+              // counting the out-of-date ones means reading every score, so the menu leaves that number out
+              <Check key={k} on={filters.score_state.includes(k)} label={label} count={factCounts.score_state[k]} onClick={() => togF('score_state', k)}
+                title={k === 'scored' ? 'Out-of-date scores included' : k === 'stale' ? 'The résumé, posting, Persona facts or scoring instructions changed since' : undefined} />
+            ))}
+          </div>
         </Drop>
-        <Drop inset label={filters.min_salary && filters.max_salary ? `$${filters.min_salary}K–$${filters.max_salary}K` : filters.min_salary ? `Salary ≥ $${filters.min_salary}K` : filters.max_salary ? `Salary ≤ $${filters.max_salary}K` : 'Salary'} active={!!(filters.min_salary || filters.max_salary)} onClear={() => setF({ min_salary: '', max_salary: '' })} open={menu === 'salary'} onToggle={() => setMenu(menu === 'salary' ? null : 'salary')} width={288}>
+        <Drop inset tall label={`${filters.min_salary && filters.max_salary ? `$${filters.min_salary}K–$${filters.max_salary}K` : filters.min_salary ? `Salary ≥ $${filters.min_salary}K` : filters.max_salary ? `Salary ≤ $${filters.max_salary}K` : 'Salary'}${filters.salary_state.length ? ` · ${filters.salary_state.length}` : ''}`} active={!!(filters.min_salary || filters.max_salary || filters.salary_state.length)} onClear={() => setF({ min_salary: '', max_salary: '', salary_state: [], keep_unknown_pay: false })} open={menu === 'salary'} onToggle={() => setMenu(menu === 'salary' ? null : 'salary')} width={288}>
           <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
             {[150, 180, 220].map((n) => <Pill key={n} size="sm" on={filters.min_salary === String(n)} onClick={() => setF({ min_salary: String(n) })} style={{ flex: 1 }}>${n}K</Pill>)}
           </div>
@@ -1218,7 +1231,14 @@ export default function V2JobFeed() {
             <Input type="number" mono placeholder="$K" value={numDraft.max_salary} onChange={(v) => setNum('max_salary', v)}
               ariaLabel="Maximum salary in thousands" style={{ flex: 1, minWidth: 0 }} />
           </div>
-          <Helper size="xs" style={{ marginTop: 8 }}>Also hides jobs without a listed salary</Helper>
+          <Helper size="xs" style={{ margin: '8px 0 4px' }}>Compares US dollars a year, estimates included. Hourly pay and other currencies count as unknown.</Helper>
+          <div style={{ margin: '0 -11px' }}>
+            <Check on={filters.keep_unknown_pay} label="Keep jobs with unknown pay" onClick={() => setF({ keep_unknown_pay: !filters.keep_unknown_pay })} />
+          </div>
+          <Rule style={{ margin: '8px 0 6px' }} />
+          <div role="group" aria-label="What is known about the pay" style={{ margin: '0 -11px' }}>
+            {SALARY_STATES.map(([k, label]) => <Check key={k} on={filters.salary_state.includes(k)} label={label} count={factCounts.salary_state[k] ?? 0} onClick={() => togF('salary_state', k)} />)}
+          </div>
         </Drop>
         <Drop width={170} active open={menu === 'status'} onToggle={() => setMenu(menu === 'status' ? null : 'status')}
           trigger={(t) => {
@@ -1238,7 +1258,15 @@ export default function V2JobFeed() {
             {[['open', 'Open'], ['closed', 'Closed']].map(([v, label]) => <Check key={v} on={filters.open_state.includes(v)} label={label} count={openCounts[v] ?? 0} onClick={() => togF('open_state', v)} />)}
           </Drop>
         )}
-        <div style={{ marginLeft: 'auto', flex: '0 0 auto' }}>
+        <Drop tall width={540} label={`More${moreCount(filters) ? ` · ${moreCount(filters)}` : ''}`} active={moreCount(filters) > 0} menuLabel="More filters" open={menu === 'more'} onToggle={() => setMenu(menu === 'more' ? null : 'more')}>
+          <MoreFilters filters={filters} counts={factCounts} searches={finders} onChange={setF} onToggleValue={togF} />
+        </Drop>
+        <div style={{ marginLeft: 'auto', flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: 14 }}>
+          <Drop tall width={320} label="Views" menuRole="group" menuLabel="Saved views" open={menu === 'views'} onToggle={() => setMenu(menu === 'views' ? null : 'views')}>
+            <ViewsMenu views={views} state={viewState} onApply={applyView} onSave={saveView}
+              onRename={(id, name) => keepViews(renameView(views, id, name))} onDelete={removeView} />
+          </Drop>
+          <VisuallyHidden><span role="status">{said}</span></VisuallyHidden>
           <Drop width={172} open={menu === 'sort'} onToggle={() => setMenu(menu === 'sort' ? null : 'sort')}
             trigger={(t) => /* ui: keep — the Sort control is a text trigger (muted 12.5 + bold value + caret), not a Pill or a Link */ <div onClick={t} className="v2-hover-accent-text" style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: 'var(--muted)', cursor: 'pointer' }}>Sort<span style={{ color: 'var(--text-2)', fontWeight: 500 }}>{SORT_OPTS.find((o) => o[0] === sortBy)?.[1]}</span><span style={{ fontSize: 10 }}>▾</span></div>}>
             {SORT_OPTS.map(([v, label]) => (
@@ -1291,6 +1319,10 @@ export default function V2JobFeed() {
             )}
           </div>
 
+          <HiddenUnknowns onShow={setF} items={facetsOk && !loadError ? hiddenUnknowns(filters, {
+            salary_state: factCounts.salary_state.unknown, arrangement: arrangementCounts.unknown, employment_type: factCounts.employment_type.unknown,
+            clearance: factCounts.clearance.unknown, posted: factCounts.posted.unknown }) : []} />
+
           {checked.size > 0 && (
             // ui: keep — floating bulk bar is a pill-shaped *bar* on --rail with --shadow-pop; no primitive owns a bar
             <div className="v2-bulkbar" style={{ position: 'absolute', left: '50%', bottom: 14, transform: 'translateX(-50%)', zIndex: 25, display: 'flex', alignItems: 'center', gap: 6, padding: '7px 8px 7px 14px', background: 'var(--rail)', borderRadius: 'var(--radius-control)', boxShadow: 'var(--shadow-pop)' }}>
@@ -1316,7 +1348,7 @@ export default function V2JobFeed() {
               // ui: keep — the "Try again" link runs inline inside a 13px sentence; Link's 11.5/500 would break the run
               : loadError ? <div style={{ padding: 40, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>Couldn't load jobs · <span onClick={fetchJobs} style={{ color: 'var(--accent)', cursor: 'pointer' }}>Try again</span></div>
               : jobs.length === 0 ? (
-                  (!filters.status.length && !filters.company.length && !filters.source.length && !filters.h1b_verdict.length && !filters.link_kind.length && filters.min_score === '' && !filters.min_salary && !dSearch && !searchId)
+                  (!filters.status.length && onlyStatus(filters) && !dSearch && !searchId)
                     ? <div style={{ padding: '48px 40px', textAlign: 'center', color: 'var(--muted)', fontSize: 13, lineHeight: '20px' }}>   {/* first-run / nothing open */}
                         <Heading style={{ display: 'block', marginBottom: 6 }}>No open roles yet</Heading>
                         Jobs come from <a href="/searches" onClick={(e) => { e.preventDefault(); navigate('/searches') }}>Searches</a> and <a href="/companies" onClick={(e) => { e.preventDefault(); navigate('/companies') }}>Companies</a>. Activate one, or change the Status filter to include skipped and applied jobs.
@@ -1339,7 +1371,9 @@ export default function V2JobFeed() {
                 // only while there is no score to show. Tailoring speaks through the ✦
                 // mark beside the title instead — the card's one activity state.
                 const fa = feedActivity(j)
-                const run = fa.running
+                const state = scoreState(j, fa.running)
+                const run = state === 'scoring'
+                const pay = payLabel(j)
                 const isIgnored = j.status === 'ignored'
                 const on = checked.has(j.id)
                 const visa = H1B[j.h1b_verdict]
@@ -1369,7 +1403,7 @@ export default function V2JobFeed() {
                           </ScoreRing>
                         ) : (
                           /* ui: keep — 8.5px dashed uppercase micro-badge filling the 34px score slot (position:absolute inset 0) */
-                          <div className="v2-bdc" onClick={(e) => { e.stopPropagation(); scoreJob(j) }} title={defaultDepth === 'full' ? 'Score this role — full (score + keywords + report)' : 'Score this role — light (score only). Change the default in Settings › Scoring, or press r to pick.'} style={{ position: 'absolute', inset: 0, border: '1px dashed var(--edge)', borderRadius: 'var(--radius-control)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 8.5, fontWeight: 600, letterSpacing: '.09em', textTransform: 'var(--label-case)', color: 'var(--muted)', cursor: 'pointer' }}>Score</div>
+                          <div className="v2-bdc" {...kb((e) => { e.stopPropagation(); scoreJob(j) })} onClick={(e) => { e.stopPropagation(); scoreJob(j) }} title={state === 'failed' ? `Scoring failed: ${j.score_error || 'no reason was given'}. Click to try again.` : state === 'skipped' ? 'Not scored: the posting had no text to read. Click to try anyway.' : defaultDepth === 'full' ? 'Score this role — full (score + keywords + report)' : 'Score this role — light (score only). Change the default in Settings › Scoring, or press r to pick.'} style={{ position: 'absolute', inset: 0, border: '1px dashed var(--edge)', borderRadius: 'var(--radius-control)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 8.5, fontWeight: 600, letterSpacing: '.09em', textTransform: 'var(--label-case)', color: state === 'failed' ? 'var(--bad)' : 'var(--muted)', cursor: 'pointer' }}>{state === 'failed' ? 'Retry' : 'Score'}</div>
                         )}
                         {/* ui: keep — 9px ring underneath, plus a 2px --surface knock-out ring so it reads over the disc */}
                         {on && <GlyphBadge style={{ position: 'absolute', left: -4, top: -3, border: '2px solid var(--surface)', fontSize: 'var(--t-9)' }}>✓</GlyphBadge>}
@@ -1402,7 +1436,10 @@ export default function V2JobFeed() {
                         {/* one line, never wrapped: salary · arrangement · H-1B · age; the verdict shrinks away first
                             (it is a facet and in the detail pane), the age at the end is always whole */}
                         <div className="v2-rowink" style={{ display: 'flex', alignItems: 'center', gap: 9, fontSize: 11, lineHeight: '13px', fontWeight: 450, minWidth: 0, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden' }}>
-                          {fmtSalary(j.salary_min, j.salary_max) && <><span style={{ flex: '0 1 auto', minWidth: 0, maxWidth: 170, fontFamily: 'var(--numeral-face)', color: 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{fmtSalary(j.salary_min, j.salary_max)}</span><span style={{ color: 'var(--line)' }}>·</span></>}
+                          {/* what is wrong with the score, in words, ahead of the rest: the ring alone cannot say it */}
+                          {(state === 'stale' || state === 'failed') && <><span style={{ flex: '0 0 auto', color: state === 'failed' ? 'var(--bad)' : 'var(--warn)' }}
+                            title={state === 'failed' ? `The last scoring attempt failed: ${j.score_error || 'no reason was given'}` : `Score out of date: ${staleText(j.score_meta?.[j.best_cv]?.stale) || 'something it was based on changed'}`}>{state === 'failed' ? 'Scoring failed' : 'Out of date'}</span><span style={{ flex: '0 0 auto', color: 'var(--line)' }}>·</span></>}
+                          <span title={pay.title} style={{ flex: '0 1 auto', minWidth: 0, maxWidth: 170, fontFamily: pay.unknown ? undefined : 'var(--numeral-face)', color: pay.unknown ? 'var(--muted)' : 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{pay.text}</span><span style={{ flex: '0 0 auto', color: 'var(--line)' }}>·</span>
                           {arrangementsOf(j).map(([key, label, colour]) => (
                             <React.Fragment key={key}>
                               <span style={{ flex: '0 0 auto', letterSpacing: '.04em', color: colour }}>{label}</span>
@@ -1479,7 +1516,7 @@ export default function V2JobFeed() {
                     flex:1 column already pushes the actions right. */}
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', gap: 3, marginLeft: -26 }}>
                   {/* ui: keep — bare 19x26 caret cell in the header gutter, no label, so no head row for SectionHead to draw */}
-                  <div onClick={() => setHeadOpen((v) => !v)} className="v2-hover-accent" style={{ flex: '0 0 auto', width: 19, height: 26, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, color: 'var(--muted)', cursor: 'pointer' }}>{headOpen ? '⌄' : '›'}</div>
+                  <div onClick={() => setHeadOpen((v) => !v)} {...kb(() => setHeadOpen((v) => !v))} aria-expanded={headOpen} aria-label="Job header" className="v2-hover-accent" style={{ flex: '0 0 auto', width: 19, height: 26, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, color: 'var(--muted)', cursor: 'pointer' }}>{headOpen ? '⌄' : '›'}</div>
                   <div onClick={() => setHeadOpen((v) => !v)} style={{ flex: 1, minWidth: 190, display: 'flex', flexDirection: 'column', gap: 6, cursor: 'pointer' }}>
                     {headOpen && <Label style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                       {d.company && <><span style={{ maxWidth: 300, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{d.company}</span><span>·</span></>}<span>{srcLabel(d.source, apifyBoards)}</span><span>·</span><span>{timeAgo(d.discovered_at)}</span>
@@ -1488,23 +1525,24 @@ export default function V2JobFeed() {
                     <h2 title={d.title} style={{ margin: 0, fontFamily: 'var(--serif)', fontSize: headOpen ? 26 : 17, fontWeight: 400, letterSpacing: '-.025em', lineHeight: headOpen ? '30px' : '20px', display: '-webkit-box', WebkitLineClamp: headOpen ? 2 : 1, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{d.title}</h2>
                     {headOpen ? (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, lineHeight: '20px', color: 'var(--text-2)', flexWrap: 'wrap', rowGap: 3 }}>
-                        {[fmtSalary(d.salary_min, d.salary_max) && <span key="sal" style={{ maxWidth: 230, fontFamily: 'var(--numeral-face)', fontSize: 12.5, color: 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{fmtSalary(d.salary_min, d.salary_max)}</span>,
+                        {[<span key="sal" title={dPay.title} style={{ maxWidth: 230, fontFamily: dPay.unknown ? undefined : 'var(--numeral-face)', fontSize: 12.5, color: dPay.unknown ? 'var(--muted)' : 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{dPay.text}</span>,
                           d.location && <span key="loc" style={{ maxWidth: 270, color: 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{d.location}</span>,
                           visaText && <span key="visa" title={visaTitle} style={{ color: visaCol }}>{visaText}</span>,
                           // where else this posting was found; each copy opens its own listing
                           // a copy from this job's own source is the same posting or role under another
                           // link: named by its city when that differs, else "another link"
                           d.also_on?.length > 0 && <span key="also" style={{ whiteSpace: 'nowrap' }}>Also listed:{' '}
-                            {d.also_on.map((a, i) => <React.Fragment key={a.url}>{i ? '; ' : ''}<Link href={a.url} target="_blank" title={a.url} style={{ fontSize: 'inherit', lineHeight: 'inherit' }}>{a.source !== d.source ? srcLabel(a.source, apifyBoards) : (a.location && a.location !== d.location ? a.location : 'another link')}</Link></React.Fragment>)}
+                            {d.also_on.map((a, i) => <React.Fragment key={a.url}>{i ? '; ' : ''}<Link href={webLink(a.url) || undefined} target="_blank" title={a.url} style={{ fontSize: 'inherit', lineHeight: 'inherit' }}>{a.source !== d.source ? srcLabel(a.source, apifyBoards) : (a.location && a.location !== d.location ? a.location : 'another link')}</Link></React.Fragment>)}
                           </span>,
                           // the same role, skipped elsewhere: shown again because this place may fit
                           d.same_role_skipped && <span key="skipped" style={{ whiteSpace: 'nowrap' }}>Skipped in{' '}
                             <Link onClick={() => setSearchParams(p => { p.set('job', d.same_role_skipped.id); return p })} title="The same role, which you skipped in another place" style={{ fontSize: 'inherit', lineHeight: 'inherit' }}>{d.same_role_skipped.location || 'another place'}</Link></span>,
                           // a copy links back to its original (backend posting_links.py: link | city | repost)
-                          d.copy_of && <span key="copy" style={{ whiteSpace: 'nowrap' }}><Link onClick={() => setSearchParams((p) => { p.set('job', d.copy_of.id); return p })} title="Open the original posting" style={{ fontSize: 'inherit', lineHeight: 'inherit' }}>{d.copy_kind === 'city' ? `Same role in ${d.copy_of.location || 'another city'}` : d.copy_kind === 'repost' ? 'Reposted: see the earlier posting' : 'Copy of a posting in your feed'} ↗</Link></span>,
+                          // a possible repeat has its own line below (JobFacts), which claims less
+                          d.copy_of && !d.possible_copy_of && <span key="copy" style={{ whiteSpace: 'nowrap' }}><Link onClick={() => setSearchParams((p) => { p.set('job', d.copy_of.id); return p })} title="Open the original posting" style={{ fontSize: 'inherit', lineHeight: 'inherit' }}>{d.copy_kind === 'city' ? `Same role in ${d.copy_of.location || 'another city'}` : d.copy_kind === 'repost' ? 'Reposted: see the earlier posting' : 'Copy of a posting in your feed'} ↗</Link></span>,
                         ].filter(Boolean).flatMap((el, i) => i ? [<span key={`sep${i}`} style={{ color: 'var(--line)' }}>|</span>, el] : [el])}
                       </div>
-                    ) : <Helper style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{[d.company, fmtSalary(d.salary_min, d.salary_max), d.location, visaText, srcLabel(d.source, apifyBoards), timeAgo(d.discovered_at)].filter(Boolean).join(' · ')}</Helper>}
+                    ) : <Helper style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{[d.company, dPay.text, d.location, visaText, srcLabel(d.source, apifyBoards), timeAgo(d.discovered_at)].filter(Boolean).join(' · ')}</Helper>}
                   </div>
                   {/* actions */}
                   <div style={{ flex: '0 0 auto', marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1556,27 +1594,29 @@ export default function V2JobFeed() {
                     </div>
                   </div>
                 </div>
+                {headOpen && <JobFacts job={d} open={factsOpen} onToggle={() => setFactsOpen((v) => !v)} srcLabel={(x) => srcLabel(x, apifyBoards)}
+                  onOpenJob={(id) => setSearchParams((p) => { p.set('job', id); return p })} />}
               </HeaderRow>
 
               {/* report band — inside the fold with the header: the band line AND the expanded report share the header's display flag */}
               {dScored && (
                 <div style={{ position: 'relative', zIndex: 18, flex: reportShown ? '1 1 0%' : '0 0 auto', minHeight: 0, borderBottom: '1px solid var(--line)', background: 'var(--surface-2)', display: 'flex', flexDirection: 'column' }}>
                   {/* ui: keep — report *band* header, not a section head: 19px caret gutter, 34px score ring, résumé tabs, inherited body text size */}
-                  <div onClick={hasReport ? () => { setReportOpen((v) => !v); if (!reportOpen && best) setReportTab(Math.max(0, reports.indexOf(best))) } : undefined}
-                    className={hasReport ? 'v2-hover-accent' : undefined}
-                    style={{ flex: '0 0 auto', padding: '8px 30px 8px 4px', display: 'flex', alignItems: 'center', gap: 9, cursor: hasReport ? 'pointer' : 'default' }}>
-                    {/* ui: keep — the band's caret glyph in a fixed 19px gutter, not helper text */}
-                    <span style={{ flex: '0 0 auto', width: 19, textAlign: 'center', color: 'var(--muted)', fontSize: 11 }}>{hasReport ? (reportShown ? '⌄' : '›') : ''}</span>
+                  <div onClick={toggleBand} className="v2-hover-accent"
+                    style={{ flex: '0 0 auto', padding: '8px 30px 8px 4px', display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer' }}>
+                    {/* ui: keep — the band's caret glyph in a fixed 19px gutter, not helper text. It is the band's keyboard stop: the row holds other buttons */}
+                    <span {...kb((e) => { e.stopPropagation(); toggleBand() })} aria-expanded={reportShown || lightOpen} aria-label={hasReport ? 'Scoring report' : 'How each score was made'}
+                      style={{ flex: '0 0 auto', width: 19, textAlign: 'center', color: 'var(--muted)', fontSize: 11 }}>{reportShown || lightOpen ? '⌄' : '›'}</span>
                     <ScoreRing value={best?.score} size="sm" style={{ marginLeft: -4 }} />
                     <span title={best?.name} style={{ flex: '0 1 auto', minWidth: 0, maxWidth: 220, fontSize: 12.5, color: 'var(--text-2)', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{best?.tailored ? '✦ ' : ''}{best?.name}</span>
                     {bandCov != null && <><Rule vertical tone="line" /><span style={{ fontSize: 12.5, color: 'var(--muted)' }}>{bandCov}% keywords</span></>}
-                    {bandReq.length > 0 && <><Rule vertical tone="line" /><span style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{bandMet} of {bandReq.length} requirements met</span></>}
+                    {bandReq.length > 0 && <><Rule vertical tone="line" /><span title={requirementSummary(bandCounts)} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{bandCounts.met} of {bandCounts.total} requirements met{bandCounts.unverified ? `, ${bandCounts.unverified} not verified` : ''}</span></>}
                     <Rule vertical tone="line" style={{ marginLeft: 'auto' }} />
                     {hasReport
                       ? <span style={{ flex: '0 0 auto', fontSize: 12.5, color: 'var(--muted)' }}>{reports.length} report{reports.length === 1 ? '' : 's'}</span>
                       // a Light score has no report to open — say so on the band line, leave the posting below it
                       : <>
-                          <span style={{ flex: '0 0 auto', fontSize: 12.5, color: 'var(--muted)' }}>Score at full depth to see the report</span>
+                          <span title="Score at full depth to see the report" style={{ flex: '0 0 auto', fontSize: 12.5, color: 'var(--muted)' }}>{metaOf(best?.name)?.depth === 'light' ? 'Light score, no report' : 'No report'}</span>
                           <Button variant="ai" size="xs" onClick={(e) => { e.stopPropagation(); openRescore(d, 'full') }} style={{ flex: '0 0 auto' }}>Full report</Button>
                         </>}
                     {/* activity: the run rides at the END of the band the report already owns,
@@ -1590,6 +1630,21 @@ export default function V2JobFeed() {
                       </div>
                     )}
                   </div>
+                  {/* the last attempt failed, or what the score was based on has changed. Nothing is rescored on its own. */}
+                  {dState === 'failed' && <ScoreStrip tone="bad" title="The last scoring attempt failed." detail={`${d.score_error ? `${d.score_error.replace(/\.?$/, '.')} ` : ''}The score shown is from before.`}
+                    action="Retry" hint={cannotScore ? NO_BASES_HINT : 'Pick résumés and depth, then score again'} disabled={cannotScore} onAction={() => openRescore(d)} />}
+                  {bestStale && dState !== 'scoring' && <ScoreStrip tone="warn" title="Score out of date:" detail={`${bestStale}.`}
+                    action="Rescore" hint={cannotScore ? NO_BASES_HINT : 'Pick résumés and depth, then score again'} disabled={cannotScore} onAction={() => openRescore(d, metaOf(best?.name)?.run_depth, metaOf(best?.name)?.resume_id)} />}
+                  {lightOpen && (
+                    <div style={{ padding: '10px 30px 12px 32px', borderTop: '1px solid var(--line-soft)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      {reports.map((r) => (
+                        <div key={r.name} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text)' }}>{r.name} <span style={{ fontFamily: 'var(--mono)', fontSize: 11.5, color: 'var(--muted)' }}>({r.score})</span></span>
+                          <Provenance brief meta={metaOf(r.name)} quietStale={r === best} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {reportShown && (
                     <div style={{ borderTop: '2px solid var(--accent)', background: 'var(--surface)', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
                       {/* tabs */}
@@ -1599,7 +1654,7 @@ export default function V2JobFeed() {
                           // this tab's résumé is itself in the run: it KEEPS its score and gains a spinner
                           const bz = tabBusy(dAct, r)
                           return (
-                            <div key={r.name} className="v2-tab" onClick={() => { setReportTab(k); setReqFilter('all') }} title={`${r.name}${tabBusyHint(bz)}`} style={{ padding: '7px 0', marginRight: 22, maxWidth: 230, fontSize: 12.5, color: onTab ? 'var(--text)' : 'var(--muted)', borderBottom: `2px solid ${onTab ? 'var(--accent)' : 'transparent'}`, marginBottom: -1, cursor: 'pointer', display: 'flex', alignItems: 'baseline', gap: 6 }}>
+                            <div key={r.name} className="v2-tab" {...kb(() => { setReportTab(k); setReqFilter('all') })} aria-pressed={onTab} onClick={() => { setReportTab(k); setReqFilter('all') }} title={`${r.name}${tabBusyHint(bz)}`} style={{ padding: '7px 0', marginRight: 22, maxWidth: 230, fontSize: 12.5, color: onTab ? 'var(--text)' : 'var(--muted)', borderBottom: `2px solid ${onTab ? 'var(--accent)' : 'transparent'}`, marginBottom: -1, cursor: 'pointer', display: 'flex', alignItems: 'baseline', gap: 6 }}>
                               {r.tailored && <span style={{ fontSize: 10, color: 'var(--ai)' }}>✦</span>}
                               <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{r.name}</span>
                               <span style={{ fontFamily: 'var(--mono)', fontSize: 11.5, opacity: 0.7 }}>({r.score})</span>
@@ -1620,6 +1675,7 @@ export default function V2JobFeed() {
                       </HeaderRow>
                       {/* body */}
                       <div className="v2-scroll" style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '14px 30px 18px', display: 'flex', flexDirection: 'column', gap: 16 }}>
+                        <Provenance meta={metaOf(active?.name)} hasReport={!!rpt} onRescore={cannotScore ? undefined : () => openRescore(d, metaOf(active?.name)?.run_depth, metaOf(active?.name)?.resume_id)} quietStale={active === best && dState !== 'scoring'} />
                         {rpt?.summary && <span style={{ fontSize: 13.5, lineHeight: '22px', color: 'var(--text-2)' }}>{rpt.summary}</span>}
                         {(d.fit_strengths || []).length > 0 && !rpt?.summary && <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>{(d.fit_strengths || []).map((s, k) => <div key={k} style={{ display: 'flex', gap: 8, fontSize: 12.5, color: 'var(--text-2)' }}><span style={{ flex: '0 0 auto', color: 'var(--good)', display: 'flex', alignItems: 'center' }}><CheckGlyph /></span><span>{s}</span></div>)}</div>}
 
@@ -1631,21 +1687,7 @@ export default function V2JobFeed() {
                               <Rule style={{ flex: 1, minWidth: 0 }} />
                             </SectionHead>
                             {breakdownOpen && (
-                              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '11px 30px' }}>
-                                {Object.entries(rpt.breakdown).filter(([, v]) => typeof v === 'number').map(([label, val]) => {
-                                  const pct = Math.max(0, Math.min(100, Math.round((val / 20) * 100)))
-                                  return (
-                                    <div key={label} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                                      <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
-                                        <span style={{ fontSize: 12.5, color: 'var(--text-2)', textTransform: 'capitalize' }}>{label}</span>
-                                        {/* ui: keep — serif 15 breakdown numeral and its inline 11px "/20" unit: data display, not a heading or helper */}
-                                        <span style={{ fontFamily: 'var(--serif)', fontSize: 15 }}>{val}<span style={{ fontSize: 11, color: 'var(--muted)' }}>/20</span></span>
-                                      </div>
-                                      <Meter value={pct / 100} height={1} radius="0" />
-                                    </div>
-                                  )
-                                })}
-                              </div>
+                              <Breakdown breakdown={rpt.breakdown} validation={metaOf(active.name)?.validation} />
                             )}
                           </div>
                         )}
@@ -1674,47 +1716,8 @@ export default function V2JobFeed() {
                           </div>
                         )}
 
-                        {reqRows.length > 0 && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: reqOpen ? 9 : 0 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
-                              <SectionHead boxed caret="end" open={reqOpen} onToggle={() => setReqOpen((v) => !v)}
-                                style={{ gap: 11, flex: '1 1 auto', minWidth: 0, margin: '-2px -4px' }}>
-                                <Label>Requirement mapping</Label>
-                                <Helper>{reqMet} of {reqRows.length} met</Helper>
-                              </SectionHead>
-                              {reqOpen && (
-                                // ui: keep — two-cell segmented filter track: one shared border run, overflow hidden, toggle cells not Pills
-                                <div style={{ marginLeft: 'auto', display: 'flex', border: '1px solid var(--edge)', borderRadius: 'var(--radius-control)', overflow: 'hidden' }}>
-                                  {[['all', `All ${reqRows.length}`], ['gaps', `Gaps ${reqRows.length - reqMet}`]].map(([id, label]) => <div key={id} onClick={() => setReqFilter(id)} style={{ height: 24, padding: '0 11px', display: 'flex', alignItems: 'center', fontSize: 11.5, cursor: 'pointer', background: reqFilter === id ? 'var(--accent)' : 'transparent', color: reqFilter === id ? 'var(--accent-ink)' : 'var(--text-2)' }}>{label}</div>)}
-                                </div>
-                              )}
-                            </div>
-                            {reqOpen && (
-                            <div style={{ display: 'flex', flexDirection: 'column' }}>
-                            <TableHead height="auto" pad="0 0 6px" style={{ gap: 14, alignItems: 'flex-start', background: 'transparent' }}>
-                              <span style={{ flex: 1.05 }}>Requirement</span><span style={{ flex: 1.1 }}>Résumé match</span><span style={{ flex: '0 0 34px', textAlign: 'center' }}>Status</span>
-                            </TableHead>
-                            {reqRows.filter((r) => reqFilter === 'all' || !r.matched).map((r, k) => (
-                              // `align="normal"`: a wrapped requirement must not centre against its one-line verdict.
-                              // `height="auto"`: this row is padded, not fixed.
-                              <TableRow key={k} height="auto" pad="8px 0" size="md" align="normal" style={{ gap: 14 }}>
-                                <span style={{ flex: 1.05, minWidth: 0 }}>{r.requirement}</span>
-                                <span style={{ flex: 1.1, minWidth: 0, color: 'var(--muted)' }}>{r.cv_evidence || r.cv_match || '—'}</span>
-                                <span style={{ flex: '0 0 34px', display: 'flex', justifyContent: 'center', color: r.matched ? 'var(--good)' : 'var(--bad)' }}>{r.matched ? <CheckGlyph /> : <CrossGlyph />}</span>
-                              </TableRow>
-                            ))}
-                            </div>
-                            )}
-                          </div>
-                        )}
-
-                        {(rpt?.hard_blockers || []).length > 0 && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '11px 13px', border: '1px solid var(--bad)', borderRadius: 'var(--radius-cell)' }}>
-                            {/* ui: keep — --bad 10/600 uppercase: neither the ink nor the weight Label carries */}
-                            <span style={{ fontSize: 10, letterSpacing: '.15em', textTransform: 'uppercase', color: 'var(--bad)', fontWeight: 600 }}>Hard blockers</span>
-                            {(rpt.hard_blockers || []).map((b, k) => <div key={k} style={{ display: 'flex', gap: 9, fontSize: 12.5, lineHeight: '18px', color: 'var(--text-2)' }}><span style={{ color: 'var(--bad)' }}>!</span><span>{b}</span></div>)}
-                          </div>
-                        )}
+                        {reqRows.length > 0 && <Requirements rows={reqRows} open={reqOpen} onToggle={() => setReqOpen((v) => !v)} view={reqFilter} onView={setReqFilter} />}
+                        <Findings report={rpt} />
                         {rpt?.ats_tip && (
                           <Card style={{ display: 'flex', gap: 11, padding: '12px 14px', background: 'var(--surface-2)' }}>
                             <Label style={{ flex: '0 0 auto', paddingTop: 2 }}>ATS tip</Label>
@@ -1722,7 +1725,6 @@ export default function V2JobFeed() {
                           </Card>
                         )}
                         {(d.fit_gaps || []).length > 0 && !reqRows.length && <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>{(d.fit_gaps || []).map((g, k) => <div key={k} style={{ display: 'flex', gap: 8, fontSize: 12.5, color: 'var(--text-2)' }}><span style={{ flex: '0 0 auto', color: 'var(--bad)', display: 'flex', alignItems: 'center' }}><CrossGlyph /></span><span>{g}</span></div>)}</div>}
-                        {!rpt && !(d.fit_gaps || []).length && !(d.fit_strengths || []).length && <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>This report was scored at Light depth — rescore at Full depth for the keyword and requirement breakdown.</span>}
                       </div>
                     </div>
                   )}
@@ -1735,11 +1737,13 @@ export default function V2JobFeed() {
               {!dScored && !running && !anaCollapsed && (
                 <div style={{ flex: '0 0 auto', borderBottom: '1px solid var(--line)', background: 'var(--surface-2)', display: 'flex', alignItems: 'center', gap: 9, padding: '8px 30px 8px 4px' }}>
                   <span style={{ flex: '0 0 auto', width: 19 }} />
-                  <ScoreRing value={null} size="sm" label="No fit" style={{ marginLeft: -4 }} />
-                  <div style={{ flex: 1, minWidth: 0, fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-2)' }}>Not scored yet</span>
+                  <ScoreRing value={null} size="sm" label={dState === 'failed' ? '!' : '–'} style={{ marginLeft: -4 }} />
+                  <div style={{ flex: 1, minWidth: 0, fontSize: 12, ...(dState === 'failed' ? { lineHeight: '17px', overflowWrap: 'anywhere' } : { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }) }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 500, color: dState === 'failed' ? 'var(--bad)' : 'var(--text-2)' }}>{dState === 'failed' ? 'Scoring failed' : dState === 'skipped' ? 'Not scored' : 'Not scored yet'}</span>
+                    {dState === 'failed' && <span style={{ color: 'var(--text-2)' }}>{' · '}{d.score_error || 'No reason was given'}</span>}
+                    {dState === 'skipped' && <span style={{ color: 'var(--muted)' }}>{' · '}The posting had no text to read</span>}
                     {cannotScore && <span style={{ color: 'var(--muted)' }}>{' · '}{NO_BASES_HINT}</span>}
-                    {!cannotScore && <>
+                    {!cannotScore && dState === 'unscored' && <>
                     <span style={{ color: 'var(--muted)' }}>{' '}Score against your résumés for the </span>
                     <span style={{ color: 'var(--accent)' }}>fit breakdown, requirements and keywords</span>
                     </>}
@@ -1755,7 +1759,7 @@ export default function V2JobFeed() {
                       </div>
                     </>
                   )}
-                  <Button variant="ai" size="xs" disabled={cannotScore} title={cannotScore ? NO_BASES_HINT : undefined} onClick={cannotScore ? undefined : () => openRescore(d)}>Score this role</Button>
+                  <Button variant="ai" size="xs" disabled={cannotScore} title={cannotScore ? NO_BASES_HINT : undefined} onClick={cannotScore ? undefined : dState === 'failed' ? () => scoreJob(d) : () => openRescore(d)}>{dState === 'failed' ? 'Retry' : 'Score this role'}</Button>
                 </div>
               )}
               {/* the takeover, and ONLY here: no score at all and a scoring run in flight.
@@ -1963,6 +1967,9 @@ export default function V2JobFeed() {
                     )
                   })}
                 </div>
+                {rescoreDepth === 'full' && rescoreSel.length > 1 && <Helper>{fullScope === 'each'
+                  ? `One call and one report for each résumé: ${rescoreSel.length * (rescoreJob.jobs || []).length} calls in all.`
+                  : 'One call. The report describes the best résumé; the others get a number only.'}</Helper>}
               </div>
             </div>
             {/* footer */}

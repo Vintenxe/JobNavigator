@@ -70,7 +70,11 @@ Where each one draws:
 - **Report tabs** — a tab whose résumé is in the run keeps its score and gains a 10px spinner after the parenthesis, with `· scoring again` / `· re-tailoring` in its title. A résumé in the run with no tab yet draws a **ghost**: muted 12.5px label on a `2px dashed var(--line)` underline, not clickable, replaced by the real tab when the run lands. The tailored ghost is `✦ {base} → {company}`.
 - **Header** — the primary AI button reads `✦ Tailoring…` at `opacity .55` and does nothing while a tailor runs (`disabled` would repaint it as *unavailable* rather than *working*); the ⋯ menu's `✦ Re-tailor résumé` is hidden for the same span.
 
-Light and Full depth are **not** distinguished visually anywhere.
+Depth is not drawn on the card. The report tab names it in words (`Provenance`, `screens/ScoreReport.jsx`) with the model and the time, and says when the report under a number is from an earlier score. A job with Light scores only unfolds a short list under the band instead of a report.
+
+**Score state** (`scoreView.js`, pure and unit-tested). `score_state` from the API decides the words: a failed attempt and an out-of-date score each add a strip under the band with the reason and one action, and a short label on the card's third line. Nothing is rescored on its own. A requirement without evidence is *Not verified* (neutral `?`), an older report's `matched: false` is *Not matched* (`~`), and only a confirmed *Not met* gets the red cross.
+
+**Filters.** `feedFilters.js` holds the stored shape and the query; `screens/FeedFilters.jsx` draws the menus. A filter that leaves out jobs only because they do not state the value says so above the list (`HiddenUnknowns`), with a link that brings them back. Saved views (`savedViews.js`) are kept in the browser and cleared on an account switch, like the filters.
 
 **Posting zoom.** The posting frame (live or cached) is zoomed by scaling the *element* — `transform: scale(z/100)` with `transform-origin: 0 0` and `width`/`height` at `(10000/z)%` — inside a `position:relative; overflow:hidden` wrapper, so a cross-origin page reflows to the new width instead of being cropped and the pane's own box never moves. `ZoomFloater` is the control; the level (50–200 in tens) lives in `localStorage.jobnavigator_post_zoom`, one level for every posting. The `feed_zoom_floater` setting hides the control only — what is on screen keeps the level it had.
 

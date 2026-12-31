@@ -901,13 +901,14 @@ export function Menu({ role = 'menu', onDismiss, backdropZ, children, ariaLabel,
 // clickable (Companies' "View jobs in feed", the cover-letter editor's job link).
 export function MenuItem({
   icon, hint, hintMono, selected, danger, divider, disabled, href, target, ellipsis,
-  role = 'menuitem', onClick, title, ariaLabel, ariaSelected, children, style, className,
+  role = 'menuitem', onClick, title, ariaLabel, ariaSelected, ariaChecked, children, style, className,
 }) {
   const sep = divider === undefined ? !!danger : divider
   const common = {
     title,
     'aria-label': ariaLabel,
     'aria-selected': ariaSelected,
+    'aria-checked': ariaChecked,   // role="menuitemcheckbox" / "menuitemradio": the tick itself is hidden
     'aria-disabled': disabled || undefined,
     className: cx(!disabled && (danger ? 'v2-hover-bad' : 'v2-menuitem'), className),
     style: {
