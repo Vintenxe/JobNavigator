@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback, lazy, Suspense } from 'react'
 import ConfirmDialog, { PromptDialog } from '../ConfirmDialog'
 import { useEscape, useSettled, useSingleOpen, NBSP } from '../hooks'
-import { Button, FooterRow, GlyphBadge, Heading, HeaderRow, Helper, IconButton, Input, Label, Link, Menu, MenuHead, MenuItem, ModalPanel, Mono, PageTitle, Pill, Select, Spinner, Surface, Switch, Textarea, ToolbarTrigger, VisuallyHidden } from '../ui'
+import { Button, FooterRow, GlyphBadge, Heading, HeaderRow, Helper, IconButton, Input, Label, Link, Menu, MenuHead, MenuItem, ModalPanel, Mono, Notice, PageTitle, Pill, Select, Spinner, Surface, Switch, Textarea, ToolbarTrigger, VisuallyHidden } from '../ui'
 import { useTheme, MODE_OPTIONS, themeOptions } from '../theme'
 import { describeCron, whenShort, CRON_PRESETS } from '../time'
 import api, { authFailure } from '../api'
@@ -400,6 +400,20 @@ export default function Settings() {
   }, [])
   useEffect(() => () => { roRef.current?.disconnect() }, [])
 
+  // Whether a tailoring prompt in use still tells the model it may make facts up (an earlier default
+  // did). Asked again when either prompt changes, so the notice goes once one is reset or edited.
+  const [promptStatus, setPromptStatus] = useState(null)
+  const [promptText1, promptText2] = [S?.cv_tailor_prompt, S?.persona_tailor_prompt]
+  useEffect(() => {
+    if (promptText1 === undefined && promptText2 === undefined) return undefined
+    let on = true
+    const t = setTimeout(() => {
+      api.get('/resumes/tailor-prompt-status').then(({ data }) => { if (on) setPromptStatus(data || null) })
+        .catch(() => { /* silent: the notice is advice; the prompts themselves are editable below */ })
+    }, 300)
+    return () => { on = false; clearTimeout(t) }
+  }, [promptText1, promptText2])
+
   // Settings blob + the three list fetches that fill pickers settle together, so rows draw once instead of the
   // Default-résumé picker/LinkedIn line filling in after.
   const { ready } = useSettled([
@@ -587,6 +601,14 @@ export default function Settings() {
         SEL('Default depth', 'Used when neither the company nor the search sets its own.', 'scoring_default_depth',
           [['light', 'Light — score only'], ['full', 'Full — score + keywords + report']], { w: '260px', dflt: 'light',
             info: 'Light: score and one line, low cost. Full: adds keyword coverage, requirement mapping and a written report. Each company and search can override this.' }),
+        SW('Send Persona facts with each score', 'Clearance, certifications, preferences, and work authorization when a posting asks about it. Scores then judge what you confirmed, not only the résumé.',
+          'Off. Scores use the résumé alone, so a fact missing there counts as unknown.', 'scoring_candidate_context',
+          { dflt: true, info: 'Only the scoring facts in your Persona are sent. Contact details, demographic answers, age and the saved form answers never are. Changing this marks earlier scores as out of date; nothing is rescored on its own.' }),
+        B('Posting text per score', 'Characters of a posting to send, 2000 to 60000. More text costs more.', 'scoring_job_text_chars', { mono: true, int: true, w: '135px',
+          info: 'A longer posting keeps its start and the parts on requirements, pay, clearance and employment terms, wherever they are. The report says when parts were left out. 8000 characters are about 2000 tokens for each job.' }),
+        SEL('Full report covers', 'When a Full run scores several résumés at once.', 'scoring_full_scope',
+          [['best', 'The best résumé: one call'], ['each', 'Every résumé: one call each']], { w: '260px', dflt: 'best',
+            info: 'The best résumé: one call scores them all, and the report describes the highest one; the others get a number only. Every résumé: each gets its own report, and each is a separate paid call. Four résumés cost about four times as much for every job scored at Full depth, automatic runs included.' }),
         SEL('On save action', 'Score a job when you save it in the Feed, if it has no score yet.', 'on_save_action',
           [['off', "Off — don't score on save"], ['light', 'Light — score only'], ['full', 'Full — score + keywords + report']], { w: '260px', dflt: 'off' }),
         SW('Prompt caching', 'Sends the rubric, résumés and schema as a cached block. Repeat calls cost about 10× less.', 'Disabled — full price per call.', 'prompt_caching_enabled',
@@ -686,6 +708,9 @@ export default function Settings() {
       ['copies', '', 'Copies of a posting', '', [
         SEL('Same posting, another link', 'The same posting found again under another link, in the same city.', 'dedup_copy_link', [['ignored', 'Ignored — listed under ‘Also listed’'], ['new', 'New — stays in the feed']], { w: '260px', dflt: 'ignored' }),
         SEL('Same role, another city', 'The same posting or role listed in another city: the same job number, or a word-for-word identical description.', 'dedup_copy_city', [['ignored', 'Ignored — listed under ‘Also listed’'], ['new', 'New — stays in the feed']], { w: '260px', dflt: 'ignored' }),
+        SEL('Same text, another requisition number', 'An identical description under a different requisition number. It can be a second opening.', 'dedup_distinct_requisitions',
+          [['new', 'Keep both as possible repeats'], ['follow', 'Treat it as a copy']], { w: '260px', dflt: 'new',
+            info: 'Treat it as a copy: the three rules around this one decide. The number is known for Workday and Oracle postings, and where the source states it.' }),
         SEL('Same role, new posting', 'The same role posted again under a new id in the same city, with a word-for-word identical description (repost).', 'dedup_copy_repost', [['ignored', 'Ignored — listed under ‘Also listed’'], ['new', 'New — stays in the feed']], { w: '260px', dflt: 'ignored' }),
       ]],
       ['notifications', 'Integrations', 'Notifications', '', [
@@ -968,6 +993,14 @@ export default function Settings() {
                 {block === 'accounts' && <AccountsTable data={acctData} me={me} onAdd={() => setAdding(true)} onChanged={accountsChanged} push={push}
                   {...(multi && isOwner && sidx ? { policyFor, onPolicyFor: setPolicyFor, policies, idx: sidx } : null)} />}
                 {block === 'account' && <YourAccount data={acctData} me={me} onChanged={accountsChanged} push={push} />}
+                {id === 'tailoring' && (promptStatus?.prompts || []).filter((p) => p.invites_invention).map((p) => {
+                  const r = rows.find((x) => x.key === p.key)
+                  if (!r) return null
+                  // A member on the owner's prompts can read this, not change it.
+                  const locked = !!S._demo || meErr || (member && rowLocked(r, lockCtx))
+                  return <PromptNotice key={p.key} label={r.label} customised={p.customised} ownerName={locked && member ? ownerName : ''}
+                    onReview={locked ? undefined : () => setEditFor({ ...r, sub: 'Read it, copy what you want to keep, then reset. Nothing changes until you do.', confirmReset: true })} />
+                })}
                 {rows.filter((r) => !(r.hide && r.hide())).map((r0) => {
                   // QA F5 (R6-02): the owner's addresses and secrets reach a member only as
                   // `_meta.set_by_owner` (the value is blanked); the row says so, read-only.
@@ -1329,11 +1362,30 @@ function LinkedInRow({ which, li, setLi, flash }) {
   )
 }
 
+// ── the tailoring prompt that invites made-up facts ──
+// Advice only: the stored prompt is the user's, so nothing is replaced until they review and reset it.
+function PromptNotice({ label, customised, ownerName, onReview }) {
+  return (
+    <div role="note" data-prompt-notice style={{ padding: '6px 0 10px' }}>
+      <Notice action={onReview && <Button variant="secondary" size="sm" onClick={onReview} ariaLabel={`Review and reset ${label}`} style={{ alignSelf: 'center' }}>Review and reset</Button>}>
+        <span style={{ fontSize: 13, lineHeight: '18px', fontWeight: 600 }}>{label}: it lets the model make things up</span>
+        <span style={{ fontSize: 12.5, lineHeight: '18px', color: 'var(--text-2)' }}>
+          {customised ? 'This prompt' : 'This prompt, an earlier default,'} says that the model may invent facts, so a tailored résumé can claim work you never did. The current default allows only what your résumé says.
+          {ownerName ? ` ${ownerName} can change it.` : ''}
+        </span>
+      </Notice>
+    </div>
+  )
+}
+
 // ── long-text editor ─────────────────────────────────────────────────────────
 function EditModal({ spec, S, defaults, onSave, onClose }) {
   const initial = spec.list ? asList(S[spec.key]) : spec.json ? asJson(S[spec.key]) : String(S[spec.key] ?? '')
   const [text, setText] = useState(initial)
   const [err, setErr] = useState('')
+  const [asking, setAsking] = useState(false)   // the confirm in front of a reset that drops the user's own prompt
+  const askingRef = useRef(false)
+  askingRef.current = asking
   const timer = useRef(null)
   const pending = useRef(null)   // the value the 600ms timer still owes
 
@@ -1380,7 +1432,7 @@ function EditModal({ spec, S, defaults, onSave, onClose }) {
   // QA F7 / R6-01: an account switch (shortcut) writes the pending text first
   useFlushBeforeSwitch(() => flushRef.current())
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') closeRef.current() }
+    const onKey = (e) => { if (e.key === 'Escape' && !askingRef.current) closeRef.current() }
     document.addEventListener('keydown', onKey)
     // flush, not close, on unmount: close() already ran for every in-modal exit; this catches an unmount from outside the modal.
     return () => { document.removeEventListener('keydown', onKey); flushRef.current() }
@@ -1389,6 +1441,7 @@ function EditModal({ spec, S, defaults, onSave, onClose }) {
   return (
     // escape={false}: this modal keeps its own Escape effect, paired with the flush-on-unmount in the same cleanup —
     // the pending debounce must be written however the modal goes away, so the two stay together.
+    <>
     <ModalPanel width="min(1020px, 94vw)" title={spec.label} onClose={close} escape={false} zIndex={60}
       style={{ maxHeight: 'min(1280px, 92vh)', overflow: 'hidden' }}>
         <HeaderRow variant="compact" align="center" style={{ gap: 10 }}>
@@ -1403,10 +1456,14 @@ function EditModal({ spec, S, defaults, onSave, onClose }) {
         </div>
         <FooterRow variant="compact" bg="page" style={{ flex: '0 0 auto' }}>
           <Helper style={{ color: err ? 'var(--bad)' : 'var(--muted)' }}>{err || 'Saves automatically as you type'}</Helper>
-          <Button variant="secondary" size="sm" onClick={reset} ariaLabel={`Reset ${spec.label} to default`} style={{ marginLeft: 'auto' }}>Reset to default</Button>
+          <Button variant="secondary" size="sm" onClick={spec.confirmReset ? () => setAsking(true) : reset} ariaLabel={`Reset ${spec.label} to default`} style={{ marginLeft: 'auto' }}>Reset to default</Button>
           <Button size="sm" onClick={close} ariaLabel={`Done editing ${spec.label}`}>Done</Button>
         </FooterRow>
     </ModalPanel>
+    {asking && <ConfirmDialog title={`Replace the ${spec.label.toLowerCase()}?`} label="Reset to default" danger
+      body="Your current text is deleted and the default takes its place. Copy anything you want to keep first."
+      onConfirm={() => { setAsking(false); reset() }} onCancel={() => setAsking(false)} />}
+    </>
   )
 }
 

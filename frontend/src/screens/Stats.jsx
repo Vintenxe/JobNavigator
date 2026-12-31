@@ -397,7 +397,7 @@ export default function Stats() {
     <>
       {sub.has ? `Last scrape run ${sub.status === 'failed' ? 'failed ' : ''}${ago(sub.at) || '—'}` : 'No scrape recorded yet'}
       {sub.failing > 0 && <> · <span style={{ color: 'var(--warn)' }}>{sub.failing} source{sub.failing === 1 ? ' needs' : 's need'} attention</span></>}
-      {sub.spend != null && <> · {money(sub.spend)} on LLM calls {sub.period ? `in ${sub.period}d` : 'all time'}</>}
+      {sub.spend != null && <> · about {money(sub.spend)} on LLM calls {sub.period ? `in ${sub.period}d` : 'all time'}</>}
     </>
   )
   // Volume, outcomes, scoring and spend already have cards below; the header carries
@@ -572,11 +572,11 @@ export default function Stats() {
 
           <Card style={{ height: 300, padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0, overflow: 'hidden' }}>
             {/* T7-04: one line in every theme — the title never wraps; with the All-accounts
-                switch in a wide-control theme (Win98) "how priced?" gives way first */}
+                switch in a wide-control theme (Win98) the pricing note gives way first */}
             <div style={{ flex: '0 0 auto', display: 'flex', alignItems: 'baseline', gap: 9, lineHeight: '24px', whiteSpace: 'nowrap', minWidth: 0 }}>
               <Heading strong size={17} style={{ flex: '0 0 auto' }}>LLM costs</Heading>
-              <Helper title="OpenAI and Claude pricing info comes from a fixed table, OpenRouter from its catalog (updated every 12 h), Claude Code, Codex CLI, and Ollama counted as $0. Each call is priced when it is logged."
-                style={{ cursor: 'help', borderBottom: '1px dotted var(--line-strong)', ...(canAll ? { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } : null) }}>how priced?</Helper>
+              <Helper title="An estimate from list prices, not your provider's invoice. OpenAI and Claude pricing info comes from a fixed table, OpenRouter from its catalog (updated every 12 h), Claude Code, Codex CLI, and Ollama counted as $0. Each call is priced when it is logged."
+                style={{ cursor: 'help', borderBottom: '1px dotted var(--line-strong)', ...(canAll ? { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } : null) }}>estimates from list prices</Helper>
               {canAll && <Switch on={allAccounts} onChange={setAllAccounts} label="All accounts" ariaLabel="Sum LLM costs across all accounts" style={{ marginLeft: 'auto', alignSelf: 'center' }} />}
               <span style={{ ...(canAll ? null : { marginLeft: 'auto' }), alignSelf: 'center', display: 'flex', gap: 3 }}>
                 {PERIODS.map(([id, label]) => {
@@ -586,7 +586,7 @@ export default function Stats() {
               </span>
             </div>
             <div style={{ display: 'flex', gap: 18 }}>
-              {[['Spend', money(costs?.total_cost_usd)], ['Calls', int(costs?.total_calls)],
+              {[['Est. spend', money(costs?.total_cost_usd)], ['Calls', int(costs?.total_calls)],
                 ['Avg / call', costs?.total_calls ? money(costs.total_cost_usd / costs.total_calls) : '—']].map(([l, v]) => (
                 <div key={l} style={{ display: 'flex', flexDirection: 'column' }}>
                   <Label>{l}</Label>
