@@ -23,9 +23,11 @@ from backend.models.db import (
 from backend.accounts.settings import get_setting
 from backend.analyzer import salary_extractor
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored
+from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.filters import build_search_exclude_sets, company_included, include_hit
 from backend.scraper._shared.analysis import analyze_inline, prefetch_h1b
+from backend.scraper._shared.sightings import FILTER, Seen, report_sightings
 
 logger = logging.getLogger("jobnavigator.trulyremote")
 
@@ -101,6 +103,16 @@ def _salary_fields(text: str) -> dict:
         "salary_text": text,
         "salary_usd_annual": eligible,
     }
+
+
+def _facts(j: dict) -> dict:
+    return {"posted_at": j.get("posted"), "employment_type": j.get("employment_type"),
+            "pay_text": j.get("salary_text")}
+
+
+def _seen(j: dict, ext_id: str, kept: bool = True) -> Seen:
+    return Seen(ext_id, "trulyremote", url=j["url"], facts=_facts(j), kept=kept,
+                description=j.get("description") or None, location=j.get("location") or None)
 
 
 def _block_description(block: str) -> str:
@@ -325,9 +337,11 @@ def _remember_ignored(db, j: dict, search: Search, existing_ids: set) -> bool:
         location=j.get("location") or "Worldwide",
         description=j.get("description") or None,
         status="ignored",
+        ignored_reason=FILTER,
         seen=False,
         saved=False,
     )
+    apply_job_facts(row, _facts(j))
     try:
         with db.begin_nested():
             db.add(row)
@@ -370,6 +384,7 @@ async def run(search: Search, shared=None) -> dict:
                 if shared is None:
                     listings = await _fetch_roster(client)
                 candidates = []
+                sightings = []
                 seen = 0
                 for j in listings:
                     if not j["url"]:
@@ -383,7 +398,9 @@ async def run(search: Search, shared=None) -> dict:
                     if company_lower in global_exclude_set or company_lower in search_exclude_set:
                         continue
                     seen += 1   # rows the board lists that our filters keep, before dedup
-                    if make_external_id(j["company"], j["title"], j["url"]) in existing_ids:
+                    known = make_external_id(j["company"], j["title"], j["url"])
+                    if known in existing_ids:
+                        sightings.append(_seen(j, known))
                         continue
                     candidates.append(j)
                 candidates = candidates[:search.results_wanted or 100]
@@ -421,6 +438,7 @@ async def run(search: Search, shared=None) -> dict:
                     logger.info(f"trulyremote: '{j['title']}' @ {j.get('company')} ignored after the detail page ({why})")
                     if _remember_ignored(db, j, search, existing_ids):
                         ignored_jobs += 1
+                        sightings.append(_seen(j, make_external_id(j["company"], j["title"], j["url"]), kept=False))
                     continue
                 if not j["company"]:
                     continue
@@ -476,8 +494,9 @@ async def run(search: Search, shared=None) -> dict:
                     # Kept as "ignored" (as company scrapes do), so its URL is in the dedup set
                     # and its page is read once rather than on every run. Not a new job.
                     logger.info(f"Ignored (body exclusion): {j['title']} @ {j.get('company', '?')}")
-                    mark_ignored(job)
+                    mark_ignored(job, "body")
 
+                apply_job_facts(job, _facts(j))
                 try:
                     with db.begin_nested():
                         db.add(job)
@@ -487,12 +506,15 @@ async def run(search: Search, shared=None) -> dict:
                     else:
                         ignored_jobs += 1
                     existing_ids.add(ext_id)
+                    sightings.append(_seen(j, ext_id))
                 except IntegrityError:
                     logger.debug(f"Duplicate external_id for '{j['title']}' @ {j.get('company')}, skipping")
                     continue
                 except Exception as e:
                     logger.warning(f"Insert failed for '{j['title']}' @ {j.get('company')} ({j['url']}): {e}")
                     continue
+
+            new_jobs += len(report_sightings(db, sightings, search))
 
             search_obj = db.query(Search).filter(Search.id == search.id).first()
             if search_obj:

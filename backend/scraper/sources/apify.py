@@ -51,10 +51,12 @@ from backend.analyzer.salary_extractor import extract_salary
 from backend.analyzer.work_arrangement import HYBRID, ONSITE, REMOTE, extract_arrangement
 from backend.scraper._shared.analysis import analyze_inline, prefetch_h1b
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
+from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.filters import (build_search_exclude_sets, company_included,
                                              search_title_filters, title_kept)
 from backend.scraper._shared.html_text import html_to_text
+from backend.scraper._shared.sightings import Seen, report_sightings
 
 logger = logging.getLogger("jobnavigator.apify")
 
@@ -256,6 +258,17 @@ def _annual_from_text(text: str) -> tuple:
     return found["salary_min"], found["salary_max"]
 
 
+# Each parser puts what the item states about the posting in "facts" (job_facts.apply_job_facts);
+# salary_min / salary_max stay yearly.
+def _facts(j: dict) -> dict:
+    return {"posted_at": j.get("posted"), **(j.get("facts") or {})}
+
+
+def _seen(j: dict, ext_id: str) -> Seen:
+    return Seen(ext_id, j["source"], url=j["url"], facts=_facts(j),
+                description=j.get("description") or None, location=j.get("location") or None)
+
+
 def _parse_indeed(raw: dict) -> dict:
     sal_min, sal_max = _annual_from_text(str(raw.get("salary") or ""))
     return {
@@ -268,6 +281,7 @@ def _parse_indeed(raw: dict) -> dict:
         "salary_max": sal_max,
         "arrangement": None,
         "posted": raw.get("postedAt"),
+        "facts": {"pay_text": raw.get("salary"), "employment_type": raw.get("jobType")},
     }
 
 
@@ -285,6 +299,7 @@ def _parse_linkedin(raw: dict) -> dict:
         "salary_max": sal_max,
         "arrangement": None,
         "posted": raw.get("postedDate"),
+        "facts": {"pay_text": raw.get("salary"), "employment_type": raw.get("contractType")},
     }
 
 
@@ -305,6 +320,8 @@ def _parse_glassdoor(raw: dict) -> dict:
         # Glassdoor gives an age, not a date.
         "posted": ((datetime.now(timezone.utc) - timedelta(days=raw["ageInDays"])).date().isoformat()
                    if isinstance(raw.get("ageInDays"), int) else None),
+        "facts": {"pay_min": pay.get("min"), "pay_max": pay.get("max"), "pay_currency": pay.get("currency"),
+                  "pay_period": pay.get("period")},
     }
 
 
@@ -342,6 +359,11 @@ def _parse_career_site(raw: dict) -> dict:
         "salary_max": int(sal_max) if sal_max else None,
         "arrangement": arrangement or None,
         "posted": raw.get("date_posted"),
+        "facts": {"employment_type": raw.get("employment_type"), "closes_at": raw.get("date_validthrough"),
+                  "pay_min": raw.get("ai_salary_min_value") or raw.get("ai_salary_value"),
+                  "pay_max": raw.get("ai_salary_max_value") or raw.get("ai_salary_value"),
+                  "pay_currency": raw.get("ai_salary_currency") or raw.get("ai_salary_currency_text"),
+                  "pay_period": raw.get("ai_salary_unit_text")},
     }
 
 
@@ -381,6 +403,13 @@ def _hollylist_salary(raw: dict) -> tuple:
     return None, None
 
 
+def _hollylist_pay(raw: dict) -> dict:
+    """The salary row the posting itself gives (`isOriginal`), in its own currency and period."""
+    s = next((s for s in raw.get("salaries") or [] if isinstance(s, dict) and s.get("isOriginal")), {})
+    return {"pay_min": s.get("min"), "pay_max": s.get("max"), "pay_currency": s.get("currency"),
+            "pay_period": s.get("period")}
+
+
 def _parse_hollylist(raw: dict) -> dict:
     loc = next((l for l in raw.get("locations") or [] if isinstance(l, dict)), {})
     sal_min, sal_max = _hollylist_salary(raw)
@@ -395,6 +424,7 @@ def _parse_hollylist(raw: dict) -> dict:
         "salary_max": sal_max,
         "arrangement": work if work in (REMOTE, HYBRID, ONSITE) else None,
         "posted": (raw.get("dates") or {}).get("posted"),
+        "facts": _hollylist_pay(raw),
     }
 
 
@@ -696,6 +726,7 @@ async def run(search: Search) -> dict:
                 and make_external_id(j["company"], j["title"], j["url"]) not in existing_ids
             ])
 
+            seen = []
             for j in unique:
                 if _rejection(j, include_kw, exclude_kw, global_ex, search_ex,
                               search.company_filter, remote_only):
@@ -707,6 +738,7 @@ async def run(search: Search) -> dict:
                 breakdown[j["source"]]["seen"] += 1
                 ext_id = make_external_id(j["company"], j["title"], j["url"])
                 if ext_id in existing_ids:
+                    seen.append(_seen(j, ext_id))
                     continue
 
                 job = Job(
@@ -737,17 +769,23 @@ async def run(search: Search) -> dict:
                     logger.info(f"Skipping (body exclusion): {j['title']} @ {j.get('company', '?')}")
                     continue
 
+                apply_job_facts(job, _facts(j))
                 try:
                     with db.begin_nested():
                         db.add(job)
                         db.flush()
                     new_jobs += counts_as_new(job)
                     existing_ids.add(ext_id)
+                    seen.append(_seen(j, ext_id))
                     breakdown[j["source"]]["new"] += 1
                 except IntegrityError:
                     logger.debug(f"Duplicate external_id for '{j['title']}' @ {j.get('company')}, skipping")
                 except Exception as e:
                     logger.warning(f"Insert failed for '{j['title']}' @ {j.get('company')} ({j['url']}): {e}")
+
+            for source in report_sightings(db, seen, search):
+                new_jobs += 1
+                breakdown[source]["new"] += 1
 
             search_obj = db.query(Search).filter(Search.id == search.id).first()
             if search_obj:

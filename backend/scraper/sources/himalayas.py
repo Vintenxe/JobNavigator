@@ -12,7 +12,7 @@ from backend.models.db import Search
 from backend.scraper._shared import job_boards
 from backend.scraper._shared.html_text import html_to_text
 from backend.scraper._shared.job_boards import (Board, BoardError, annual_usd, country_name, iso_from_ts,
-                                                make_row, term_of, too_old)
+                                                make_row, pay_facts, term_of, too_old)
 
 _SEARCH = "https://himalayas.app/jobs/api/search"
 _PAGE = 20            # fixed by the API
@@ -30,7 +30,9 @@ def _row(j: dict) -> dict:
         location="Remote: " + ", ".join(places) if places else "Remote (worldwide)",
         description=html_to_text(j.get("description") or ""),
         salary_min=sal_min, salary_max=sal_max, arrangement=REMOTE,
-        posted=iso_from_ts(j.get("pubDate")))
+        posted=iso_from_ts(j.get("pubDate")),
+        facts={**pay_facts(j.get("minSalary"), j.get("maxSalary"), period, j.get("currency")),
+               "employment_type": j.get("employmentType"), "closes_at": iso_from_ts(j.get("expiryDate"))})
 
 
 async def _list(client: httpx.AsyncClient, search: Search, limit: int) -> list:

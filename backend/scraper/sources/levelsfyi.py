@@ -11,8 +11,10 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.models.db import SessionLocal, Job, Search, get_existing_external_ids
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
+from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
+from backend.scraper._shared.sightings import Seen, report_sightings
 from backend.scraper._shared.browser import _get_browser, _new_page, _close_page
 from backend.scraper._shared.filters import _apply_company_filters, include_hit
 from backend.scraper._shared import levels_jobs
@@ -461,6 +463,17 @@ async def _scrape_levelsfyi(url: str, browser=None, debug: bool = False, max_pag
     return jobs
 
 
+def _facts(j: dict) -> dict:
+    """Levels.fyi gives yearly US dollars, and the card an age ("3 days ago")."""
+    return {"posted_at": j.get("date_posted"), "pay_min": j.get("salary_min"), "pay_max": j.get("salary_max"),
+            "pay_currency": "USD", "pay_period": "year"}
+
+
+def _seen(j: dict, ext_id: str) -> Seen:
+    return Seen(ext_id, "levels_fyi", url=j["url"], source_job_id=_levelsfyi_job_id(j["url"]) or None,
+                facts=_facts(j), description=j.get("description") or None, location=j.get("location") or None)
+
+
 async def run(search: Search, shared=None) -> dict:
     """Levels.fyi search mode: scrape filtered job listings and save to DB. `shared`
     (MT-8 SharedFetch): searches with the same URL + max_pages share one browser scrape."""
@@ -598,6 +611,7 @@ async def run(search: Search, shared=None) -> dict:
                 if make_external_id(j["company"], j["title"], j.get("application_url") or j["url"]) not in existing_ids
             ])
             landed = await resolve_short_links([j.get("application_url") or j["url"] for j in kept_jobs])
+            seen = []
             for j in kept_jobs:
                 # Use application_url as primary URL if available, fallback to levels.fyi URL
                 apply_url = j.get("application_url") or ""
@@ -607,11 +621,13 @@ async def run(search: Search, shared=None) -> dict:
                 # Dual dedup: check both application URL and levels.fyi URL
                 ext_id = make_external_id(j["company"], j["title"], job_url)
                 if ext_id in existing_ids:
+                    seen.append(_seen(j, ext_id))
                     continue
                 # Also check the other URL format to handle transition from old data
                 if apply_url and apply_url != levelsfyi_url:
                     alt_id = make_external_id(j["company"], j["title"], levelsfyi_url)
                     if alt_id in existing_ids:
+                        seen.append(_seen(j, alt_id))
                         continue
 
                 content_hash = make_content_hash(j["company"], j["title"])
@@ -662,18 +678,22 @@ async def run(search: Search, shared=None) -> dict:
                     logger.info(f"Skipping job (body exclusion): {j['title']} @ {job.company or j.get('company') or '?'} — matched phrase: {_phrase!r}")
                     continue
 
+                apply_job_facts(job, _facts(j))
                 try:
                     with db.begin_nested():
                         db.add(job)
                         db.flush()
                     new_jobs += counts_as_new(job)
                     existing_ids.add(ext_id)
+                    seen.append(_seen(j, ext_id))
                 except IntegrityError:
                     logger.debug(f"Duplicate external_id for '{j['title']}' at {j.get('company')}, skipping")
                     continue
                 except Exception as e:
                     logger.warning(f"Insert failed for '{j['title']}' at {j.get('company')} ({job_url}): {e}")
                     continue
+
+            new_jobs += len(report_sightings(db, seen, search))
 
             # Update last_run_at
             search_obj = db.query(Search).filter(Search.id == search.id).first()

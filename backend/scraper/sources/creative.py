@@ -54,7 +54,8 @@ from backend.models.db import Search
 from backend.scraper._shared import job_boards
 from backend.scraper._shared.html_text import html_to_text
 from backend.scraper._shared.job_boards import (Board, BoardError, annual_usd, city_of, country_name,
-                                                employer_apply, iso_from_ts, make_row, term_of)
+                                                employer_apply, iso_from_ts, make_row, pay_facts, term_of)
+from backend.scraper._shared.job_facts import ld_facts
 from backend.scraper._shared.urls import host_matches
 
 _ARRANGEMENT = {"REMOTE": REMOTE, "HYBRID": HYBRID, "ONSITE": ONSITE}
@@ -120,7 +121,7 @@ async def _behance_list(client: httpx.AsyncClient, search: Search, limit: int) -
             rows.append(make_row(
                 title=n.get("title"), company=n.get("companyName") or "", url=n.get("url") or "",
                 location="; ".join(places) or n.get("location") or ("Remote" if status == "REMOTE" else ""),
-                arrangement=_ARRANGEMENT.get(status),
+                arrangement=_ARRANGEMENT.get(status), facts={"employment_type": n.get("jobType")},
                 ref={"headers": headers, "oid": n.get("oid"), "id": n.get("id"),
                      "brief": n.get("jobType") == "FREELANCE"}))
         if not (conn.get("pageInfo") or {}).get("hasNextPage"):
@@ -155,6 +156,8 @@ async def _behance_detail(client: httpx.AsyncClient, row: dict) -> None:
     row["easy_apply"] = bool(link) and host_matches(link, "behance.net")
     row["salary_min"], row["salary_max"] = annual_usd(j.get("salaryMin"), j.get("salaryMax"),
                                                        j.get("salaryTimeframe"), j.get("salaryCurrency"))
+    row["facts"] = {**row["facts"], **pay_facts(j.get("salaryMin"), j.get("salaryMax"),
+                                                j.get("salaryTimeframe"), j.get("salaryCurrency"))}
 
 
 # ── Hollylist ───────────────────────────────────────────────────────────────
@@ -243,7 +246,8 @@ def _wana_row(doc: dict) -> dict:
         description=html_to_text(doc.get("description") or ""),
         salary_min=sal_min, salary_max=sal_max,
         arrangement=_ARRANGEMENT.get(str(doc.get("workType") or "").upper()),
-        posted=doc.get("createdAt"), easy_apply=not link)
+        posted=doc.get("createdAt"), easy_apply=not link,
+        facts=pay_facts(sal.get("min"), sal.get("max"), sal.get("period"), sal.get("currency")))
 
 
 async def _wana_list(client: httpx.AsyncClient, search: Search, limit: int) -> list:
@@ -323,6 +327,7 @@ def _apply_ld(row: dict, ld: dict) -> None:
     elif _ld_place(ld):
         row["location"] = _ld_place(ld)
     row["company"] = row["company"] or ((ld.get("hiringOrganization") or {}).get("name") or "")
+    row["facts"] = {**row["facts"], **{k: v for k, v in ld_facts(ld).items() if v is not None}}
 
 
 async def _ld_detail(client: httpx.AsyncClient, row: dict) -> str:

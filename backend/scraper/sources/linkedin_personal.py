@@ -13,8 +13,10 @@ from sqlalchemy.exc import IntegrityError
 from backend.models.db import SessionLocal, Job, Search, get_existing_external_ids
 from backend.accounts.settings import get_setting
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
+from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
+from backend.scraper._shared.sightings import Seen, report_sightings
 from backend.scraper._shared.filters import include_hit
 
 logger = logging.getLogger("jobnavigator.linkedin")
@@ -841,6 +843,15 @@ async def _scrape_collection(page, url: str, collection_name: str) -> list[dict]
     return all_jobs
 
 
+def _facts(j: dict) -> dict:
+    return {"pay_text": j.get("salary_text")}
+
+
+def _seen(j: dict, ext_id: str) -> Seen:
+    return Seen(ext_id, "linkedin_personal", url=j.get("linkedin_url") or j["url"], source_job_id=j.get("job_id") or None,
+                facts=_facts(j), description=j.get("description") or None, location=j.get("location") or None)
+
+
 async def run(search: Search) -> dict:
     """Main entry point for linkedin_personal search mode. Scrape collections and save to DB."""
     start_time = time.time()
@@ -937,7 +948,7 @@ async def run(search: Search) -> dict:
         try:
             existing_ids = get_existing_external_ids(db)
             # Load existing LinkedIn job IDs to skip jobs already imported via extension
-            existing_li_ids = {r[0] for r in db.query(Job.linkedin_job_id).filter(Job.linkedin_job_id != None).all()}
+            existing_li_ids = dict(db.query(Job.linkedin_job_id, Job.external_id).filter(Job.linkedin_job_id != None).all())
 
             # The loop below writes rows; H-1B lookups for the new jobs happen before it (S2-01).
             from backend.scraper._shared.analysis import prefetch_h1b
@@ -948,6 +959,7 @@ async def run(search: Search) -> dict:
             ])
 
             landed = await resolve_short_links([j.get("apply_url") or j["url"] for j in kept_jobs])
+            seen = []
             for j in kept_jobs:
                 # Use apply URL (company career page) as primary, LinkedIn URL as fallback
                 job_url = j.get("apply_url") or j["url"]
@@ -955,15 +967,18 @@ async def run(search: Search) -> dict:
 
                 li_id = j.get("job_id") or ""
                 if li_id and li_id in existing_li_ids:
+                    seen.append(_seen(j, existing_li_ids[li_id]))
                     continue
 
                 ext_id = make_external_id(j["company"], j["title"], job_url)
                 if ext_id in existing_ids:
+                    seen.append(_seen(j, ext_id))
                     continue
                 # Also check LinkedIn URL to avoid duplicates across URL formats
                 if job_url != linkedin_url:
                     alt_id = make_external_id(j["company"], j["title"], linkedin_url)
                     if alt_id in existing_ids:
+                        seen.append(_seen(j, alt_id))
                         continue
 
                 content_hash = make_content_hash(j["company"], j["title"])
@@ -1014,18 +1029,22 @@ async def run(search: Search) -> dict:
                     continue
 
                 # Use savepoint so one duplicate doesn't kill the whole batch
+                apply_job_facts(job, _facts(j))
                 try:
                     with db.begin_nested():
                         db.add(job)
                         db.flush()
                     new_jobs += counts_as_new(job)
                     existing_ids.add(ext_id)
+                    seen.append(_seen(j, ext_id))
                 except IntegrityError:
                     logger.debug(f"Duplicate external_id for '{j['title']}' at {j.get('company')}, skipping")
                     continue
                 except Exception as e:
                     logger.warning(f"Insert failed for '{j['title']}' at {j.get('company')} ({job_url}): {e}")
                     continue
+
+            new_jobs += len(report_sightings(db, seen, search))
 
             # Update last_run_at
             search_obj = db.query(Search).filter(Search.id == search.id).first()

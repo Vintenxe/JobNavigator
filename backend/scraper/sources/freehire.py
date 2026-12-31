@@ -16,7 +16,9 @@ from backend.models.db import (
 )
 from backend.accounts.settings import get_setting
 from backend.scraper._shared.dedup import make_external_id, make_content_hash
+from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.posting_links import counts_as_new
+from backend.scraper._shared.sightings import Seen, report_sightings
 from backend.scraper._shared.filters import build_search_exclude_sets, search_title_filters, title_kept
 from backend.scraper._shared.analysis import analyze_inline, prefetch_h1b
 from backend.scraper._shared.html_text import html_to_text as _strip_html  # freehire descriptions are HTML
@@ -64,9 +66,22 @@ def _parse_job(raw: dict) -> dict:
     }
 
 
-def _annual_salary(j: dict) -> tuple:
-    """Return (min, max) from freehire enrichment only when the period is annual, skipping month/hour periods rather than mis-storing them as yearly."""
+def _seen(j: dict, ext_id: str) -> Seen:
+    return Seen(ext_id, "freehire", url=j["url"], source_job_id=j.get("public_slug") or None,
+                facts=_facts(j), description=j.get("description") or None, location=j.get("location") or None)
+
+
+def _facts(j: dict) -> dict:
+    return {"posted_at": j.get("posted"), "employment_type": j.get("employment_type"),
+            "pay_min": j.get("salary_min"), "pay_max": j.get("salary_max"),
+            "pay_currency": j.get("salary_currency"), "pay_period": j.get("salary_period")}
+
+
+def _annual_salary(j: dict, usd_only: bool = False) -> tuple:
+    """Return (min, max) from freehire enrichment only when the period is annual, skipping month/hour periods rather than mis-storing them as yearly. `usd_only` for the stored columns, which are US dollars: another currency is kept in the job's own pay (`_facts`)."""
     if not j.get("salary_min"):
+        return None, None
+    if usd_only and (j.get("salary_currency") or "USD").upper() != "USD":
         return None, None
     if j.get("salary_period") not in ("year", None):
         return None, None
@@ -145,6 +160,7 @@ async def run(search: Search, shared=None) -> dict:
             ])
 
             kept = 0
+            seen = []
             for j in unique:
                 ok, _ = title_kept(j["title"], include_kw, exclude_kw)
                 if not ok:
@@ -159,6 +175,7 @@ async def run(search: Search, shared=None) -> dict:
                     continue
                 ext_id = make_external_id(j["company"], j["title"], job_url)
                 if ext_id in existing_ids:
+                    seen.append(_seen(j, ext_id))
                     continue
 
                 job = Job(
@@ -177,7 +194,7 @@ async def run(search: Search, shared=None) -> dict:
                 )
 
                 # Structured salary from freehire enrichment (annual only) — set before analyze_inline so the JD extractor doesn't override it.
-                sal_min, sal_max = _annual_salary(j)
+                sal_min, sal_max = _annual_salary(j, usd_only=True)
                 if sal_min:
                     job.salary_min = sal_min
                     if sal_max:
@@ -194,18 +211,22 @@ async def run(search: Search, shared=None) -> dict:
                     logger.info(f"Skipping (body exclusion): {j['title']} @ {job.company or j.get('company') or '?'}")
                     continue
 
+                apply_job_facts(job, _facts(j))
                 try:
                     with db.begin_nested():
                         db.add(job)
                         db.flush()
                     new_jobs += counts_as_new(job)
                     existing_ids.add(ext_id)
+                    seen.append(_seen(j, ext_id))
                 except IntegrityError:
                     logger.debug(f"Duplicate external_id for '{j['title']}' @ {j.get('company')}, skipping")
                     continue
                 except Exception as e:
                     logger.warning(f"Insert failed for '{j['title']}' @ {j.get('company')} ({job_url}): {e}")
                     continue
+
+            new_jobs += len(report_sightings(db, seen, search))
 
             search_obj = db.query(Search).filter(Search.id == search.id).first()
             if search_obj:

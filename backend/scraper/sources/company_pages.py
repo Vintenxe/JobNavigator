@@ -13,6 +13,7 @@ from backend.scraper._shared.browser import _get_browser, _new_page, _close_page
 from backend.scraper._shared.filters import _apply_company_filters
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored, _normalize_url
 from backend.scraper._shared.posting_links import counts_as_new
+from backend.scraper._shared.sightings import FILTER, Seen, report_sightings
 from backend.scraper.ats import (
     workday, greenhouse, lever, ashby, oracle_hcm,
     phenom, talentbrew, rippling, smartrecruiters, meta, google, amazon, uber, generic,
@@ -88,6 +89,11 @@ def _refresh_known_jobs(db, known: dict) -> int:
         if after != before:
             touched += 1
     return touched
+
+
+def _seen(j: dict, ext_id: str) -> Seen:
+    """A company page names no search: the sighting has the source only."""
+    return Seen(ext_id, "direct", url=j["url"], location=j.get("location") or None)
 
 
 def _ats_labels_for(urls) -> str:
@@ -289,11 +295,13 @@ async def scrape_single_career_page(company: Company, shared_browser=None,
 
             jobs_needing_desc = []
             known_here = {}   # ext_id -> scraped dict, for rows the feed already holds
+            seen = []
             for j in unique_jobs:
                 ext_id = make_external_id(company.name, j["title"], j["url"])
                 content_hash = make_content_hash(company.name, j["title"])
                 if ext_id in existing_ids:
                     known_here[ext_id] = j
+                    seen.append(_seen(j, ext_id))
                     continue
                 j["_ext_id"] = ext_id
                 j["_content_hash"] = content_hash
@@ -360,7 +368,7 @@ async def scrape_single_career_page(company: Company, shared_browser=None,
                 if job.h1b_jd_flag:
                     _phrase = getattr(job, "_h1b_matched_phrase", None) or "?"
                     logger.info(f"Skipping job (body exclusion): {j['title']} @ {job.company or company_name} — matched phrase: {_phrase!r}")
-                    mark_ignored(job)
+                    mark_ignored(job, "body")
 
                 try:
                     with db.begin_nested():
@@ -369,6 +377,7 @@ async def scrape_single_career_page(company: Company, shared_browser=None,
                     if job.status == "new":
                         new_jobs += counts_as_new(job)
                     existing_ids.add(ext_id)
+                    seen.append(_seen(j, ext_id))
                 except IntegrityError:
                     logger.debug(f"Duplicate external_id for '{j['title']}' at {company.name}, skipping")
                     continue
@@ -389,6 +398,7 @@ async def scrape_single_career_page(company: Company, shared_browser=None,
                     url=_normalize_url(j["url"]) or j["url"],
                     source="direct",
                     status="ignored",
+                    ignored_reason=FILTER,
                     seen=False,
                     saved=False,
                     location=j.get("location") or None,
@@ -405,6 +415,7 @@ async def scrape_single_career_page(company: Company, shared_browser=None,
                     continue
 
             refreshed = _refresh_known_jobs(db, known_here) if known_here else 0
+            new_jobs += len(report_sightings(db, seen))
 
             # QA F6 / T5-04: the company (or its account) may have been deleted while the
             # board was fetched. Re-read it with a row lock just before the commit: gone →

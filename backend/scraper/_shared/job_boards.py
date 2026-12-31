@@ -33,9 +33,11 @@ from backend.scraper._shared.analysis import analyze_inline, prefetch_h1b
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored
 from backend.scraper._shared.filters import (build_search_exclude_sets, company_included,
                                              search_title_filters, title_kept)
+from backend.scraper._shared.job_facts import apply_job_facts
 from backend.scraper._shared.link_kinds import EASY_APPLY, _on_board
 from backend.scraper._shared.posting_links import counts_as_new
 from backend.scraper._shared.postings import resolve_short_links
+from backend.scraper._shared.sightings import FILTER, Seen, report_sightings
 
 logger = logging.getLogger("jobnavigator.job_boards")
 
@@ -112,10 +114,30 @@ def employer_apply(link) -> Optional[str]:
 def make_row(**kw) -> dict:
     base = {"title": "", "company": "", "url": "", "location": "", "description": "",
             "salary_min": None, "salary_max": None, "arrangement": None, "posted": None, "ref": None,
-            "apply_url": None, "easy_apply": False}
+            "apply_url": None, "easy_apply": False,
+            "facts": {}}     # job_facts.apply_job_facts; `posted` is added to it (_facts)
     base.update(kw)
     base["title"] = " ".join((base["title"] or "").split())
     return base
+
+
+def pay_facts(lo, hi, period, currency) -> dict:
+    """The pay as the board states it, in its own currency and period (annual_usd takes the part
+    of it that is comparable with a US salary)."""
+    period = str(period or "")
+    return {"pay_min": lo, "pay_max": hi, "pay_currency": currency,
+            "pay_period": "year" if period.upper() == "ANNUAL" else period}
+
+
+def _facts(r: dict) -> dict:
+    return {"posted_at": r.get("posted"), **(r.get("facts") or {})}
+
+
+def _seen(r: dict, ext_id: str, kept: bool = True) -> Seen:
+    ref = r.get("ref")
+    return Seen(ext_id, r["source"], url=r["url"], source_job_id=ref if isinstance(ref, str) else None,
+                facts=_facts(r), kept=kept, description=r.get("description") or None,
+                location=r.get("location") or None)
 
 
 def too_old(r: dict, hours_old) -> Optional[str]:
@@ -265,14 +287,17 @@ async def run(search: Search, boards: dict, mounts=None) -> dict:
                 def bump(r, field):
                     breakdown[r["source"]][field] = breakdown[r["source"]].get(field, 0) + 1
 
-                fresh = []
+                fresh, seen = [], []
                 for r in rows:
                     if rejected(r):
                         bump(r, "filtered")
                         continue
                     kept += 1
                     bump(r, "seen")
-                    if make_external_id(r["company"], r["title"], r["url"]) not in existing_ids:
+                    ext_id = make_external_id(r["company"], r["title"], r["url"])
+                    if ext_id in existing_ids:
+                        seen.append(_seen(r, ext_id))
+                    else:
                         fresh.append(r)
                 fresh = _defer_over_budget(fresh, breakdown, boards)
                 await _fill_details(client, fresh, boards)
@@ -301,8 +326,11 @@ async def run(search: Search, boards: dict, mounts=None) -> dict:
                 if id(r) in late_ids:
                     # Dropped after its job page was read (Behance dates arrive there): kept as
                     # "ignored", so the next run's dedup skips it before reading the page again.
-                    mark_ignored(job)
-                    ignored_jobs += _store(db, job, ext_id, existing_ids, r)
+                    mark_ignored(job, FILTER)
+                    apply_job_facts(job, _facts(r))
+                    if _store(db, job, ext_id, existing_ids, r):
+                        ignored_jobs += 1
+                        seen.append(_seen(r, ext_id, kept=False))
                     continue
                 if r.get("salary_min"):
                     job.salary_min = r["salary_min"]
@@ -315,14 +343,20 @@ async def run(search: Search, boards: dict, mounts=None) -> dict:
                 if job.h1b_jd_flag:
                     # Kept as "ignored" (as company scrapes do), so its page is read once.
                     logger.info(f"Ignored (body exclusion): {r['title']} @ {r.get('company') or '?'}")
-                    mark_ignored(job)
+                    mark_ignored(job, "body")
+                apply_job_facts(job, _facts(r))
                 if not _store(db, job, ext_id, existing_ids, r):
                     continue
+                seen.append(_seen(r, ext_id))
                 if job.status == "ignored":
                     ignored_jobs += 1
                 elif counts_as_new(job):
                     new_jobs += 1
                     breakdown[r["source"]]["new"] += 1
+
+            for source in report_sightings(db, seen, search):
+                new_jobs += 1
+                breakdown[source]["new"] += 1
 
             search_obj = db.query(Search).filter(Search.id == search.id).first()
             if search_obj:
