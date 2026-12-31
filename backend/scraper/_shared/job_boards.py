@@ -1,5 +1,6 @@
 """One pipeline for the boards read from their own JSON API or feed: sources/creative.py (six
-boards, picked in `sources`), sources/himalayas.py and sources/eluta.py (one board each).
+boards, picked in `sources`), sources/himalayas.py, sources/eluta.py and sources/usajobs.py (one
+board each).
 
 No login, no browser, no Apify key. A source describes each board as a `Board` and calls `run`
 and `preview` here. Each board writes its own row into `source_breakdown`, and its key is the
@@ -52,6 +53,14 @@ class BoardError(Exception):
     """A board failure the run history shows as is."""
 
 
+class PartialListing(BoardError):
+    """The listing broke off after some pages: `rows` holds what was read, and is used."""
+
+    def __init__(self, message: str, rows: list):
+        super().__init__(message)
+        self.rows = rows
+
+
 @dataclass(frozen=True)
 class Board:
     label: str
@@ -65,6 +74,9 @@ class Board:
     local_city: bool = False
     # One more rule for this board's rows: (row, search) -> why it is dropped, or None.
     check: Optional[Callable[[dict, Search], Optional[str]]] = None
+    # The board has its own "posted within" option (`check`), so the search's Hours old, which
+    # is 24 unless somebody changed it, drops nothing here.
+    own_age: bool = False
 
 
 def clamp_results(value) -> int:
@@ -200,11 +212,14 @@ async def _collect(client: httpx.AsyncClient, search: Search, boards: dict, limi
                                     return_exceptions=True)
     breakdown, rows, seen = {}, [], set()
     for key, outcome in zip(keys, outcomes):
+        breakdown[key] = {"seen": 0, "new": 0}
         if isinstance(outcome, BaseException):
-            breakdown[key] = {"seen": 0, "new": 0, "error": _error_text(outcome)}
+            breakdown[key]["error"] = _error_text(outcome)
             logger.warning(f"{key} for '{search.name}' failed: {breakdown[key]['error']}")
-            continue
-        breakdown[key] = {"seen": 0, "new": 0, "returned": len(outcome)}
+            if not isinstance(outcome, PartialListing):
+                continue
+            outcome = outcome.rows
+        breakdown[key]["returned"] = len(outcome)
         for r in outcome:
             r["source"] = key
             if r["url"] and r["title"] and r["url"] not in seen:
@@ -255,11 +270,11 @@ def _rejection(r: dict, search: Search, boards: dict, include_kw, exclude_kw, gl
     if (board and board.local_city and city and r.get("arrangement") != REMOTE
             and city.lower() not in (r.get("location") or "").lower()):
         return f"Not in {city}"
-    return too_old(r, search.hours_old)
+    return None if board and board.own_age else too_old(r, search.hours_old)
 
 
 def _all_failed(breakdown: dict, boards: dict) -> Optional[str]:
-    if breakdown and all(v.get("error") for v in breakdown.values()):
+    if breakdown and all(v.get("error") and "returned" not in v for v in breakdown.values()):
         return " · ".join(f"{boards[k].label if k in boards else k}: {v['error']}" for k, v in breakdown.items())
     return None
 
@@ -463,7 +478,7 @@ async def preview(search: Search, db, boards: dict, mounts=None) -> dict:
             "preview_note": preview_note,
             "raw_count": len(rows),
             "after_filter": sum(1 for x in results if x["kept"]),
-            "source_breakdown": {k: v.get("returned", 0) for k, v in breakdown.items() if not v.get("error")},
+            "source_breakdown": {k: v["returned"] for k, v in breakdown.items() if "returned" in v},
             "source_errors": {k: v["error"] for k, v in breakdown.items() if v.get("error")},
             "company_breakdown": dict(Counter(r["company"] for r in rows if r.get("company")).most_common(20)),
             "include_keywords": include_kw,

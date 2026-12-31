@@ -51,6 +51,7 @@ class SearchMode:
     needs_query: bool = False         # cannot run without a search term or direct_url
     needs_term: bool = False          # cannot run without a search term
     paid: bool = False                # bills per run: new, switched and copied searches start paused
+    needs_key: bool = False           # asks with a key each account sets in Settings: they start paused too
     # Shared fetch (targets.search_fetch_params): the fields a shared fetch takes at the largest
     # value among its subscribers, each account trimming its own copy; (field, default) pairs.
     fetch_params: tuple = ()
@@ -59,6 +60,11 @@ class SearchMode:
     def asks_boards(self) -> bool:
         """`sources` names boards that are asked, and refuse, one by one."""
         return self.boards in ("jobspy", "creative")
+
+    @property
+    def starts_paused(self) -> bool:
+        """A new, switched or copied search waits until the user resumes it."""
+        return self.paid or self.needs_key
 
     @property
     def runnable(self) -> bool:
@@ -100,6 +106,8 @@ SEARCH_MODES: dict[str, SearchMode] = {m.key: m for m in (
     SearchMode("hiring_cafe", "hiring.cafe", "hiring_cafe", background_test=True, needs_url=True),
     # A Remote Rocketship search link; every job carries the employer's posting (sources/remote_rocketship.py).
     SearchMode("remote_rocketship", "Remote Rocketship", "remote_rocketship", background_test=True, needs_url=True),
+    # The official Search API of USAJOBS, with the account's own key: never shared.
+    SearchMode("usajobs", "USAJOBS", "usajobs", background_test=True, needs_key=True),
     SearchMode("linkedin_extension", "LinkedIn Extension", extension=True),
     SearchMode("extension", "Extension", extension=True),
 )}
@@ -180,6 +188,11 @@ def config_error(search) -> Optional[str]:
             return "Every term of this search is turned off; turn one on before it can run"
     if mode.needs_term and not (search.search_term or "").strip():
         return f"{mode.label} needs a search term before it can run"
+    if mode.key == "usajobs":
+        from backend.scraper.source_options import options_of
+        if not ((search.search_term or "").strip() or options_of(search).get("series")
+                or options_of(search).get("agencies")):
+            return f"{mode.label} needs a keyword, an occupational series or an agency before it can run"
     if mode.boards == "creative" and not any(s in CREATIVE_BOARDS for s in (search.sources or [])):
         return f"{mode.label} needs at least one board before it can run"
     return None

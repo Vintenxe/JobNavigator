@@ -24,5 +24,6 @@ export const MODE_TERMS = {
   himalayas: 'Terms: Himalayas allows its public API on condition that applicants go through its job link and the job is credited to Himalayas. The job keeps that link and shows Himalayas as its source. See LEGAL_DISCLAIMER.md.',
   hiring_cafe: 'Terms: hiring.cafe’s robots.txt disallows its search and page links, and it challenges automated visitors, so reading it may break its terms of use. Use at your own risk; see LEGAL_DISCLAIMER.md.',
   remote_rocketship: 'Terms: Remote Rocketship sells access to its Apply links; this mode reads the employer link from the results page every visitor receives, which may break its terms of use. Use at your own risk; see LEGAL_DISCLAIMER.md.',
+  usajobs: 'Terms: USAJOBS gives each person their own API key, which may not be shared, and may limit how often it is used. A request to slow down is respected: the search then waits.',
   eluta: 'Terms: Eluta’s robots.txt disallows its RSS search and its terms forbid storing its content, so reading it may break its terms of use. Use at your own risk; see LEGAL_DISCLAIMER.md.',
 }

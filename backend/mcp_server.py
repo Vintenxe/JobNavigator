@@ -628,12 +628,17 @@ async def create_search(ctx: Context, search: dict) -> str:
     """Create a job-board search. `search` has the fields of a `list_searches` row.
 
     `name` is required. Usual fields: `search_mode` (`keyword` by default; for example
-    `creative`, `himalayas`, `eluta`, `hiring_cafe`, `remote_rocketship`, `linkedin_personal`), `search_term`, `direct_url`,
+    `creative`, `himalayas`, `eluta`, `hiring_cafe`, `remote_rocketship`, `usajobs`, `linkedin_personal`), `search_term`, `direct_url`,
     `location`, `country`, `is_remote`, `sources`, `title_include_keywords`,
     `title_exclude_keywords` (empty by default), `hours_old`,
     `results_wanted`, `run_interval_minutes`, `auto_scoring_depth`, `active`. A field
-    that is not given gets its default; a paid mode (`apify`) starts paused. The API
-    refuses an unknown mode, board or country with a 400.
+    that is not given gets its default; a paid mode (`apify`) and one that needs the
+    account's own key (`usajobs`) start paused. The API refuses an unknown mode, board or
+    country with a 400.
+
+    A `usajobs` search takes `source_options`: `series` (["2210"]), `hiring_paths` (`public`,
+    `vet`, `nguard`, `disability`, `native`), `clearances` (codes "0" to "8"), `agencies`,
+    `pay_min`, `pay_max` (US dollars a year) and `posted_within_days` (1-60).
 
     `search_term` is one literal query, commas and OR included. A `keyword` search can ask
     several: `search_terms` is a list of `{"term", "enabled"}` (at most 25 terms of 200

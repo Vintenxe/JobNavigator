@@ -1,6 +1,6 @@
 // Every search mode the dashboard knows, in one place. The backend's table is
 // backend/scraper/search_modes.py; backend/tests/test_search_modes.py fails when the two
-// differ (keys and order, labels, extension, needsQuery, needsTerm, sources defaults), so change both.
+// differ (keys and order, labels, extension, needsQuery, needsTerm, needsKey, sources defaults), so change both.
 // One mode per line, plain literals: the test reads this file with a regex.
 export const SEARCH_MODES = [
   { key: 'keyword', label: 'Keyword (JobSpy)', badge: 'JOBSPY', cls: 'sm-keyword', extension: false, needsQuery: false, needsTerm: false, sources: ['linkedin', 'indeed', 'zip_recruiter', 'google'] },
@@ -16,6 +16,7 @@ export const SEARCH_MODES = [
   { key: 'eluta', label: 'Eluta', badge: 'ELUTA', cls: 'sm-eluta', extension: false, needsQuery: false, needsTerm: true, sources: [] },
   { key: 'hiring_cafe', label: 'hiring.cafe', badge: 'HIRING.CAFE', cls: 'sm-hiringcafe', extension: false, needsQuery: false, needsTerm: false, sources: [] },
   { key: 'remote_rocketship', label: 'Remote Rocketship', badge: 'ROCKETSHIP', cls: 'sm-rocketship', extension: false, needsQuery: false, needsTerm: false, sources: [] },
+  { key: 'usajobs', label: 'USAJOBS', badge: 'USAJOBS', cls: 'sm-usajobs', extension: false, needsQuery: false, needsTerm: false, sources: [], needsKey: true },
   { key: 'linkedin_extension', label: 'LinkedIn Extension', badge: 'EXTENSION', cls: 'sm-extension', extension: true, needsQuery: false, needsTerm: false, sources: [] },
   { key: 'extension', label: 'Extension', badge: 'EXTENSION', cls: 'sm-extension', extension: true, needsQuery: false, needsTerm: false, sources: [] },
 ]
@@ -30,6 +31,8 @@ export const isExtensionMode = (key) => !!modeOf(key)?.extension
 export const isTestable = (key) => !!modeOf(key) && !modeOf(key).extension
 export const needsQuery = (key) => !!modeOf(key)?.needsQuery
 export const needsTerm = (key) => !!modeOf(key)?.needsTerm
+// Asks with the account's own key from Settings: a new search starts paused.
+export const needsKey = (key) => !!modeOf(key)?.needsKey
 // [badge label, badge class]; an unknown mode shows its own key.
 export const modeBadge = (key) => {
   const m = modeOf(key)

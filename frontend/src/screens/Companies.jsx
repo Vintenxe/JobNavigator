@@ -6,6 +6,7 @@ import { useToasts, ToastStack } from '../Toast'
 // shared dialog also serves résumé and cover-letter deletes, so it lives in its own file.
 import ConfirmDialog from '../ConfirmDialog'
 import CopyFrom from '../CopyFrom'
+import CompanyTransfer from './CompanyTransfer'
 import { useSettled, useWarm, NBSP, DASH } from '../hooks'
 import { Button, DashedAdd, Dot, Drawer as UiDrawer, FlaskGlyph, FooterRow, HeaderRow, Heading, Helper, IconButton, Input, Label, Link, Menu, MenuItem, ModalPanel, Mono, Notice, PageTitle, Pill, Row, Rule, SearchInput, Segmented, ShowMore, Spinner, TableHead, TableRow, Tag } from '../ui'
 import '../theme.css'
@@ -423,6 +424,10 @@ export default function Companies() {
             await fetchCompanies()
             window.dispatchEvent(new CustomEvent('jn:counts-changed'))
             openDrawer(row)
+          }} />
+          <CompanyTransfer tiers={tiers} count={companies.length} pushToast={pushToast} onImported={async () => {
+            await fetchCompanies()
+            window.dispatchEvent(new CustomEvent('jn:counts-changed'))
           }} />
           <Button onClick={() => setAddOpen(true)}>+ Add company</Button>
         </div>
@@ -898,6 +903,29 @@ function AddModal({ onClose, resumes, personaPopulated, onCreated, pushToast }) 
   )
 }
 
+// One line per address of the Test: what it is, what it listed, and in words why it failed.
+// A Phenom entry is "POST|address|payload"; its address is enough here.
+function AddressResults({ rows }) {
+  return (
+    <ul aria-label="Result of each address" style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
+      {rows.map((r, i) => {
+        const address = (/^POST\|/i.test(r.url) ? r.url.split('|')[1] : r.url).replace(/^(https?:\/\/)[^/@]*@/i, '$1')
+        const failed = r.error && !r.found
+        return (
+          <li key={i} style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <Tag tone={failed ? 'bad' : r.found && !r.error ? 'good' : 'warn'} style={{ flex: '0 0 auto' }}>{failed ? 'Failed' : `${r.found} found`}</Tag>
+              <Helper size="xs" mono title={address} style={{ flex: '0 1 auto', minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{address}</Helper>
+              <Helper size="xs" style={{ flex: '0 0 auto' }}>{atsShort(r.ats)}{r.rejected ? ` · ${r.rejected} not a job link` : ''}</Helper>
+            </span>
+            {r.error && <Helper size="xs" style={{ color: 'var(--bad)', overflowWrap: 'anywhere' }}>{r.error}</Helper>}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
 // ── test scrape modal ─────────────────────────────────────────────────────────
 function TestModal({ test, onClose, showShots, setShowShots }) {
   const [limit, setLimit] = useState(TEST_PAGE)
@@ -929,6 +957,7 @@ function TestModal({ test, onClose, showShots, setShowShots }) {
     + (passCo != null && passCo !== kept ? ` · ${passCo} pass this company's filters · ${Math.max(0, passCo - kept - bodyExcluded)} removed by the global exclude list` : '')
     + (bodyUnchecked ? ` · ${bodyUnchecked} with the posting body text check skipped` : '')
   const urls = test.urls_scraped || []
+  const addresses = test.url_results?.length ? test.url_results : null   // per address; an older backend sends only the lines above
   const pag = test.pagination_debug || []
   const shots = test.screenshots || []
   const jobState = (j) => {
@@ -954,8 +983,8 @@ function TestModal({ test, onClose, showShots, setShowShots }) {
         </HeaderRow>
 
         <HeaderRow align="stretch" pad="9px 22px" bg="page" soft style={{ flexDirection: 'column', gap: 2 }}>
-          <Helper>URLs scraped · {urls.length}</Helper>
-          {urls.map((u, i) => <Helper key={i} size="xs" mono style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{u}</Helper>)}
+          <Helper>URLs scraped · {addresses ? addresses.length : urls.length}</Helper>
+          {addresses ? <AddressResults rows={addresses} /> : urls.map((u, i) => <Helper key={i} size="xs" mono style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{u}</Helper>)}
           {(test.include_expr || (test.exclude_keywords || []).length > 0) && (
             <span style={{ fontSize: 11, color: 'var(--text-2)' }}>
               {test.include_expr && <>Include <span style={{ fontFamily: 'var(--mono)', fontSize: 10, background: 'var(--surface-2)', padding: '1px 5px', borderRadius: 'var(--radius-inline)' }}>{test.include_expr}</span> </>}

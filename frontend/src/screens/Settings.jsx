@@ -757,6 +757,12 @@ export default function Settings() {
           flash(data.inherited ? 'Key works — the owner’s Apify key, shared with you' : `Key works — Apify account ${data.username}`)
         }),
       ]],
+      ['usajobs', '', 'USAJOBS', '', [
+        B('USAJOBS email', 'The address you request the key with. USAJOBS asks for it with every request.', 'usajobs_email', { w: '260px', placeholder: 'you@example.com' }),
+        B('USAJOBS API key', 'Request one at developer.usajobs.gov/apirequest/. Nothing is sent until a key is saved and you test or run a USAJOBS search.', 'usajobs_api_key',
+          { secret: true, mono: true, w: '340px',
+            info: 'Request the key with the same email address, then paste it here. It is stored in your database, sent only to data.usajobs.gov, and never sent back to the browser. A key is personal: each account needs its own, and members never use the owner’s. To check it, create a USAJOBS search and press Test.' }),
+      ]],
       ['jobright', '', 'Jobright.ai', '', [
         B('Email', 'Your Jobright account.', 'jobright_email', { w: '260px' }),
         B('Password', 'Stored locally.', 'jobright_password', { secret: true, w: '260px' }),

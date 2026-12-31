@@ -14,7 +14,7 @@ from backend.models.db import get_db, Search, ScrapeLog, Job, JobSighting, is_ac
 from backend.accounts.owned import get_owned_or_404
 from backend.accounts.settings import get_setting
 from backend.redact import scrub
-from backend.scraper import query_plan, search_modes as _modes
+from backend.scraper import query_plan, search_modes as _modes, source_options
 from backend.scraper._shared import cooldown, run_control
 from backend.scraper._shared.filters import include_hit
 
@@ -70,6 +70,8 @@ class SearchCreate(BaseModel):
     group_budget: Any = None
     category: Any = None
     priority: Any = None
+    # The extra filters of a source that has some (backend/scraper/source_options.py).
+    source_options: Any = None
     # Optional so the editor can clear the field: an explicit null falls back to
     # the column default on insert (SQLAlchemy applies it for a None value).
     hours_old: Optional[int] = 24
@@ -297,6 +299,15 @@ def _group_fields(updates: dict, mode, search=None) -> None:
             updates[listed] = None
 
 
+def _source_options(updates: dict, mode, search=None) -> None:
+    """Check `source_options` against the mode, in place; a switch to another mode drops them."""
+    key = mode.key if mode is not None else None
+    if "source_options" in updates:
+        updates["source_options"] = _checked(lambda v: source_options.normalize(key, v), updates["source_options"])
+    elif getattr(search, "source_options", None) and (search.search_mode or "keyword") != key:
+        updates["source_options"] = None
+
+
 def checked_payload(data: SearchCreate) -> dict:
     """The columns of a new search, or an HTTPException that says what is wrong with it. Shared by
     the form and the configuration import (routes_config.py)."""
@@ -305,6 +316,7 @@ def checked_payload(data: SearchCreate) -> dict:
     mode = _writable_mode(payload.get("search_mode") or "keyword")
     payload["search_mode"] = mode.key
     _group_fields(payload, mode)
+    _source_options(payload, mode)
     payload["country"] = _validated_country(payload["country"])
     # Only the modes that send location with country to the board (JobSpy, Apify) check the
     # pair; for the URL-driven modes country means nothing and must not reject a row.
@@ -316,9 +328,10 @@ def checked_payload(data: SearchCreate) -> dict:
         payload["sources"] = _apify_sources(payload.get("sources"))
         if payload.get("results_wanted") is not None:
             payload["results_wanted"] = clamp_results(payload["results_wanted"])
-    if mode.paid and "active" not in data.model_fields_set:
+    if mode.starts_paused and "active" not in data.model_fields_set:
         # A paid source starts paused unless the client asked for an active search, so
-        # nothing bills before the user has looked at the boards and Results wanted.
+        # nothing bills before the user has looked at the boards and Results wanted. One that
+        # needs the account's key does too: it can only fail until the key is saved.
         payload["active"] = False
     return payload
 
@@ -362,7 +375,7 @@ def update_search(search_id: str, updates: dict, db: Session = Depends(get_db)):
         "title_include_keywords", "title_exclude_keywords", "company_filter",
         "company_exclude", "exclude_active_companies", "max_pages", "min_fit_score",
         "require_salary", "auto_scoring_depth", "run_interval_minutes",
-        "search_terms", "job_types", "group_budget", "category", "priority",
+        "search_terms", "job_types", "group_budget", "category", "priority", "source_options",
     }
     # Only a changed address: a row saved before this check stays editable.
     if "direct_url" in updates and updates["direct_url"] != search.direct_url:
@@ -380,6 +393,7 @@ def update_search(search_id: str, updates: dict, db: Session = Depends(get_db)):
     mode = _modes.get_mode(updates.get("search_mode", search.search_mode)) or current
     switching_mode = updates.get("search_mode", search.search_mode) != search.search_mode
     _group_fields(updates, mode, search)
+    _source_options(updates, mode, search)
     # A mode switch resets `sources` to the new mode's default unless the patch sets them:
     # Apify boards must not reach JobSpy, nor JobSpy's boards a mode that takes none (R30 I-03).
     if mode is not None and mode.boards != "apify" and ("sources" in updates or switching_mode):
@@ -401,10 +415,10 @@ def update_search(search_id: str, updates: dict, db: Session = Depends(get_db)):
             rw = updates.get("results_wanted", search.results_wanted)
             if rw is not None:
                 updates["results_wanted"] = clamp_results(rw)
-        # Switching an existing search to the paid source pauses it too, unless the
-        # patch sets `active` itself (same rule as a new Apify search).
-        if switching and "active" not in updates:
-            updates["active"] = False
+    # Switching an existing search to a paid source, or one that needs a key, pauses it too,
+    # unless the patch sets `active` itself (same rule as a new one).
+    if mode is not None and mode.starts_paused and switching_mode and "active" not in updates:
+        updates["active"] = False
     for key, value in updates.items():
         if key in allowed:
             setattr(search, key, value)
@@ -886,6 +900,7 @@ def _search_to_dict(s: Search, last_log=None, waiting: Optional[dict] = None) ->
         "group_budget": s.group_budget,
         "category": s.category,
         "priority": s.priority,
+        "source_options": s.source_options,
         "query_plan": _query_plan_summary(s),
         "hours_old": s.hours_old,
         "results_wanted": s.results_wanted,

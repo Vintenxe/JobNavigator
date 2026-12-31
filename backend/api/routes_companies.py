@@ -4,7 +4,7 @@ import logging
 import re
 from datetime import datetime, timezone
 from typing import Optional, List
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import func
@@ -327,6 +327,45 @@ def create_company(data: CompanyCreate, background_tasks: BackgroundTasks, db: S
     background_tasks.add_task(_fire_h1b_async, company_id)
 
     return _company_to_dict(company)
+
+
+@router.get("/export")
+def export_companies(tiers: Optional[str] = None, db: Session = Depends(get_db)):
+    """The tracked companies as one JSON file: names, addresses, tier, filters and limits; no notes, résumé choices or jobs. `tiers` keeps some of them (comma-separated: 1, 2, 3, none). POST /companies/import reads the file back; 400 above the 200 companies it takes."""
+    import json
+    from backend import company_transfer as T
+    q = db.query(Company)
+    if tiers is not None:
+        wanted = {t.strip() for t in tiers.split(",") if t.strip()}
+        if not wanted or wanted - {str(t) for t in T.TIERS} - {"none"}:
+            raise HTTPException(status_code=422, detail="tiers must be a comma-separated list of 1, 2, 3 or none")
+        numbers = [int(t) for t in wanted if t != "none"]
+        q = q.filter(Company.tier.in_(numbers) | (Company.tier.is_(None) if "none" in wanted else False))
+    rows = q.order_by(Company.tier.asc().nullslast(), Company.name).all()
+    if len(rows) > T.MAX_COMPANIES:
+        raise HTTPException(status_code=400, detail=f"A file holds {T.MAX_COMPANIES} companies at most, and this one would "
+                                                    f"have {len(rows)}. Pick a tier first.")
+    return Response(json.dumps(T.export_document(rows), ensure_ascii=False, indent=1), media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="jobnavigator-companies-{datetime.now(timezone.utc):%Y-%m-%d}.json"'})
+
+
+@router.post("/import")
+def import_companies(body: dict, db: Session = Depends(get_db)):
+    """Add companies from an exported file: {"document": <the file>, "dry_run": true | false}. At most 200. The reply lists each one with its `action`: add, skip (there already, by name or alias; never changed) or invalid (with the reason). Added companies are paused, without auto-scoring. `dry_run` gives the same reply without adding anything; 400 when the file is no company list."""
+    from backend.company_transfer import TransferError, import_document
+    dry_run = body.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise HTTPException(status_code=400, detail="dry_run must be true or false")
+    try:
+        result = import_document(db, body.get("document"), dry_run=dry_run)
+        if result["created"]:
+            db.commit()
+    except TransferError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except IntegrityError:      # another tab added one of the names since they were read
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Your companies changed in the meantime. Nothing was added; try again.")
+    return result
 
 
 @router.get("/clone-sources")
