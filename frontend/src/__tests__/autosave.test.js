@@ -2,9 +2,9 @@
 // failed request, or a closed tab.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { _resetPageAccount, bindPageAccount, markAccountChanged } from '../api'
-import { createSaver } from '../autosave'
+import { _resetSaveQueues, createSaver } from '../autosave'
 
-beforeEach(() => { vi.useFakeTimers(); _resetPageAccount() })
+beforeEach(() => { vi.useFakeTimers(); _resetPageAccount(); _resetSaveQueues() })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 const tick = (ms) => vi.advanceTimersByTimeAsync(ms)
 
@@ -62,6 +62,48 @@ describe('createSaver', () => {
     expect(await s.settle()).toBe(false)
     expect(await s.settle()).toBe(false)
     expect(send).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('a failed save and a newer one', () => {
+  // Stores like the server; the first request is answered by hand.
+  const server = () => {
+    const stored = {}; let answer
+    const first = new Promise((ok, no) => { answer = { ok, fail: () => no(new Error('502')) } })
+    const send = vi.fn(async (id, patch) => { if (send.mock.calls.length === 1) await first; Object.assign(stored, patch) })
+    return { stored, send, answer }
+  }
+  it('never puts the older text back over the newer one', async () => {
+    const { stored, send, answer } = server()
+    const s = createSaver({ send })
+    s.save('r', { doc: 'v1' }); s.flush(); await tick(0)
+    s.save('r', { doc: 'v2' }); const done = s.flush()
+    answer.fail(); expect(await done).toBe(true)
+    await s.flush()                      // leaving the editor, a download
+    s.save('r', { template: 'inter' }); await s.flush()
+    expect(stored).toEqual({ doc: 'v2', template: 'inter' })
+    expect(send.mock.calls.map((c) => c[1])).toEqual([{ doc: 'v1' }, { doc: 'v2' }, { template: 'inter' }])
+  })
+  it('sends what only the failed one carried with the next, which keeps its own values', async () => {
+    const { stored, send, answer } = server()
+    const s = createSaver({ send })
+    s.save('r', { doc: 'v1', template: 'inter' }); s.flush(); await tick(0)
+    s.save('r', { doc: 'v2' }); s.flush()
+    s.save('other', { doc: 'o' }); s.flush()
+    s.save('r', { doc: 'v3' }); const done = s.flush()
+    answer.fail(); await done
+    expect(send.mock.calls.slice(1)).toEqual([['r', { doc: 'v2', template: 'inter' }], ['other', { doc: 'o' }], ['r', { doc: 'v3' }]])
+    expect(stored).toEqual({ doc: 'v3', template: 'inter' })
+  })
+  it('the editor opened again waits for the saves of the one that was left', async () => {
+    const { stored, send, answer } = server()
+    const left = createSaver({ send }), reopened = createSaver({ send })
+    left.save('r', { doc: 'v1' }); left.flush(); await tick(0)
+    left.save('r', { doc: 'v2' }); left.flush()          // on leaving
+    reopened.save('r', { doc: 'v3' }); const done = reopened.flush()
+    await tick(0); expect(send).toHaveBeenCalledTimes(1)
+    answer.fail(); await done
+    expect(stored).toEqual({ doc: 'v3' })
   })
 })
 

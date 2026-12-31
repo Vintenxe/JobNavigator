@@ -150,6 +150,9 @@ function ColumnHead({ title, help, inset }) {
   )
 }
 
+// node → its newest edit, across visits to the screen: the save sent on leaving outlives it.
+const lastEdit = {}
+
 export default function Persona() {
   const [p, setP] = useState(null)
   const [saved, setSaved] = useState(false)
@@ -184,7 +187,8 @@ export default function Persona() {
       try {
         fetch('/api/persona', { method: 'PATCH', headers, credentials: 'include', keepalive: true, body: JSON.stringify({ [key]: e.value }) })
           // a browser refuses more than 64 KB this way; leaving the screen, the plain request still arrives
-          .catch(() => api.patch('/persona', { [key]: e.value }).catch(() => { /* silent: see below */ }))
+          // (a lost connection ends here too, perhaps after a newer edit was stored: that one stands)
+          .catch(() => { if (lastEdit[key] === e) api.patch('/persona', { [key]: e.value }).catch(() => { /* silent: see below */ }) })
       }
       // silent: last-chance flush on unmount/beforeunload — nowhere to show a toast.
       catch { api.patch('/persona', { [key]: e.value }).catch(() => { /* silent: see above — nowhere left to report to */ }) }
@@ -237,7 +241,7 @@ export default function Persona() {
         pushToast({ kind: 'error', msg: 'Could not save your changes' + (typeof e?.response?.data?.detail === 'string' ? ' — ' + e.response.data.detail : '') })
       }
     }, onResult ? 900 : 500)   // a checked field waits longer: a half-typed date is not a mistake yet
-    timers.current[key] = { timer, value: body }
+    lastEdit[key] = timers.current[key] = { timer, value: body }
   }, [flash, pushToast])
 
   // Spread the live node: keys with no control (preferences.preferred_locations) must survive.
@@ -309,7 +313,7 @@ export default function Persona() {
       // The import replaced both nodes outright; drop any pending PATCH holding the pre-import value.
       ;['contact', 'resume_content'].forEach((k) => {
         clearTimeout(timers.current[k]?.timer)
-        delete timers.current[k]
+        delete timers.current[k]; delete lastEdit[k]
       })
       setP(data.persona)
       const s = data.summary || {}

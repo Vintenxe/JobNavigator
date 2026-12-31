@@ -438,11 +438,13 @@ export default function Settings() {
     timers.current.push(flashTimer.current)
   }
 
+  const saveSeq = useRef({})   // key → number of its newest save
   // Returns whether the PATCH landed, so callers with side effects of their own (e.g. ApiKeyRow's localStorage write) can bail out.
   const save = useCallback(async (key, value) => {
     // Never PATCH from a pane that never loaded — a blur would write a control's placeholder over the real stored value.
     if (!S) { flash('Settings are not loaded yet', true); return false }
     const prev = S[key]
+    const seq = (saveSeq.current[key] = (saveSeq.current[key] || 0) + 1)
     setS((p) => ({ ...p, [key]: value }))
     try {
       const { data } = await api.patch('/settings', { [key]: value })
@@ -455,7 +457,8 @@ export default function Settings() {
     } catch (e) {
       console.error(e)
       // Roll back the optimistic value on a failed PATCH, otherwise the UI disagrees with the server until a reload.
-      setS((p) => { const n = { ...p }; if (prev === undefined) delete n[key]; else n[key] = prev; return n })
+      // Not over a newer save of the key: the editor would open with the old text, and store it on the next edit.
+      if (saveSeq.current[key] === seq) setS((p) => { const n = { ...p }; if (prev === undefined) delete n[key]; else n[key] = prev; return n })
       // Server validates int/cron/enum values and says which key it refused and why — show that instead of a generic failure.
       const detail = e?.response?.status === 400 ? e?.response?.data?.detail : null
       flash(typeof detail === 'string' && detail ? detail

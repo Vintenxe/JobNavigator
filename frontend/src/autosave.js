@@ -4,7 +4,12 @@ import api, { accountChanged, writeHeaders } from './api'
 //
 // What is still owed is kept per row and merged, so picking a template right after typing sends
 // both, not only the last. Requests of one screen go out one after the other: an older one can
-// never land on top of a newer one. A save that failed stays owed, and goes with the next one.
+// never land on top of a newer one. A save that failed stays owed, and goes with the next one,
+// under what that one says.
+//
+// A screen that was left may still have saves of a row in line when the row is opened again, so
+// the line of one row is kept here, across screens: row id → its last save.
+const lines = new Map()
 export function createSaver({ send, delay = 500, onChange = () => {}, onError = () => {} }) {
   const owed = new Map()      // row id → patch
   const sending = new Set()   // { id, patch }, in order, until answered
@@ -17,20 +22,26 @@ export function createSaver({ send, delay = 500, onChange = () => {}, onError = 
       owed.delete(id)
       const job = { id, patch }
       sending.add(job)
-      chain = chain.then(async () => {
+      const before = lines.get(id)
+      const mine = chain = chain.then(() => before).then(async () => {
         try {
-          await send(id, patch)
+          await send(id, job.patch)
           sending.delete(job)
           onChange(true)
           return true
         } catch (e) {
           sending.delete(job)
-          owed.set(id, { ...patch, ...owed.get(id) })
+          // A newer save of this row may be in line already. Owing this one again would send it
+          // after that one, and put the older text back.
+          const next = [...sending].find((j) => j.id === id)
+          if (next) next.patch = { ...job.patch, ...next.patch }
+          else owed.set(id, { ...job.patch, ...owed.get(id) })
           onChange(false)
           onError(e)
           return false
-        }
+        } finally { if (lines.get(id) === mine) lines.delete(id) }
       })
+      lines.set(id, mine)
     }
     return chain
   }
@@ -61,6 +72,8 @@ export function createSaver({ send, delay = 500, onChange = () => {}, onError = 
     },
   }
 }
+// Test hook: forget the lines.
+export function _resetSaveQueues() { lines.clear() }
 
 // A PATCH that outlives the page. Browsers take at most 64 KB of these, all together.
 const KEEPALIVE_MAX = 60_000
