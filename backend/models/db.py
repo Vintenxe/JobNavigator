@@ -207,6 +207,8 @@ class Search(AccountScoped, Base):
     group_budget = Column(Integer, nullable=True)
     category = Column(String(60), nullable=True)   # the user's own label, for grouping the list
     priority = Column(Integer, nullable=True)      # lower runs and lists first; NULL = last
+    # The extra filters of one source, checked per mode (backend/scraper/source_options.py).
+    source_options = Column(JSON, nullable=True)
     hours_old = Column(Integer, default=24)
     results_wanted = Column(Integer, default=50)
     title_include_keywords = Column(JSON, default=[])

@@ -48,6 +48,8 @@ DEFAULT_SETTINGS = {
     "jobright_session_obtained_at": ("", "UTC ISO timestamp of the last successful Jobright login. Read-only; set by the scraper."),
     # Billed per result by Apify; `_api_key` suffix keeps it redacted on GET /settings.
     "apify_api_key": ("", "Apify API token for the Apify search mode"),
+    "usajobs_api_key": ("", "USAJOBS API key for the USAJOBS search mode (empty = USAJOBS_API_KEY from .env, for the owner only)"),
+    "usajobs_email": ("", "The email the USAJOBS API key was requested with; sent with every request (empty = USAJOBS_EMAIL from .env, for the owner only)"),
     "reject_cron": ("0 4 * * *", "Auto-reject cron (min hour day month dow). Empty = disabled"),
     "dedup_copy_link": ("ignored", "A copy of a posting under another link in the same city: ignored or new"),
     "dedup_copy_city": ("ignored", "A copy of a posting or role in another city: ignored or new"),
@@ -692,7 +694,7 @@ ACCOUNT_INDEX_STATEMENTS = [
 REQUIRED_COLUMN_STATEMENTS = [f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c}" for t, c in (
     ("searches", "search_terms JSONB"), ("searches", "job_types JSONB"),
     ("searches", "group_budget INTEGER"), ("searches", "category VARCHAR(60)"),
-    ("searches", "priority INTEGER"),
+    ("searches", "priority INTEGER"), ("searches", "source_options JSONB"),
     ("scrape_log", "query_breakdown JSONB"),
     ("jobs", "score_meta JSONB"), ("jobs", "score_error VARCHAR"),
     ("jobs", "score_error_at TIMESTAMPTZ"),

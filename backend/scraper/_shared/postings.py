@@ -421,9 +421,21 @@ def _indeed(parsed, host, seg, qs):
     return None
 
 
+def _usajobs(parsed, host, seg, qs):
+    # The announcement's control number: usajobs.gov/job/<id> and /GetJob/ViewDetails/<id>.
+    # READER_VERSION stays: raising it keys and links every stored job of the install again, and
+    # until now no source read this site. A usajobs.gov job saved by hand before this keeps the
+    # exact-link dedup it had.
+    if _is(host, "usajobs.gov"):
+        m = re.search(r"/(?:job|getjob/viewdetails)/(\d{5,})(?:/|$)", parsed.path or "", re.I)
+        if m:
+            return f"usajobs:{m.group(1)}"
+    return None
+
+
 _READERS = (_greenhouse, _lever, _ashby, _workday, _icims, _oracle, _smartrecruiters, _rippling,
             _workable, _jobvite, _dayforce, _ultipro, _eightfold, _big_boards, _first_party,
-            _phenom, _adp, _linkedin, _indeed, _talentbrew, _hosted_ats, _career_platforms)
+            _phenom, _adp, _linkedin, _indeed, _talentbrew, _hosted_ats, _career_platforms, _usajobs)
 
 # Keys that name the listing on a job board rather than the employer's own posting.
 BOARD_KEY_PREFIXES = ("linkedin:", "indeed:")

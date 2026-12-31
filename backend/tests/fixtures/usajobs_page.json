@@ -1,0 +1,69 @@
+{
+  "_note": "Synthetic. Written by hand in the shape docs/vintenxe/USAJOBS.md describes; no field was recorded from the live API.",
+  "LanguageCode": "EN",
+  "SearchResult": {
+    "SearchResultCount": 3,
+    "SearchResultCountAll": 3,
+    "SearchResultItems": [
+      {
+        "MatchedObjectId": "900000101",
+        "MatchedObjectDescriptor": {
+          "PositionID": "ZZ-DEMO-27-1001-DE",
+          "PositionTitle": "IT Specialist (Network)",
+          "PositionURI": "https://www.usajobs.gov:443/GetJob/ViewDetails/900000101",
+          "ApplyURI": ["https://www.usajobs.gov:443/GetJob/ViewDetails/900000101?PostingChannelID=RESTAPI"],
+          "PositionLocationDisplay": "Multiple Locations",
+          "PositionLocation": [
+            {"LocationName": "Arlington, Virginia", "CountryCode": "United States"},
+            {"LocationName": "Denver, Colorado", "CountryCode": "United States"}
+          ],
+          "OrganizationName": "Bureau of Example Networks",
+          "DepartmentName": "Department of Synthetic Affairs",
+          "JobCategory": [{"Name": "Information Technology Management", "Code": "2210"}],
+          "JobGrade": [{"Code": "GS"}],
+          "PositionSchedule": [{"Name": "Full-time", "Code": "1"}],
+          "PositionOfferingType": [{"Name": "Permanent", "Code": "15317"}],
+          "QualificationSummary": "One year of specialized experience running <b>enterprise</b> networks.",
+          "PositionRemuneration": [{"MinimumRange": "99908.0", "MaximumRange": "154479.0", "RateIntervalCode": "PA"}],
+          "PublicationStartDate": "2099-01-04T00:00:00.0000000",
+          "ApplicationCloseDate": "2099-01-15T23:59:59.9970000",
+          "UserArea": {
+            "Details": {
+              "JobSummary": "You will run the network of a made-up bureau.",
+              "MajorDuties": ["Plan network changes.", "Answer outages."],
+              "LowGrade": "12",
+              "HighGrade": "13",
+              "HiringPath": ["public", "vet", "fed-example"],
+              "WhoMayApply": {"Name": "Anyone the announcement names", "Code": ""},
+              "SecurityClearance": "Top Secret",
+              "RemoteIndicator": false
+            },
+            "IsRadialSearch": false
+          }
+        }
+      },
+      {
+        "MatchedObjectId": "900000102",
+        "MatchedObjectDescriptor": {
+          "PositionID": "ZZ-DEMO-27-1001-MP",
+          "PositionTitle": "IT Specialist (Network)",
+          "PositionURI": "https://www.usajobs.gov/job/900000102",
+          "ApplyURI": "https://apply.agency.example/start/77",
+          "PositionLocationDisplay": "Anywhere in the U.S. (remote job)",
+          "DepartmentName": "Department of Synthetic Affairs",
+          "PositionRemuneration": [{"MinimumRange": "31.5", "MaximumRange": "40.00", "RateIntervalCode": "PH"}],
+          "ApplicationCloseDate": "2099-07-01",
+          "UserArea": {"Details": {"RemoteIndicator": "True", "SecurityClearance": "2"}}
+        }
+      },
+      {
+        "MatchedObjectId": "900000103",
+        "MatchedObjectDescriptor": {
+          "PositionTitle": "Program Analyst",
+          "PositionURI": "https://www.usajobs.gov/job/900000103"
+        }
+      }
+    ],
+    "UserArea": {"NumberOfPages": "1", "IsRadialSearch": false}
+  }
+}

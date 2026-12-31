@@ -38,7 +38,7 @@ VOICE_KEYS = ("cover_letter_voice_presets", "cover_letter_default_voice")
 EXCLUDE_KEYS = ("body_exclusion_phrases", "title_exclude_global", "company_exclude_global")
 
 # Never copied from one person to another: credentials, sessions, mailboxes, chats.
-_PERSONAL_SECTIONS = {"gmail", "jobright", "linkedin"}
+_PERSONAL_SECTIONS = {"gmail", "jobright", "linkedin", "usajobs"}
 _PERSONAL_KEYS = {"telegram_chat_id"}
 
 
@@ -96,10 +96,11 @@ def _company_copy(c, model, account_id, selected_resume_ids, **overrides):
 def _search_copy(s, model, account_id, **overrides):
     """One search row for `account_id`, due at once (last_run_at cleared). An Apify search
     is copied paused: it bills the new account's Apify token (or the owner's, on inherit),
-    so its owner resumes it on purpose, the same rule as a new Apify search."""
+    so its owner resumes it on purpose, the same rule as a new Apify search. So is a source
+    that asks with the account's own key, which the new account may not have."""
     from backend.scraper.search_modes import get_mode
     mode = get_mode(s.search_mode)
-    if mode is not None and mode.paid:
+    if mode is not None and mode.starts_paused:
         overrides.setdefault("active", False)
     return _clone(s, model, account_id, skip=("created_at", "warning_acknowledged_at"),
                   last_run_at=None, **overrides)

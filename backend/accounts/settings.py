@@ -119,6 +119,8 @@ _SECTIONS = [
     # PR #28: a paid credential. 'own' (default) = the member's own token or none, never the
     # owner's; 'inherit' = the member's Apify searches bill the owner's Apify account.
     ("apify", "Apify", POLICY, OWN, ["apify"], ["apify_api_key"]),
+    # The API's terms forbid sharing a key, so a member never inherits the owner's.
+    ("usajobs", "USAJOBS", OWN_ALWAYS, OWN, ["usajobs"], ["usajobs_api_key", "usajobs_email"]),
     ("linkedin", "LinkedIn", POLICY, OWN, ["linkedin"], [
         "linkedin_email", "linkedin_password", "linkedin_mock_email", "linkedin_mock_password"]),
     ("advanced", "Advanced", OWNER_ONLY, INHERIT, ["advanced"], ["proxy_url", "dashboard_api_key"]),
