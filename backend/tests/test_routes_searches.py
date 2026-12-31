@@ -96,8 +96,8 @@ def _seed_global_exclude(db, keywords):
 
 def _mk_keyword_search(db, **kw):
     from backend.models.db import Search
-    # title_exclude_keywords defaults to ["intern", "junior", "associate"]; blank it so these
-    # tests measure only the global list, unless a test deliberately exercises the per-search layer.
+    # These tests measure only the global list, unless one deliberately exercises the
+    # per-search layer.
     kw.setdefault("title_exclude_keywords", [])
     s = Search(name="Global exclude probe", search_mode="keyword", active=True,
                sources=["indeed"], search_term="program manager", **kw)
