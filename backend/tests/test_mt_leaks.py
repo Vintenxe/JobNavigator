@@ -72,7 +72,7 @@ PARAM_MODELS = {
     "application_id": "application",
     "interview_id": "interview",
     "company_id": "company",
-    "search_id": "search",
+    "search_id": "search", "matched_search": "search",
     "run_id": "job_run",
     "batch_id": "job_run",          # a generate batch is a JobRun
     "resume_id": "resume",

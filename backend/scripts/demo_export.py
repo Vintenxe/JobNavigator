@@ -143,6 +143,10 @@ def _posting(job, featured: bool) -> dict:
         "url": clean_url(job.url),
         "description": sanitize(html.unescape(job.description or "")),
         "search_id": None,
+        # what the owner searched for, and sentences cut from the unsanitised text
+        "matched_by": [], "matched_by_count": 0, "clearance": None, "benefits_evidence": None,
+        "duplicate_of": None, "copy_of": None, "possible_copy_of": None, "same_role_skipped": None,
+        "score_state": "unscored", "score_error": None,
         "cv_scores": {}, "best_cv": None, "best_score": 0, "scoring_report": None,
         "h1b_jd_flag": None, "h1b_jd_snippet": None, "h1b_verdict": None,
         "h1b_company_lca_count": None, "h1b_company_approval_rate": None,

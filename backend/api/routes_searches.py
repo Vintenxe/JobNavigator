@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from backend.countries import (DEFAULT_COUNTRY, normalize_country,
                                split_country_suffix, supported_countries)
-from backend.models.db import get_db, Search, ScrapeLog, Job, is_acknowledged
+from backend.models.db import get_db, Search, ScrapeLog, Job, JobSighting, is_acknowledged
 from backend.accounts.settings import get_setting
 from backend.scraper import search_modes as _modes
 from backend.scraper._shared.filters import include_hit, include_pattern
@@ -355,6 +355,9 @@ def delete_search(search_id: str, db: Session = Depends(get_db)):
         )
     # ScrapeLog.search_id and Job.search_id are plain FKs with no ON DELETE in the
     # live schema, so orphan both instead of deleting them — jobs keep their own company/title, and run history stays readable.
+    # A sighting keeps its term and source; its FK is SET NULL, which SQLite does not enforce.
+    db.query(JobSighting).filter(JobSighting.search_id == search.id).update(
+        {"search_id": None}, synchronize_session=False)
     db.query(ScrapeLog).filter(ScrapeLog.search_id == search.id).update(
         {"search_id": None}, synchronize_session=False)
     db.query(Job).filter(Job.search_id == search.id).update(

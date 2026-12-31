@@ -101,6 +101,16 @@ async def list_jobs(
     open_state: Optional[Literal["open", "closed"]] = None,
     apply_ats: Optional[str] = None,
     needs_account: Optional[bool] = None,
+    min_salary: Optional[int] = None,
+    max_salary: Optional[int] = None,
+    include_unknown_salary: Optional[bool] = None,
+    salary_state: Optional[str] = None,
+    employment_type: Optional[str] = None,
+    clearance: Optional[str] = None,
+    posted_within: Optional[str] = None,
+    score_state: Optional[str] = None,
+    matched_search: Optional[str] = None,
+    possible_copy: Optional[bool] = None,
     sort_by: Literal["date", "score", "salary", "company"] = "date",
     fields: Optional[str] = None,
     limit: int = 20,
@@ -121,6 +131,17 @@ async def list_jobs(
     `needs_account=false` keeps forms that usually need no account. A row also has
     `needs_linkedin_session`.
 
+    Facts of the posting; each list is comma-separated and has `unknown` for the jobs that do not
+    say. `min_salary` / `max_salary` are US dollars a year and leave out jobs without such a
+    figure unless `include_unknown_salary=true`. `salary_state`: `posted`, `estimated` (from H-1B
+    filings, not the posting), `unknown`; a row's `pay` is the stated pay in its own currency and
+    period. `employment_type`: `fulltime`, `parttime`, `contract`, `temporary`, `internship`,
+    `perdiem`. `clearance`: `none_required`, `public_trust`, `confidential`, `secret`, `top_secret`,
+    `ts_sci`, `unspecified`, or `any`; `get_job` has the sentence behind it. `posted_within`: days,
+    for example `7` or `7,unknown`. `score_state`: `unscored`, `scoring`, `failed`, `scored`,
+    `stale`, `skipped`. `matched_search`: ids of searches that found the job, also the later ones
+    (`none` = no search). `possible_copy=true` keeps the jobs that may repeat another one.
+
     A full row is about 1.2 KB. For more than 20 rows, give `fields`: a comma-separated
     list of the row keys to keep, for example
     `id,company,title,best_score,status,link,apply_ats,needs_account,open_state,discovered_at`.
@@ -129,7 +150,11 @@ async def list_jobs(
                       min_score=min_score, max_score=max_score, search_id=search_id,
                       source=source, saved=saved, remote=remote, location=location,
                       title_search=title_search, open_state=open_state, apply_ats=apply_ats,
-                      needs_account=needs_account, sort_by=sort_by, fields=fields,
+                      needs_account=needs_account, min_salary=min_salary, max_salary=max_salary,
+                      include_unknown_salary=include_unknown_salary, salary_state=salary_state,
+                      employment_type=employment_type, clearance=clearance, posted_within=posted_within,
+                      score_state=score_state, matched_search=matched_search,
+                      possible_copy=possible_copy, sort_by=sort_by, fields=fields,
                       limit=limit, offset=offset)
 
 
