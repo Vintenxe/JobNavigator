@@ -137,7 +137,7 @@ const cooldownText = (c) => `${c.label || c.source} is skipped until ${whenShort
 
 // one-line summary of what this search does; `boards` names the Apify boards
 const summaryOf = (s, boards = []) => {
-  const last = s.last_run_at ? ` · last run ${ago(s.last_run_at)}` : ''
+  const last = s.last_run_at ? ` · last run ${ago(s.last_run_at)}${s.last_run_stopped ? ', stopped' : ''}` : ''
   const m = s.search_mode
   if (m === 'linkedin_extension') return 'Passive capture on linkedin.com/jobs/collections/* · title filters apply on import'
   if (m === 'extension') return 'Manual “Save to Job Feed” button on any website'
@@ -1121,6 +1121,7 @@ export default function Searches() {
           const isOpen = editing === s.id
           const testBlocked = !!testingId && testingId !== s.id
           const mutedWarn = mutedWarnOf(s)
+          const lastWarn = (warn || mutedWarn) && `${warn || mutedWarn}${s.last_run_stopped ? ' · last run stopped' : ''}`
           const cfgErr = configError(s)
           const waitingRun = running[s.id] === 'waiting'
           const cooling = s.cooldowns || []
@@ -1128,7 +1129,7 @@ export default function Searches() {
           const summary = stopping[s.id] ? 'stopping. The request being answered now has to finish first.'
             : waitingRun ? 'queued. Another scrape is running; this one starts when it finishes.'
             : spin ? 'running now. Results appear in the Job Feed as they are found.'
-            : testingGroup ? 'testing now. Several terms can take a few minutes; the result opens here. Nothing is saved.' : (cfgErr || warn || mutedWarn || summaryOf(s, apifyBoards) + directRate(s))
+            : testingGroup ? 'testing now. Several terms can take a few minutes; the result opens here. Nothing is saved.' : (cfgErr || lastWarn || summaryOf(s, apifyBoards) + directRate(s))
           const summaryFg = spin || testingGroup ? 'var(--accent)' : (cfgErr || warn) ? 'var(--warn)' : 'var(--muted)'
           return (
             /* Same card hover as Résumés/Cover Letters, suppressed while open; a warned

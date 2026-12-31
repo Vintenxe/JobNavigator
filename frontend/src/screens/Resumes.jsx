@@ -6,6 +6,7 @@ import { useToasts, ToastStack } from '../Toast'
 import { useFlashToast, useSettled, useWarm, NBSP, DASH } from '../hooks'
 import { EMPTY } from './ResumeSections'
 import ImportBackup from './ResumeImport'
+import { downloadErrorReason, saveBlob } from '../download'
 import { ArchiveBand, Band, Button, Card, Chip, Heading, HeaderRow, Helper, Input, Label, Link, ModalPanel, Mono, NavLink, PageTitle, Pill, SearchInput, ShowMore, Spinner } from '../ui'
 
 const timeAgo = (s) => {
@@ -308,15 +309,16 @@ export default function V2Resumes() {
           pushToast({ kind: 'success', msg: one ? `Imported ${one.name}.` : `Imported ${made.length} résumés.`, ...(one ? { action: 'Open ↗', onAction: () => openResume(one.id) } : null) })
         }} />
       )}
-      {addOpen && <AddModal onClose={() => setAddOpen(false)} onBackup={() => { setAddOpen(false); setImportOpen(true) }} onCreated={(id) => { setAddOpen(false); openResume(id) }} />}
+      {addOpen && <AddModal onClose={() => setAddOpen(false)} onBackup={() => { setAddOpen(false); setImportOpen(true) }} onCreated={(id) => { setAddOpen(false); openResume(id) }}
+        hasAny={bases.length + totalCopies + archived.length > 0} onSaved={(msg) => pushToast({ kind: 'success', msg })} />}
       <ToastStack toasts={toasts} onClose={dismissToast} />
     </div>
   )
 }
 
-function AddModal({ onClose, onCreated, onBackup }) {
+function AddModal({ onClose, onCreated, onBackup, hasAny, onSaved }) {
   const [name, setName] = useState('')
-  // One shared flag ('' | 'create' | 'import') — the busy label follows whichever
+  // One shared flag ('' | 'create' | 'import' | 'backup') — the busy label follows whichever
   // action is actually running.
   const [busy, setBusy] = useState('')
   const [err, setErr] = useState('')
@@ -346,6 +348,24 @@ function AddModal({ onClose, onCreated, onBackup }) {
     } catch (e) { setErr(e.response?.data?.detail || 'Import failed with no response from the server (request timed out or backend unreachable).'); setBusy('') }
   }
 
+  // Every résumé in one file. Earlier versions can make it larger than an import takes, which the
+  // server refuses with a 400: then the résumés alone, and the message says so.
+  const backUpAll = async () => {
+    if (busy) return
+    setBusy('backup'); setErr('')
+    const get = (versions) => api.get('/resumes/export', { responseType: 'blob', params: { versions } })
+    try {
+      let whole = true
+      const r = await get(true).catch((e) => { if (e?.response?.status !== 400) throw e; whole = false; return get(false) })
+      saveBlob(r, 'jobnavigator-resumes.json')
+      onSaved(whole ? 'Backup downloaded' : 'Backup downloaded without the earlier versions: with them it is too large')
+    } catch (e) {
+      console.error(e)
+      const reason = await downloadErrorReason(e)
+      setErr('Could not download the backup. ' + (reason || 'Try again.'))
+    } finally { setBusy('') }
+  }
+
   const canCreate = !!name.trim() && !busy
 
   return (
@@ -357,7 +377,7 @@ function AddModal({ onClose, onCreated, onBackup }) {
         <Input autoFocus value={name} onChange={setName} placeholder="Résumé name (e.g. Backend — Platform v4)"
           ariaLabel="Résumé name" onKeyDown={(e) => e.key === 'Enter' && createScratch()}
           style={{ marginBottom: 14 }} />
-        <Helper style={{ marginBottom: 14 }}>Have a JSON backup? <Link className="v2-tight" onClick={busy ? undefined : onBackup}>Import a backup…</Link></Helper>
+        <Helper style={{ marginBottom: 14 }}>Have a JSON backup? <Link className="v2-tight" onClick={busy ? undefined : onBackup}>Import a backup…</Link>{hasAny && <> · <Link className="v2-tight" title="Every résumé and its earlier versions in one JSON file" onClick={busy ? undefined : backUpAll}>{busy === 'backup' ? 'Backing up…' : 'Back up all résumés'}</Link></>}</Helper>
         {err && <div style={{ fontSize: 12, color: 'var(--bad)', marginBottom: 10 }}>{err}</div>}
         {/* Round 9 #12d · a classic dialog footer, which is also the shape every
             other modal in the app already uses (`ChoiceModal`): one right-aligned

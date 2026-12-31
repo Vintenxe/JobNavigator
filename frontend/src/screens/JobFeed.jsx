@@ -1524,7 +1524,9 @@ export default function V2JobFeed() {
                     {/* ui: keep — the collapsing detail title: serif 26/17, -.025em, line-clamped — outside the 18/19 heading scale */}
                     <h2 title={d.title} style={{ margin: 0, fontFamily: 'var(--serif)', fontSize: headOpen ? 26 : 17, fontWeight: 400, letterSpacing: '-.025em', lineHeight: headOpen ? '30px' : '20px', display: '-webkit-box', WebkitLineClamp: headOpen ? 2 : 1, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{d.title}</h2>
                     {headOpen ? (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, lineHeight: '20px', color: 'var(--text-2)', flexWrap: 'wrap', rowGap: 3 }}>
+                      /* Each fact carries the bar in front of it, so a wrapped line never ends in one. The bar that
+                         starts a line hangs 14px out on the left, where the clip hides it (4px stay for focus rings). */
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, lineHeight: '20px', color: 'var(--text-2)', flexWrap: 'wrap', rowGap: 3, marginLeft: -14, clipPath: 'inset(-9px -999px -9px 10px)' }}>
                         {[<span key="sal" title={dPay.title} style={{ maxWidth: 230, fontFamily: dPay.unknown ? undefined : 'var(--numeral-face)', fontSize: 12.5, color: dPay.unknown ? 'var(--muted)' : 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{dPay.text}</span>,
                           d.location && <span key="loc" style={{ maxWidth: 270, color: 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{d.location}</span>,
                           visaText && <span key="visa" title={visaTitle} style={{ color: visaCol }}>{visaText}</span>,
@@ -1540,7 +1542,9 @@ export default function V2JobFeed() {
                           // a copy links back to its original (backend posting_links.py: link | city | repost)
                           // a possible repeat has its own line below (JobFacts), which claims less
                           d.copy_of && !d.possible_copy_of && <span key="copy" style={{ whiteSpace: 'nowrap' }}><Link onClick={() => setSearchParams((p) => { p.set('job', d.copy_of.id); return p })} title="Open the original posting" style={{ fontSize: 'inherit', lineHeight: 'inherit' }}>{d.copy_kind === 'city' ? `Same role in ${d.copy_of.location || 'another city'}` : d.copy_kind === 'repost' ? 'Reposted: see the earlier posting' : 'Copy of a posting in your feed'} ↗</Link></span>,
-                        ].filter(Boolean).flatMap((el, i) => i ? [<span key={`sep${i}`} style={{ color: 'var(--line)' }}>|</span>, el] : [el])}
+                        ].filter(Boolean).map((el) => <span key={el.key} style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                          <span aria-hidden="true" style={{ flex: '0 0 4px', minWidth: 0, display: 'flex', justifyContent: 'center', color: 'var(--line)' }}>|</span>{el}
+                        </span>)}
                       </div>
                     ) : <Helper style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{[d.company, dPay.text, d.location, visaText, srcLabel(d.source, apifyBoards), timeAgo(d.discovered_at)].filter(Boolean).join(' · ')}</Helper>}
                   </div>

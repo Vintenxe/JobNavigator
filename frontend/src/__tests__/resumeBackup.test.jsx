@@ -6,6 +6,8 @@ const get = vi.fn(), post = vi.fn(), patch = vi.fn()
 vi.mock('../api', () => ({ default: { get: (...a) => get(...a), post: (...a) => post(...a), patch: (...a) => patch(...a) } }))
 import ImportBackup from '../screens/ResumeImport'
 import VersionsModal from '../screens/ResumeVersions'
+import Resumes from '../screens/Resumes'
+import { MemoryRouter } from 'react-router-dom'
 
 beforeEach(() => { get.mockReset(); post.mockReset(); patch.mockReset() })
 const file = (text, name = 'b.json') => Object.assign(new File([text], name), { text: () => Promise.resolve(text) })
@@ -42,6 +44,52 @@ describe('ImportBackup', () => {
     post.mockRejectedValue({ response: { data: { detail: 'This is not a JobNavigator résumé backup' } } })
     choose(file('{}'))
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('This is not a JobNavigator résumé backup.'))
+  })
+})
+
+describe('Back up all résumés', () => {
+  const file = { data: new Blob(['{}']), headers: { 'content-disposition': 'attachment; filename="jobnavigator-resumes-2027-01-02.json"' } }
+  const refusal = (detail) => ({ response: { status: 400, data: new Blob([JSON.stringify({ detail })]) } })
+  const open = async (bases, ...exports) => {
+    get.mockImplementation(async (url) => {
+      if (url !== '/resumes/export') return { data: url === '/resumes/shelf' ? { bases, total_copies: 0, archived: [] } : [] }
+      const next = exports.shift(); if (next.response) throw next; return next
+    })
+    render(<MemoryRouter><Resumes /></MemoryRouter>)
+    await screen.findByText(bases.length ? 'Base' : /No base résumés yet/)
+    fireEvent.click(screen.getByText('+ New résumé'))
+  }
+  const asked = () => get.mock.calls.filter((c) => c[0] === '/resumes/export').map((c) => c[1].params)
+  const BASE = [{ id: 'r1', name: 'Base', copy_count: 0, copies: [] }]
+  let names
+  beforeEach(() => {
+    names = []
+    URL.createObjectURL = () => 'blob:x'; URL.revokeObjectURL = () => {}
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function () { names.push(this.download) })
+  })
+  it('downloads every résumé with its versions', async () => {
+    await open(BASE, file)
+    fireEvent.click(screen.getByText('Back up all résumés'))
+    await screen.findByText('Backup downloaded')
+    expect(asked()).toEqual([{ versions: true }])
+    expect(names).toEqual(['jobnavigator-resumes-2027-01-02.json'])
+  })
+  it('leaves the versions out, and says so, when they make it too large', async () => {
+    await open(BASE, refusal('This backup would be over 10 MB'), file)
+    fireEvent.click(screen.getByText('Back up all résumés'))
+    await screen.findByText(/^Backup downloaded without the earlier versions/)
+    expect(asked()).toEqual([{ versions: true }, { versions: false }])
+  })
+  it('shows why the server made none', async () => {
+    await open(BASE, refusal('A backup holds 100 résumés at most'), refusal('A backup holds 100 résumés at most'))
+    fireEvent.click(screen.getByText('Back up all résumés'))
+    await screen.findByText('Could not download the backup. A backup holds 100 résumés at most')
+    expect(names).toEqual([])
+  })
+  it('is not offered with nothing to back up', async () => {
+    await open([])
+    expect(screen.getByText('Import a backup…')).toBeTruthy()
+    expect(screen.queryByText('Back up all résumés')).toBeNull()
   })
 })
 
