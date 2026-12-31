@@ -96,13 +96,13 @@ def _evidence(sentence: str, word: str = "") -> str:
 _CLEARANCE_WORD = re.compile(
     r"\b(?:clearances?|clearable|secret|public\s{1,3}trust|ts\s?[/-]\s?sci)\b", re.I)
 
-# Words that look like a clearance and are not one. Taken out of the sentence before it is read
-# (scoring_context reads it too).
-NOT_CLEARANCE = re.compile(
+# Words that look like a clearance and are not one (without_lookalikes takes them out).
+_LOOKALIKE = re.compile(
     r"\btrade[\s-]secrets?\b|\bvictoria['’]?s\s+secret\b|\bsecret\s+(?:sauce|recipe|ingredient|weapon|menu|santa"
     r"|shoppers?|service|manager|management|key|store|code|life|garden|society|formula|to(?!\s+(?:ts|top)))\b"
     r"|\b(?:top[\s-]secret)\s+(?:recipes?|sauce|formula|ingredients?|menu)\b"
-    r"|\b(?:client|api|shared|kubernetes|k8s|open|dirty|best[\s-]kept|little|big)\s+secret\b"
+    r"|\b(?:client|api|shared|kubernetes|k8s|open|dirty|best[\s-]kept|little|big)\s+secret\b(?!\s+clearance)"
+    r"|\bstate\s+and\s+federal\s+clearances?\b"      # a teacher's; "background check and federal clearance" is not
     # clearance as in a shop, a warehouse, a hospital, an airport, a licence
     r"|\bclearance\s+(?:sales?|items?|racks?|events?|cent(?:er|re)|merchandise|sections?|prices?|pricing|aisles?"
     r"|stores?|goods|stock|inventory|products?|bins?|outlets?|markdowns?|rates?|heights?|procedures?\s+for\s+customs)\b"
@@ -112,9 +112,40 @@ NOT_CLEARANCE = re.compile(
     r"|510\(k\)|regulatory|marketing|market|renal|airway|mucus|surgical|vertical|overhead|height|head|ground"
     r"|vehicle|permit|site|land|tree|snow|debris|building|flight|take-?off|landing|air\s+traffic|payment"
     r"|check|trade|credit|financial|settlement|line|safety|work|utility|environmental|sale|stock|inventory"
-    r"|minimum|adequate|sufficient|proper)\s+(?:and\s+\w{1,15}\s+)?clearances?\b"
+    r"|minimum|adequate|sufficient|proper)\s+"
+    # "customs and import clearance", but not "a background check and security clearance"
+    r"(?:and\s+(?!(?:security|government|gov|federal|dod|doe|dhs|secret|ts|sci|trust|military|personnel|national"
+    r"|active|current|interim|[lq])\b)\w{1,15}\s+)?clearances?\b"
     r"|\bclearances?\s+(?:and|&)\s+settlement\b",
     re.I)
+# The same words when they do mean one: "an active DoD Secret to start" (not "rotate the active secret
+# to a new vault"), "security and background clearance", "Department of State clearance", "Minimum
+# clearance required: Secret".
+_HOLDER = r"(?:active|current|interim|dod)\s+(?:(?:u\.?s\.?|dod|government|collateral)\s+){0,2}"
+_HOLDS_SECRET = re.compile(rf"\b{_HOLDER}$", re.I)
+_ELSEWHERE = re.compile(r"\s+(?:an?|the|our|your|its|their|another|each|every|new)\b", re.I)
+_LEVEL_FOLLOWS = re.compile(
+    r"(?:\s+(?:levels?|is|required|requirements?|needed|to\s+start)){0,3}\s*[:(\-–]?\s*(?:an?\s+)?"
+    rf"(?:{_HOLDER})?(?:top[\s-]secret|secret|ts|public\s+trust)\b", re.I)
+
+
+def without_lookalikes(sentence: str) -> str:
+    """The sentence without the words that only look like a clearance: a trade secret, customs
+    clearance, the secret to success. scoring_context reads it too."""
+    def drop(m):
+        word, before = m.group().lower(), sentence[max(0, m.start() - 60):m.start()]
+        if word.endswith("to"):
+            keep = _HOLDS_SECRET.search(before) and not _ELSEWHERE.match(sentence, m.end())
+        elif word.endswith(("clearance", "clearances")):
+            keep = (_LEVEL_FOLLOWS.match(sentence, m.end())
+                    or word.startswith("state") and re.search(r"\b(?:department|dept\.?)\s+of\s+$", before, re.I)
+                    or word.startswith(("background", "fingerprint", "drug"))
+                    and re.search(r"\bsecurity\s+(?:and|or|&)\s+$", before, re.I))
+        else:
+            keep = False
+        return m.group() if keep else " ; "
+    return _LOOKALIKE.sub(drop, sentence)
+
 
 _TS_SCI = re.compile(
     r"\bts\s?[/-]\s?sci\b|\btop[\s-]secret\b[^a-z]{0,6}(?:clearance\s+)?(?:(?:with|and|w)\W{1,3})?(?:(?:an?|active|current)\s+)?"
@@ -130,15 +161,18 @@ _PUBLIC_TRUST_CONTEXT = re.compile(
     r"|investigation|background|suitability|designation|status|security|certification|screening|tier)"
     r"|\b(?:tier\s*\d|moderate|high)[\s-]risk\b|\bsuitability\b|\bbackground\s+investigation\b"
     r"|\b(?:obtain|adjudicat\w{0,5}|undergo)\b", re.I)
-# What makes a bare "secret" a clearance: another security word in the same sentence.
+# What makes a bare "secret" a clearance: another security word in the same sentence, or "an active
+# Secret" with its capital (an active secret in lower case may be a password).
 _SECRET_CONTEXT = re.compile(
     r"\bclearances?\b|\bclearable\b|\bpolygraph\b|\badjudicat|\bsci\b|\bdod\b|\bdoe\b|\bsecurity\s+eligibility\b"
-    r"|\bperson(?:nel)?\s+security\b|\btop[\s-]secret\b[^a-z]{0,6}\bsci\b", re.I)
+    r"|\bperson(?:nel)?\s+security\b|\btop[\s-]secret\b[^a-z]{0,6}\bsci\b"
+    rf"|\b{_HOLDER}(?-i:Secret|SECRET)(?=\s*(?:$|[.,;:/()]|(?:or|to|is|required|needed|preferred|level)\b))", re.I)
 _GENERIC = re.compile(
     r"\b(?:security|government|gov['’]?t|federal|dod|doe|dhs|nato|military|personnel|national\s+security|u\.?s\.?"
     r"|active|current|interim|[lq]\W?)\s+clearances?\b|\bclearable\b|\bclearance\s+level\b"
     r"|^\W*(?:required\s+)?clearances?(?:\s+(?:required|requirements?|needed))?\s*[:\-–]"
-    r"|\bclearances?\s+(?:from|through|with|by)\s+(?:the\s+)?(?:dod|doe|dhs|government|department)\b", re.I)
+    r"|\bclearances?\s+(?:from|through|with|by)\s+(?:the\s+)?(?:dod|doe|dhs|government|department)\b"
+    r"|\bdep(?:artmen)?t\.?\s+of\s+(?:state|defense|energy|homeland\s+security)\s+clearances?\b", re.I)
 _HEADING = re.compile(r"\W*(?:(?:required|minimum|active|government|security|u\.?s\.?)\s+)*clearances?"
                       r"(?:\s+(?:levels?|requirements?|required|needed|status|type))*\s*[:?]?", re.I)
 _NONE = re.compile(
@@ -181,7 +215,7 @@ def _mentions(s: str) -> list:
 def _sentence_level(s: str) -> Optional[tuple]:
     """(weight, level) of one sentence: 3 = it asks for the clearance, 2 = it says none is
     needed, 1 = a mention, 0 = only a preference. None when it names no clearance."""
-    s = NOT_CLEARANCE.sub(" ; ", s)
+    s = without_lookalikes(s)
     named = _mentions(s)
     none = bool(_NONE.search(s))
     if not named:
