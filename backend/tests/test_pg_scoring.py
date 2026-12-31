@@ -122,3 +122,31 @@ def test_the_sweep_query_runs_and_waits_only_for_rejected_replies(owner):
     got = {i for (i,) in db.query(m.Job.id).filter(cs.unscored_filter(), cs._retry_due())}
     db.close()
     assert got == {never, outage, long_ago} and rejected not in got
+
+
+def test_the_pass_takes_what_any_scoring_search_found(owner):
+    """The sweep's predicate, its order and the finders, on the real JSON and boolean columns."""
+    now = datetime.now(timezone.utc)
+    db = m.SessionLocal()
+    resume = m.Resume(name="B", is_base=True, template="inter", json_data={"summary": "Routed packets."})
+    off = m.Search(name="off", auto_scoring_depth="off")
+    full = m.Search(name="full", auto_scoring_depth="full")
+    db.add_all([resume, off, full])
+    db.flush()
+    full.selected_resume_ids = [str(resume.id), "persona"]
+    db.commit()
+    off_id, full_id = off.id, full.id
+    jobs = {n: _job(external_id=n, status="new", search_id=sid, discovered_at=now - timedelta(hours=h), **kw) for n, sid, h, kw in (
+        ("own", full_id, 1, {}), ("seen", off_id, 0, {}), ("legacy", None, 2, {}), ("dropped", off_id, 3, {}), ("only-off", off_id, 4, {}),
+        ("failed", full_id, 0, {"score_error": "down", "score_error_at": now}), ("scored", full_id, 0, {"cv_scores": {"x": 1}}))}
+    for name, kept in (("seen", True), ("legacy", None), ("dropped", False)):
+        db.add(m.JobSighting(job_id=jobs[name], search_id=full_id, origin_key=name, kept=kept))
+    db.commit()
+    assert cs.pass_due(0) is True
+    q = db.query(m.Job).filter(cs.unscored_filter(), cs._retry_due(), cs._due(db, "new"))
+    rows = q.order_by(m.Job.score_error_at.isnot(None), m.Job.discovered_at.desc().nullslast(), m.Job.id).all()
+    assert [r.external_id for r in rows] == ["seen", "own", "legacy", "failed"]
+    found = cs.finders_of(db, db.query(m.Job).all())
+    assert [s.name for s in found[jobs["seen"]]] == ["full", "off"] and [s.name for s in found[jobs["dropped"]]] == ["off"]
+    assert list(cs._texts_for_job(db, None, found[jobs["seen"]])) == ["B"]
+    db.close()

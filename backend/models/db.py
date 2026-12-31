@@ -219,6 +219,8 @@ class Search(AccountScoped, Base):
     min_fit_score = Column(Integer, default=0)  # Jobright displayScore threshold (0=disabled)
     require_salary = Column(Boolean, default=False)  # Filter out jobs without salary info
     auto_scoring_depth = Column(String, default="off")  # off | light | full
+    # As Company.selected_resume_ids, for the jobs this search found; NULL or empty = the default résumé.
+    selected_resume_ids = Column(JSON, nullable=True)
     run_interval_minutes = Column(Integer, default=0)
     # When true, treat every active Company's name + aliases as additional
     # company_exclude entries so a keyword/URL search doesn't overlap a company scrape.
@@ -501,6 +503,9 @@ class JobSighting(AccountScoped, Base):
     first_seen_at = Column(DateTime(timezone=True), default=utcnow)
     last_seen_at = Column(DateTime(timezone=True), default=utcnow)
     times_seen = Column(Integer, default=1, nullable=False)
+    # False: the search's own filters dropped the posting the last time it returned it, so it is
+    # not a reason to score the job. NULL: not known (a row from before this column).
+    kept = Column(Boolean, nullable=True)
 
     # As JobLocation: the ORM deletes these itself, the FK cascade is the backstop.
     job = relationship("Job", backref=backref("sightings", cascade="all, delete-orphan"))
@@ -732,6 +737,7 @@ class LlmCallLog(AccountScoped, Base):
         Index("ix_llm_call_log_created_at", "created_at"),
         Index("ix_llm_call_log_purpose", "purpose"),
         Index("ix_llm_call_log_job_id", "job_id"),
+        Index("ix_llm_call_log_run_id", "run_id"),
         Index("ix_llm_call_log_acct_created", "account_id", "created_at"),   # QA F9 / T6-01
     )
 
@@ -741,6 +747,8 @@ class LlmCallLog(AccountScoped, Base):
     purpose = Column(String, nullable=False)  # score_light, score_full, tailor, email, pdf
     provider = Column(String, nullable=False, default="")  # claude_api, claude_code, codex_cli, antigravity_cli, openai, ollama
     job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    # The job_runs row the call was made in; NULL: outside a run, or before this column.
+    run_id = Column(UUID(as_uuid=True), nullable=True)
     model = Column(String, nullable=False, default="")
     input_tokens = Column(Integer, default=0, nullable=False)
     output_tokens = Column(Integer, default=0, nullable=False)

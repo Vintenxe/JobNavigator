@@ -602,8 +602,10 @@ export default function Settings() {
           info: 'Add models that are not in the built-in list. Search uses the provider’s catalog for OpenRouter, OpenAI, Claude and OpenCode Go. For Ollama/LM Studio, type the local model name. Removed models stay removed.' },
       ]],
       ['scoring', '', 'Scoring behavior', '', [
-        SEL('Default résumé', 'Used when a company has no résumés of its own selected.', 'default_resume_id', resumeOpts, { w: '260px' }),
+        SEL('Default résumé', 'Used when neither the company nor the search has résumés selected.', 'default_resume_id', resumeOpts, { w: '260px' }),
         B('Max parallel jobs', 'Extra requests wait in a queue to limit database load.', 'scoring_max_concurrent', { mono: true, int: true, w: '135px' }),
+        B('Jobs per automatic pass', 'The most jobs one automatic pass scores. 0 is no limit.', 'scoring_max_jobs_per_pass', { mono: true, int: true, w: '135px',
+          info: 'Caps what a run can spend on scoring. The newest jobs go first, the rest wait for the next run, and Stats › Run history says how many. New and saved jobs are counted separately. Scoring by hand is not limited.' }),
         SEL('Default depth', 'Used when neither the company nor the search sets its own.', 'scoring_default_depth',
           [['light', 'Light — score only'], ['full', 'Full — score + keywords + report']], { w: '260px', dflt: 'light',
             info: 'Light: score and one line, low cost. Full: adds keyword coverage, requirement mapping and a written report. Each company and search can override this.' }),

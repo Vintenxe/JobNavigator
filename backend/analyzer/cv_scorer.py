@@ -1,5 +1,5 @@
 """LLM-based CV scorer — scores job vs all uploaded CV versions dynamically."""
-from backend.analyzer import score_validate, scoring_context
+from backend.analyzer import score_claims, score_validate, scoring_context
 from backend.analyzer.prompt_fence import fence
 import asyncio
 import json
@@ -115,26 +115,74 @@ def _get_default_resume(db) -> dict:
     return out
 
 
-def _get_resume_texts_for_company(db, company) -> dict:
-    """Return resume texts for a company from company.selected_resume_ids (which can mix Resume UUIDs with 'persona'), falling back to the default, then all base resumes."""
+def _selection_texts(db, selected) -> dict:
+    """The résumés of a company's or a search's selected_resume_ids (Resume UUIDs, 'persona' or
+    both). Empty when nothing is selected or nothing of it is left: a deleted résumé is ignored."""
     from backend.models.db import Resume
-    selected = getattr(company, "selected_resume_ids", None) or []
-    if selected:
-        out = ScoringSet()
-        resume_ids = [s for s in selected if s != _PERSONA_KEY]
-        if resume_ids:
-            for r in db.query(Resume).filter(Resume.is_base == True, Resume.id.in_(resume_ids)).order_by(Resume.id).all():
-                text = scoring_text(r.json_data or {})
-                if text:
-                    out.add(r.name, text, str(r.id))
-        if _PERSONA_KEY in selected:
-            out.update(_get_persona_text(db))
-        if out:
-            return out
-    default = _get_default_resume(db)
-    if default:
-        return default
-    return _get_resume_texts(db)
+    out = ScoringSet()
+    resume_ids = [s for s in selected or [] if s != _PERSONA_KEY]
+    if resume_ids:
+        for r in db.query(Resume).filter(Resume.is_base == True, Resume.id.in_(resume_ids)).order_by(Resume.id).all():
+            text = scoring_text(r.json_data or {})
+            if text:
+                out.add(r.name, text, str(r.id))
+    if _PERSONA_KEY in (selected or []):
+        out.update(_get_persona_text(db))
+    return out
+
+
+# How a search scores what it finds, deepest first.
+_DEPTH_RANK = {"full": 2, "light": 1}
+
+
+def _rank(search) -> int:
+    return _DEPTH_RANK.get(search.auto_scoring_depth, 0)
+
+
+def finders_of(db, jobs) -> dict:
+    """{job.id: [Search]}: the searches that found each job, deepest automatic scoring first, then
+    the one on the job itself, then by when they first saw it. A search whose own filters dropped
+    the job did not find it. Two queries for the whole list."""
+    from backend.models.db import JobSighting, Search
+    ids = {j.id: [j.search_id] if j.search_id else [] for j in jobs}
+    if not ids:
+        return {}
+    seen = (db.query(JobSighting.job_id, JobSighting.search_id)
+            .filter(JobSighting.job_id.in_(list(ids)), JobSighting.search_id.isnot(None), JobSighting.kept.isnot(False))
+            .order_by(JobSighting.first_seen_at, JobSighting.id))
+    for job_id, search_id in seen:
+        if search_id not in ids[job_id]:
+            ids[job_id].append(search_id)
+    wanted = {s for found in ids.values() for s in found}
+    rows = {s.id: s for s in db.query(Search).filter(Search.id.in_(list(wanted))).all()} if wanted else {}
+    return {job_id: sorted((rows[s] for s in found if s in rows), key=_rank, reverse=True)
+            for job_id, found in ids.items()}
+
+
+def _texts_for_job(db, company, finders, default=None, seen: dict | None = None) -> dict:
+    """The résumés a job is scored against when nobody names them: the company's selection, else
+    that of the search that found it, else `default` (worked out when None). Of several searches
+    the one that scores deepest decides; among equals the first with a selection. `seen` keeps the
+    selections already read, for a caller with many jobs."""
+    seen = {} if seen is None else seen
+    deepest = [s for s in finders if _rank(s) == _rank(finders[0])]
+    for owner in ([company] if company is not None else []) + deepest:
+        selected = tuple(getattr(owner, "selected_resume_ids", None) or ())
+        if selected and selected not in seen:
+            seen[selected] = _selection_texts(db, selected)
+        if selected and seen[selected]:
+            return seen[selected]
+    return default or _get_default_resume(db) or _get_resume_texts(db)
+
+
+def _get_resume_texts_for_company(db, company) -> dict:
+    """The company's selected résumés, else the default, else every base résumé."""
+    return _texts_for_job(db, company, [])
+
+
+def _default_texts_for(db, job) -> dict:
+    """The résumés one job is scored against when the caller names none."""
+    return _texts_for_job(db, _find_company_for_job(db, job), finders_of(db, [job]).get(job.id, []))
 
 
 def _cv_texts_for_ids(db, cv_ids: list) -> dict:
@@ -173,10 +221,7 @@ def resolve_score_resume_names(db, job=None, cv_ids: list | None = None) -> list
     """
     if cv_ids:
         return list(_cv_texts_for_ids(db, cv_ids))
-    company = _find_company_for_job(db, job) if job is not None else None
-    texts = (_get_resume_texts_for_company(db, company) if company
-             else (_get_default_resume(db) or _get_resume_texts(db)))
-    return list(texts)
+    return list(_default_texts_for(db, job) if job is not None else _texts_for_job(db, None, []))
 
 
 def stored_job_text(job) -> tuple:
@@ -420,7 +465,8 @@ async def _assess(job, cv_texts: dict, job_text: str, cfg) -> dict:
             usage = resp.get("usage", usage)
             # If call_llm fell back to the secondary pair, log what actually ran.
             provider, model = resp.get("provider") or provider, resp.get("model") or model
-            reply = _read_reply(resp, cv_texts, cfg)
+            reply = score_claims.settle(_read_reply(resp, cv_texts, cfg), getattr(job, "candidate", None), cv_texts,
+                                        blockers=cfg.depth == "full" and scoring_context.asks_blocker_evidence(cfg.schema))
             error = None
         except score_validate.ReplyInvalid as e:
             error = str(e)
@@ -611,8 +657,68 @@ def claimed_jobs() -> frozenset:
     return frozenset(_sweep_claims)
 
 
+def _due(db, status: str):
+    """SQL predicate for the jobs an automatic pass takes besides being unscored: the saved ones,
+    or those with this status whose company, or any search that found them, scores its jobs. None
+    when nothing does."""
+    from sqlalchemy import and_, func, or_, select
+    from backend.models.db import Company, JobSighting, Search
+    if status == "saved":
+        return Job.saved == True
+    names = set()
+    for c in db.query(Company).filter(Company.auto_scoring_depth.in_(["light", "full"])).all():
+        names.update(n.lower() for n in (c.name, *(c.aliases or [])))
+    searches = [sid for (sid,) in db.query(Search.id).filter(Search.auto_scoring_depth.in_(["light", "full"]))]
+    found = []
+    if names:
+        found.append(func.lower(Job.company).in_(list(names)))
+    if searches:
+        # The job names the first search only; the others are in its sightings.
+        found += [Job.search_id.in_(searches),
+                  Job.id.in_(select(JobSighting.job_id).where(JobSighting.search_id.in_(searches),
+                                                              JobSighting.kept.isnot(False)))]
+    return and_(Job.status == status, or_(*found)) if found else None
+
+
+def pass_due(new_jobs: int) -> bool:
+    """Whether a scrape is followed by a scoring pass: it brought new jobs, or some are waiting for
+    one, because the limit left them or because a search that scores found a job another one had
+    brought in."""
+    if new_jobs > 0:
+        return True
+    db = SessionLocal()
+    try:
+        due = _due(db, "new")
+        return due is not None and db.query(Job.id).filter(unscored_filter(), _retry_due(), due).first() is not None
+    finally:
+        db.close()
+
+
+def _pass_limit(db) -> int:
+    """`scoring_max_jobs_per_pass`; 0 = no limit, also when it cannot be read."""
+    try:
+        return max(0, int(str(get_setting(db, "scoring_max_jobs_per_pass", "0")).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _companies_by_name(db) -> dict:
+    """{lower-case name or alias: Company}; a name wins over another company's alias."""
+    from backend.models.db import Company
+    rows, out = db.query(Company).all(), {}
+    for c in rows:
+        out.setdefault(c.name.lower(), c)
+    for c in rows:
+        for alias in c.aliases or []:
+            out.setdefault(alias.lower(), c)
+    return out
+
+
 async def analyze_unscored_jobs(status: str = "saved"):
     """Score all unscored jobs against uploaded CVs in batches of 20; status='saved' scores saved jobs, status='new' scores new jobs from auto_scoring_depth != 'off' entities only.
+
+    With `scoring_max_jobs_per_pass` set, the passes one run makes for the same status score at
+    most that many jobs together; the rest wait for the next run, which says how many they are.
 
     Every phase owns a short session and closes it before anything is awaited
     over the network: read the batch -> (fetch missing pages) -> LLM -> write.
@@ -670,8 +776,7 @@ def _log_no_base_resumes():
 
 
 async def _analyze_unscored_jobs(status: str, attempted: set):
-    from sqlalchemy import or_, func
-    from backend.models.db import Search, Company as CompanyModel
+    from backend.job_monitor import current_run
 
     batch_size = 20
     total_scored = 0
@@ -687,36 +792,32 @@ async def _analyze_unscored_jobs(status: str, attempted: set):
         candidate = scoring_context.load_candidate(db)
 
         # For "new" jobs, only score those from entities with auto_scoring_depth != 'off'
-        auto_score_filter = None
-        if status != "saved":
-            auto_companies = db.query(CompanyModel).filter(CompanyModel.auto_scoring_depth.in_(["light", "full"])).all()
-            auto_company_names = set()
-            for c in auto_companies:
-                auto_company_names.add(c.name.lower())
-                if c.aliases:
-                    for alias in c.aliases:
-                        auto_company_names.add(alias.lower())
-            auto_search_ids = [s.id for s in db.query(Search).filter(Search.auto_scoring_depth.in_(["light", "full"])).all()]
-
-            conditions = []
-            if auto_company_names:
-                conditions.append(func.lower(Job.company).in_(list(auto_company_names)))
-            if auto_search_ids:
-                conditions.append(Job.search_id.in_(auto_search_ids))
-
-            if not conditions:
-                logger.info("No entities with auto_scoring_depth enabled, skipping new job analysis")
-                return
-
-            auto_score_filter = or_(*conditions)
+        due = _due(db, status)
+        if due is None:
+            logger.info("No entities with auto_scoring_depth enabled, skipping new job analysis")
+            return
 
         # Per-run constants -- hoisted out of the per-job loop (were re-queried per job)
         default_depth = get_setting(db, "scoring_default_depth") or "light"
         alert_threshold = int(get_setting(db, "fit_score_threshold", "60"))
+        limit = _pass_limit(db)
     finally:
         db.close()
 
-    while True:
+    # One run may make several passes (after its companies, after its searches): one limit for all.
+    run, pass_key = current_run(), (_account_key(), status)
+    scored = run.auto_scored.get(pass_key, 0) if run else 0
+
+    def unscored_due(query):
+        """The jobs this pass may still take, newest first, a job that failed before last."""
+        query = query.filter(unscored_filter(), _retry_due(), due)
+        # Our own handled jobs plus everything another sweep holds right now.
+        skip = attempted | _sweep_claims
+        if skip:
+            query = query.filter(Job.id.notin_(list(skip)))
+        return query.order_by(Job.score_error_at.isnot(None), Job.discovered_at.desc().nullslast(), Job.id)
+
+    while not limit or scored < limit:
         # -- Phase 1 (short session, no network): pick a batch, resolve the CV
         # set, the depth and whatever text is already on the row. Jobs with no
         # text and no URL get their _skipped sentinel here. ------------------
@@ -724,19 +825,8 @@ async def _analyze_unscored_jobs(status: str, attempted: set):
         needs_fetch = []  # (job_ref, cv_texts, depth, url)
         db = SessionLocal()
         try:
-            q = db.query(Job).filter(unscored_filter(), _retry_due())
-            if status == "saved":
-                q = q.filter(Job.saved == True)
-            else:
-                q = q.filter(Job.status == status)
-                if auto_score_filter is not None:
-                    q = q.filter(auto_score_filter)
-            # Our own handled jobs plus everything another sweep holds right now.
-            skip = attempted | _sweep_claims
-            if skip:
-                q = q.filter(Job.id.notin_(list(skip)))
-
-            unscored = q.limit(batch_size).all()
+            unscored = unscored_due(db.query(Job)).limit(
+                min(batch_size, limit - scored) if limit else batch_size).all()
             if not unscored:
                 break
             # Claim the batch before anything is awaited (R4-01).
@@ -746,20 +836,18 @@ async def _analyze_unscored_jobs(status: str, attempted: set):
 
             logger.info(f"Analyzing batch of {len(unscored)} unscored jobs (total so far: {total_scored})")
 
+            companies, finders, selections = _companies_by_name(db), finders_of(db, unscored), {}
             for job in unscored:
-                company = _find_company_for_job(db, job)
-                cv_texts = _get_resume_texts_for_company(db, company) if company else default_cv_texts
+                company = companies.get((job.company or "").strip().lower())
+                found_by = finders[job.id]
+                cv_texts = _texts_for_job(db, company, found_by, default_cv_texts, selections)
 
                 if status == "saved":
                     depth = "full"  # Saved jobs always get full report
                 elif company and company.auto_scoring_depth in ("light", "full"):
                     depth = company.auto_scoring_depth
-                elif job.search_id:
-                    search = db.query(Search).filter(Search.id == job.search_id).first()
-                    if search and search.auto_scoring_depth in ("light", "full"):
-                        depth = search.auto_scoring_depth
-                    else:
-                        depth = default_depth
+                elif found_by and _rank(found_by[0]):
+                    depth = found_by[0].auto_scoring_depth
                 else:
                     depth = default_depth
 
@@ -801,6 +889,11 @@ async def _analyze_unscored_jobs(status: str, attempted: set):
                     db.commit()
                 finally:
                     db.close()
+
+        # A job without a text costs nothing, so it does not count against the limit.
+        scored += len(to_score)
+        if run:
+            run.auto_scored[pass_key] = scored
 
         # -- Phase 2 (parallel): LLM calls, no session anywhere. Concurrency is
         # capped by the scoring gate. ----------------------------------------
@@ -865,12 +958,18 @@ async def _analyze_unscored_jobs(status: str, attempted: set):
             except Exception as e:
                 logger.error(f"Failed to send Telegram alert: {e}")
 
-    logger.info(f"Analysis pipeline complete: {total_scored} jobs processed")
-
     db = SessionLocal()
     try:
+        done = f"{total_scored} jobs processed"
+        if limit:
+            waiting = {job_id for (job_id,) in unscored_due(db.query(Job.id))}
+            if waiting:
+                done += f", {len(waiting)} wait for the next pass (at most {limit} a pass)"
+            if run:
+                run.scoring_waiting[pass_key] = waiting
+        logger.info(f"Analysis pipeline complete: {done}")
         from backend.activity import log_activity
-        log_activity("cv_score", f"Resume scoring complete: {total_scored} jobs processed", db=db)
+        log_activity("cv_score", f"Resume scoring complete: {done}", db=db)
         db.commit()
     finally:
         db.close()
@@ -899,8 +998,7 @@ async def score_single_job(job_id: str, cv_ids: list = None, depth: str = "full"
         if cv_ids:
             cv_texts = _cv_texts_for_ids(db, cv_ids)
         else:
-            company = _find_company_for_job(db, job)
-            cv_texts = _get_resume_texts_for_company(db, company) if company else (_get_default_resume(db) or _get_resume_texts(db))
+            cv_texts = _default_texts_for(db, job)
         if not cv_texts:
             logger.warning(
                 "score_single_job: empty cv_texts (job=%s, cv_ids=%r) — nothing to score against",

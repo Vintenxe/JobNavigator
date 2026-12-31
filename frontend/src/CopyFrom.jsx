@@ -15,7 +15,7 @@ const KINDS = {
   },
   searches: {
     noun: 'search', title: 'Copy a search from…',
-    hint: 'Copies the search settings. It runs at the next scheduled pass, except an Apify or USAJOBS search: that one is copied paused, because Apify bills the account for each run and USAJOBS asks with this account’s own key.',
+    hint: 'Copies the search settings, without the résumés to score against. It runs at the next scheduled pass, except an Apify or USAJOBS search: that one is copied paused, because Apify bills the account for each run and USAJOBS asks with this account’s own key.',
     sub: (i) => [(i.term_count > 1 && i.search_term ? `${i.search_term} +${i.term_count - 1} more` : i.search_term) || i.direct_url, i.location].filter(Boolean).join(' · '),
   },
 }

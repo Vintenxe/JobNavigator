@@ -23,6 +23,11 @@ describe('requirement table', () => {
     expect(screen.getAllByText('Required')).toHaveLength(2)
     expect(screen.getByText(/It does not say that you lack it/)).toBeTruthy()
   })
+  it('a corrected row says why', () => {
+    const note = 'Changed from met: your profile lists Security+ as in progress.'
+    render(<Requirements rows={[{ requirement: 'Security+', status: 'not_met', matched: false, evidence: 'Studying', status_note: note }]} open onToggle={() => {}} view="all" onView={() => {}} />)
+    expect(screen.getByText(note)).toBeTruthy(); expect(screen.getByText('Not met', { selector: 'span' })).toBeTruthy()
+  })
   it('a stored view without rows falls back to all', () => {
     render(<Requirements rows={[rows[0]]} open onToggle={() => {}} view="unverified" onView={() => {}} />)
     expect(screen.getByText('Linux')).toBeTruthy()
@@ -33,9 +38,15 @@ describe('findings', () => {
   it('keeps blockers, open points and preferences apart, with the evidence', () => {
     render(<Findings report={{ hard_blockers: ['Must relocate', { text: 'Part-time only', evidence: '20 hours', kind: 'employment_type' }], to_verify: ['Old clearance'], preference_notes: ['Remote, as you want'] }} />)
     const hard = within(screen.getByRole('group', { name: 'Hard blockers' }))
-    expect(hard.getByText('Evidence: 20 hours')).toBeTruthy(); expect(hard.getByText(/gives no evidence/)).toBeTruthy(); expect(hard.queryByText('Old clearance')).toBeNull()
+    expect(hard.getByText('Evidence: 20 hours')).toBeTruthy(); expect(hard.getAllByText('No evidence given: check this')).toHaveLength(1); expect(hard.queryByText('Old clearance')).toBeNull()
     expect(within(screen.getByRole('group', { name: 'To verify' })).getByText('Old clearance')).toBeTruthy()
     expect(within(screen.getByRole('group', { name: 'Preferences' })).getByText('Remote, as you want')).toBeTruthy()
+  })
+  it('a blocker marked as lacking evidence stays, and is not drawn as a confirmed one', () => {
+    render(<Findings report={{ hard_blockers: [{ text: 'No active clearance', evidence: null, evidence_missing: true }] }} />)
+    expect(screen.getByText('No active clearance', { exact: false })).toBeTruthy()
+    expect(screen.getByText('No evidence given: check this').style.color).toBe('var(--warn)')
+    expect(screen.getByText('?').style.color).toBe('var(--warn)'); expect(screen.queryByText('!')).toBeNull()
   })
   it('draws nothing for a report without them', () => {
     expect(render(<Findings report={{ hard_blockers: [] }} />).container.textContent).toBe('')

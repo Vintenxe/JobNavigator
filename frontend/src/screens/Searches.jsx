@@ -14,6 +14,7 @@ import { MODE_OPTIONS, defaultSources, isExtensionMode, isTestable, modeBadge, n
 import { USAJOBS_NOTE, UsajobsChoices, usajobsBits, usajobsCells, usajobsDraft, usajobsError, usajobsPayload } from './usajobs'
 import { EXAMPLES, JOB_TYPES, addTyped, formatTerms, jobTypeLabel, normalizeTerms } from '../searchTerms'
 import { whenShort } from '../time'
+import { ResumeChips, selectedNames, toggled } from './ResumePicker'
 import TermsEditor from './TermsEditor'
 import { QueryNotes, QueryTable, TotalsLine, hasTrouble, localTimes, notAsked, refusalText } from './QueryBreakdown'
 import '../theme.css'
@@ -225,7 +226,7 @@ const draftOf = (s) => ({
   company_filter: (s.company_filter || []).join(', '),
   company_exclude: (s.company_exclude || []).join(', '),
   exclude_active_companies: !!s.exclude_active_companies,
-  auto_scoring_depth: s.auto_scoring_depth || 'off',
+  auto_scoring_depth: s.auto_scoring_depth || 'off', selected_resume_ids: [...(s.selected_resume_ids || [])],
   run_interval_minutes: s.run_interval_minutes ?? 0,
 })
 // New search opens on Light, matching the Add-company modal — keeps the one
@@ -284,7 +285,7 @@ const toPayload = (d) => {
     title_exclude_keywords: list(d.title_exclude_keywords),
     company_filter: list(d.company_filter), company_exclude: list(d.company_exclude),
     exclude_active_companies: !!d.exclude_active_companies,
-    auto_scoring_depth: d.auto_scoring_depth,
+    auto_scoring_depth: d.auto_scoring_depth, selected_resume_ids: d.selected_resume_ids,
     run_interval_minutes: clamp(d.run_interval_minutes, 'run_interval_minutes') ?? 0,
     category: d.category.trim() || null, priority: clamp(d.priority, 'priority'),
   }
@@ -385,11 +386,12 @@ const DepthPills = ({ value, onPick }) => (
 )
 
 // ── the shared config form (new + edit) ──────────────────────────────────────
-function ConfigForm({ d, set }) {
+function ConfigForm({ d, set, resumes, personaPopulated }) {
   const m = d.search_mode
   const ext = isExt(m)
   const countries = useCountries()
   const apifyBoards = useApifyBoards()
+  const picks = selectedNames(resumes, d.selected_resume_ids)
   // The board list can land after the user picks the Apify mode: a board-less Apify draft gets the default then.
   // Keyed on the list only, so a board the user unticks later stays unticked.
   useEffect(() => {
@@ -641,6 +643,14 @@ function ConfigForm({ d, set }) {
               onChange={(v) => set({ require_salary: v })} />}
           </div>
         </div>
+        {(resumes.length > 0 || personaPopulated) && (
+          <div role="group" aria-label="Score new jobs against" style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <Label>Score new jobs against</Label>
+            <ResumeChips resumes={resumes} personaPopulated={personaPopulated} selected={d.selected_resume_ids}
+              toggle={(id) => set({ selected_resume_ids: toggled(d.selected_resume_ids, id) })} />
+            <Helper size="xs">{picks.length ? `Jobs of this search are scored against ${picks.join(', ')}.` : 'Nothing selected, so new jobs use your default résumé from Settings.'} A company with résumés of its own keeps those.</Helper>
+          </div>
+        )}
         <Cell label="Category" value={d.category} maxLength={60} onChange={(v) => set({ category: v })} placeholder="e.g. Contract work"
           sub="Searches with the same category are listed together" />
         <Cell label="Order · 0–999" mono type="number" min={BOUNDS.priority[0]} max={BOUNDS.priority[1]} value={d.priority} onChange={(v) => set({ priority: v })}
@@ -655,6 +665,8 @@ export default function Searches() {
   const navigate = useNavigate()
   const apifyBoards = useApifyBoards()
   const [searches, setSearches] = useState([])
+  const [resumes, setResumes] = useState([])
+  const [personaPopulated, setPersonaPopulated] = useState(false)
   const [downMap, setDownMap] = useState({})
   const [running, setRunning] = useState({})
   const [editing, setEditing] = useState(null)
@@ -678,6 +690,11 @@ export default function Searches() {
   const { toasts, push: pushToast, dismiss: dismissToast } = useToasts()
   const mounted = useRef(true)
   useEffect(() => () => { mounted.current = false }, [])
+  // For the résumé picker of the editor. Without an answer the row is simply not offered.
+  useEffect(() => {
+    api.get('/resumes', { params: { is_base: true } }).then(({ data }) => setResumes(Array.isArray(data) ? data : [])).catch(() => { /* silent */ })
+    api.get('/persona').then(({ data }) => setPersonaPopulated(Object.keys(data?.resume_content || {}).length > 0)).catch(() => { /* silent */ })
+  }, [])
 
   const load = useCallback(async () => {
     try {
@@ -971,7 +988,9 @@ export default function Searches() {
   }
   const duplicate = async (s) => {
     setMenuFor(null)
-    try { const { data } = await api.post('/searches', { ...toPayload(draftOf(s)), name: `${s.name} (copy)`, ...(s.active ? null : { active: false }) }); load(); loadAux(); bumpCounts(); notePaused(data, 'created') } catch (e) { fail(e, `Could not duplicate “${s.name}”`) }
+    // a new search refuses a résumé that was deleted since
+    const picks = (s.selected_resume_ids || []).filter((id) => id === 'persona' || resumes.some((r) => r.id === id))
+    try { const { data } = await api.post('/searches', { ...toPayload(draftOf(s)), selected_resume_ids: picks, name: `${s.name} (copy)`, ...(s.active ? null : { active: false }) }); load(); loadAux(); bumpCounts(); notePaused(data, 'created') } catch (e) { fail(e, `Could not duplicate “${s.name}”`) }
   }
 
   // Every landing point goes through here, so the outcome is both shown and parked.
@@ -1107,7 +1126,7 @@ export default function Searches() {
               )}
             </HeaderRow>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '14px 16px', background: 'var(--recessed)', borderBottomLeftRadius: 8, borderBottomRightRadius: 8 }}>
-              <ConfigForm d={newDraft} set={(p) => setNewDraft((x) => ({ ...x, ...p }))} />
+              <ConfigForm d={newDraft} resumes={resumes} personaPopulated={personaPopulated} set={(p) => setNewDraft((x) => ({ ...x, ...p }))} />
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 12, borderTop: '1px solid var(--line-soft)' }}>
                 <Helper>{newDraft.search_mode === 'apify' ? 'Starts paused: resume it on its card when the boards look right' : needsKey(newDraft.search_mode) ? 'Starts paused: save your key in Settings, run a Test, then resume it' : fromExample(newDraft) ? 'Made from an example, so it starts paused: Test it, then press Paused on its card to start it' : 'Runs at the next scheduled scrape after you create it'}</Helper>
                 <Button variant="secondary" size="sm" onClick={() => { setNewOpen(false); setNewDraft(NEW_DRAFT) }} style={{ marginLeft: 'auto' }}>Cancel</Button>
@@ -1244,7 +1263,7 @@ export default function Searches() {
               {isOpen && draft && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '14px 16px', borderTop: '1px solid var(--line-soft)', background: 'var(--recessed)', borderBottomLeftRadius: 8, borderBottomRightRadius: 8 }} onClick={(e) => e.stopPropagation()}>
                   <LastRun s={s} />
-                  <ConfigForm d={draft} set={(p) => setDraft((x) => ({ ...x, ...p }))} />
+                  <ConfigForm d={draft} resumes={resumes} personaPopulated={personaPopulated} set={(p) => setDraft((x) => ({ ...x, ...p }))} />
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 12, borderTop: '1px solid var(--line-soft)' }}>
                     <Helper>Changes apply from the next run. Run and Test use the saved settings</Helper>
                     <Button variant="secondary" size="sm" onClick={() => setEditing(null)} style={{ marginLeft: 'auto' }}>Cancel</Button>

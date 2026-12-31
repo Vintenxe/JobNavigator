@@ -37,6 +37,7 @@ def test_int_keys_match_the_rows_settings_marks_int():
         "auto_reject_after_days",
         "scoring_max_concurrent",
         "scoring_job_text_chars",
+        "scoring_max_jobs_per_pass",
         "tailoring_max_concurrent",
         "scrape_max_concurrent",
         "email_llm_confidence_threshold",

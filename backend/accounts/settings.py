@@ -74,7 +74,8 @@ _SECTIONS = [
     ("scoring", "Scoring behavior", POLICY, INHERIT, ["scoring"], [
         "scoring_default_depth", "on_save_action", "prompt_caching_enabled",
         "scoring_rubric", "scoring_output_light", "scoring_output_full",
-        "scoring_candidate_context", "scoring_job_text_chars", "scoring_full_scope"]),
+        "scoring_candidate_context", "scoring_job_text_chars", "scoring_full_scope",
+        "scoring_max_jobs_per_pass"]),
     # A résumé id belongs to one account: never inherited (MT-4 leftover).
     ("default_resume", "Default résumé", OWN_ALWAYS, OWN, ["scoring"], ["default_resume_id"]),
     # Process-wide semaphores: one value for the install.

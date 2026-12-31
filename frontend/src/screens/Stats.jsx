@@ -40,6 +40,13 @@ const kb = (fn, role = 'button') => ({
 })
 
 const money = (n) => (n == null ? '—' : n === 0 || n >= 1 ? `$${n.toFixed(2)}` : `$${n.toFixed(n < 0.01 ? 4 : 3)}`)
+// A run's model calls: "about $0.12 · 14 calls". A cost of 0 means a subscription, a local model or a
+// model without a known price, so only the calls are named.
+export const runCost = (llm) => {
+  if (!llm?.calls) return ''
+  const calls = `${Number(llm.calls).toLocaleString('en-US')} call${llm.calls === 1 ? '' : 's'}`
+  return llm.cost_usd > 0 ? `${llm.cost_usd < 0.01 ? 'under $0.01' : `about $${llm.cost_usd.toFixed(2)}`} · ${calls}` : calls
+}
 const int = (n) => (n == null ? '—' : Number(n).toLocaleString('en-US'))
 // Timeline keys are calendar dates in the viewer's zone; `new Date('2026-09-02')` parses
 // as UTC midnight and renders a day early west of UTC — build the Date from parts instead.
@@ -385,6 +392,7 @@ export default function Stats() {
   const spend = costs?.total_cost_usd
   // widths each column needs, measured against the 250/132/140/132/110 grid + 40px padding
   const showId = schedW >= 830, showSched = schedW >= 700, showNext = schedW >= 560, showStatus = schedW >= 430
+  const showCost = schedW >= 830   // the run history card is as wide
 
   // Warm start: the header line (last sweep, sources needing attention, spend) matches
   // the pre-refresh frame. Only the timestamp is cached — "3h ago" recomputes at render.
@@ -720,6 +728,7 @@ export default function Stats() {
               <TableHead height={26} pad="0 20px" top style={{ background: 'transparent' }}>
                 <span style={{ flex: '0 0 118px' }}>Time</span><span style={{ flex: '0 0 140px' }}>Job ID</span><span style={{ flex: '0 0 90px' }}>Trigger</span>
                 <span style={{ flex: '0 0 100px' }}>Status</span><span style={{ flex: '0 0 76px' }}>Duration</span><span style={{ flex: 1 }}>Result</span>
+                {showCost && <span title="An estimate from list prices, for the model calls of this run" style={{ flex: '0 0 150px', textAlign: 'right' }}>Model cost, est.</span>}
               </TableHead>
               {runs.map((r) => {
                 const failed = r.status === 'failed'
@@ -732,7 +741,9 @@ export default function Stats() {
                       <Pill bg={failed ? 'var(--bad-soft)' : r.status === 'running' ? 'var(--accent-soft)' : 'var(--hover-soft)'} fg={failed ? 'var(--bad)' : 'var(--accent)'}>{r.status}</Pill>
                     </span>
                     <Mono line={16} tone="base" style={{ flex: '0 0 76px' }}>{dur(r.duration_seconds)}</Mono>
-                    <span title={r.error || r.result_summary || ''} style={{ flex: 1, minWidth: 0, color: failed ? 'var(--bad)' : 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{r.error || r.result_summary || '—'}</span>
+                    <span title={r.error || r.result_summary || ''} style={{ flex: 1, minWidth: 0, color: failed ? 'var(--bad)' : 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', paddingRight: 10 }}>{r.error || r.result_summary || '—'}</span>
+                    {showCost && <Mono line={16} tone="muted" title={r.llm && !r.llm.cost_usd ? 'No cost: a subscription, a local model or a model without a known price' : undefined}
+                      style={{ flex: '0 0 150px', textAlign: 'right', whiteSpace: 'nowrap' }}>{runCost(r.llm) || '—'}</Mono>}
                   </TableRow>
                 )
               })}

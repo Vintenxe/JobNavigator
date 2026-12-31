@@ -36,6 +36,13 @@ describe('Settings › scoring', () => {
     fireEvent.click(sw)
     await waitFor(() => expect(api.patch).toHaveBeenCalledWith('/settings', { scoring_candidate_context: 'false' }))
   })
+  it('the limit of an automatic pass is saved as a number', async () => {
+    await mount({ scoring_max_jobs_per_pass: 0 })
+    const box = screen.getByLabelText('Jobs per automatic pass')
+    expect(box.value).toBe('0')
+    fireEvent.change(box, { target: { value: '25' } }); fireEvent.blur(box)
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith('/settings', { scoring_max_jobs_per_pass: '25' }))
+  })
   it('one report per résumé says that it is one call each', async () => {
     await mount()
     fireEvent.click(screen.getByLabelText('Full report covers'))

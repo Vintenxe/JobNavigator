@@ -654,6 +654,9 @@ async def create_search(ctx: Context, search: dict) -> str:
     results; `group_budget` limits the new jobs of one run (500 when empty). A job that
     several terms find is stored and scored once. `category` (text) and `priority`
     (0-999, lower first) order the list. Bad values give a 422 that says why.
+
+    `selected_resume_ids` (ids of your base résumés, or "persona") says which résumés the
+    jobs of this search are scored against, unless the company has its own; empty = the default.
     """
     return await _request(ctx, "POST", "/api/searches", body=search)
 

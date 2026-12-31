@@ -208,9 +208,9 @@ async def enrich(linkedin_ids: list[str], db=None):
         ext_search = db.query(Search).filter(Search.search_mode == "linkedin_extension").first()
         if pre_skipped:
             # The feed has these; note that this capture saw them too, before any page is read.
-            # kept=False: the title and company filters below never ran on them, so they cannot
+            # kept=None: the title and company filters below never ran on them, so they cannot
             # bring back a job another search dropped.
-            report_sightings(db, [_seen(lid, existing_li_ids[lid], kept=False) for lid in linkedin_ids
+            report_sightings(db, [_seen(lid, existing_li_ids[lid], kept=None) for lid in linkedin_ids
                                   if lid in existing_li_ids], ext_search)
             db.commit()
 

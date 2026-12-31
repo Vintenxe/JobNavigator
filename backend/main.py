@@ -12,7 +12,7 @@ from backend.models.db import create_tables, SessionLocal, JobRun
 from backend.accounts.settings import get_install_setting, install_row, put_setting
 from backend.seed import run_seeds
 from backend.config import INITIAL_API_KEY, TELEGRAM_BOT_TOKEN
-from backend.job_monitor import launch_background, JobAlreadyRunningError, get_all_running, is_running, _get_running_by_job_type, cleanup_stale_runs, sanitize_run_error
+from backend.job_monitor import launch_background, JobAlreadyRunningError, get_all_running, is_running, _get_running_by_job_type, cleanup_stale_runs, sanitize_run_error, with_waiting
 
 from backend.api.routes_settings import router as settings_router
 from backend.api.routes_jobs import router as jobs_router
@@ -1261,8 +1261,8 @@ async def trigger_company_scrape(company_id: str, auto_score: bool = None):
                 import uuid as _uuid
                 should_score = auto_score if auto_score is not None else (c.auto_scoring_depth in ("light", "full"))
                 record_company_scrape_log(c.id, c.name, result or {}, db=db2, run_id=_uuid.uuid4())
-                if should_score and result and result.get("new_jobs", 0) > 0:
-                    from backend.analyzer.cv_scorer import analyze_unscored_jobs
+                from backend.analyzer.cv_scorer import analyze_unscored_jobs, pass_due
+                if should_score and result and pass_due(result.get("new_jobs", 0)):
                     await analyze_unscored_jobs(status="new")
                 if result:
                     return f"{company_name} - {result.get('jobs_found', 0)} seen, +{result.get('new_jobs', 0)} new"
@@ -1690,7 +1690,10 @@ def get_run_history(limit: Annotated[int, Query(ge=0, le=1000)] = 30, offset: in
                     job_type: str = None, status: str = None):
     """Return recent job run history, newest first.
 
-    `offset` skips that many rows so the dashboard can page ("Load more").
+    `offset` skips that many rows so the dashboard can page ("Load more"). `llm` is
+    {calls, cost_usd}: the calls of this account in the run and their estimated cost in US
+    dollars (0 for a subscription, a local model or a model without a known price); null when
+    the run made none, or ran before calls were recorded per run.
     """
     db = SessionLocal()
     try:
@@ -1703,7 +1706,8 @@ def get_run_history(limit: Annotated[int, Query(ge=0, le=1000)] = 30, offset: in
         member = _member_viewer(db)
         if member is None or (job_type and job_type != "scrape_all"):
             runs = q.offset(max(0, offset)).limit(limit).all()
-            return [_run_dict(r) for r in runs]
+            costs = _run_costs(db, runs)
+            return [_run_dict(r, costs) for r in runs]
         # QA V-03: a member also sees the install-level scheduled scrape_all runs (the
         # owner's rows), which ingest into every account — merged by start time.
         upto = max(0, offset) + limit
@@ -1712,13 +1716,27 @@ def get_run_history(limit: Annotated[int, Query(ge=0, le=1000)] = 30, offset: in
         runs = sorted(own + shared, key=lambda r: _utc_ts(r.started_at), reverse=True)
         runs = runs[max(0, offset):upto]
         shared_ids = {r.id for r in shared}
-        views = _member_views(db, [r for r in runs if r.id in shared_ids])
-        return [views.get(r.id) or _run_dict(r) for r in runs]
+        costs = _run_costs(db, runs)
+        views = _member_views(db, [r for r in runs if r.id in shared_ids], member, costs)
+        return [views.get(r.id) or _run_dict(r, costs) for r in runs]
     finally:
         db.close()
 
 
-def _run_dict(r) -> dict:
+def _run_costs(db, runs) -> dict:
+    """{run id: {"calls", "cost_usd"}} of the current account's model calls. A scheduled scrape
+    works for every account under one run, so the scoping keeps each one's cost its own."""
+    from sqlalchemy import func
+    from backend.models.db import LlmCallLog
+    ids = [r.id for r in runs]
+    if not ids:
+        return {}
+    rows = (db.query(LlmCallLog.run_id, func.count(LlmCallLog.id), func.sum(LlmCallLog.cost_usd))
+            .filter(LlmCallLog.run_id.in_(ids)).group_by(LlmCallLog.run_id).all())
+    return {rid: {"calls": int(calls), "cost_usd": round(float(cost or 0), 6)} for rid, calls, cost in rows}
+
+
+def _run_dict(r, costs: dict) -> dict:
     return {
         "id": str(r.id),
         "job_type": r.job_type,
@@ -1730,6 +1748,7 @@ def _run_dict(r) -> dict:
         "result_summary": r.result_summary,
         "error": sanitize_run_error(r.error),
         "meta": r.meta,
+        "llm": costs.get(r.id),
     }
 
 
@@ -1780,7 +1799,7 @@ def _install_scrape_runs(db, member, status=None, limit=30, run_id=None) -> list
     return runs
 
 
-def _member_views(db, runs) -> dict:
+def _member_views(db, runs, member, costs: dict) -> dict:
     """id → the member's view of install-level scheduled runs: timing and status kept,
     the summary rebuilt from the member's OWN ScrapeLog rows in the run's window, the
     error replaced by a generic line, meta dropped. Nothing of another account."""
@@ -1794,8 +1813,9 @@ def _member_views(db, runs) -> dict:
         lines = ["Summary unavailable"] * len(runs)
     out = {}
     for r, line in zip(runs, lines):
-        d = _run_dict(r)
-        d["result_summary"] = None if r.status == "running" else line
+        d = _run_dict(r, costs)
+        waiting = ((r.meta or {}).get("scoring_waiting") or {}).get(str(member)) or 0
+        d["result_summary"] = None if r.status == "running" else with_waiting(line, waiting)
         d["error"] = INSTALL_RUN_FAILED if (r.status == "failed" or r.error) else None
         d["meta"] = {"install_run": True}
         out[r.id] = d
@@ -1809,13 +1829,13 @@ def get_run_detail(run_id: str):
     try:
         r = db.query(JobRun).filter(JobRun.id == run_id).first()
         if r:
-            return _run_dict(r)
+            return _run_dict(r, _run_costs(db, [r]))
         member = _member_viewer(db)
         if member is not None:
             # QA V-03: a member may open an install-level scheduled run (its own part).
             shared = _install_scrape_runs(db, member, limit=1, run_id=run_id)
             if shared:
-                return _member_views(db, shared)[shared[0].id]
+                return _member_views(db, shared, member, _run_costs(db, shared))[shared[0].id]
         raise HTTPException(status_code=404, detail="Run not found")
     finally:
         db.close()
