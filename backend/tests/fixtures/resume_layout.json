@@ -1,0 +1,153 @@
+{
+ "about": "How a résumé's stored layout resolves to its sections, hidden ones included. Read by backend/tests/test_resume_document.py and the frontend's resumeLayout test: both must give `expected`.",
+ "cases": [
+  {"name": "a résumé without layout keys keeps the built-in order",
+   "data": {"summary": "x", "experience": []},
+   "expected": [
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false}
+   ]},
+  {"name": "an empty document",
+   "data": {},
+   "expected": [
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false}
+   ]},
+  {"name": "null and wrongly typed keys count as absent",
+   "data": {"section_layout": null, "custom_sections": "x"},
+   "expected": [
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false}
+   ]},
+  {"name": "an empty layout",
+   "data": {"section_layout": [], "custom_sections": []},
+   "expected": [
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false}
+   ]},
+  {"name": "skills above experience, all rows stored",
+   "data": {"section_layout": [{"id": "summary"}, {"id": "skills"}, {"id": "experience"}, {"id": "education"}, {"id": "projects"}, {"id": "publications"}]},
+   "expected": [
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false}
+   ]},
+  {"name": "missing built-in sections follow the stored rows in the built-in order",
+   "data": {"section_layout": [{"id": "projects"}, {"id": "skills"}]},
+   "expected": [
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false}
+   ]},
+  {"name": "hidden, and only the boolean true hides",
+   "data": {"section_layout": [{"id": "summary", "hidden": true}, {"id": "experience", "hidden": false}, {"id": "skills", "hidden": "true"}, {"id": "education", "hidden": 1}]},
+   "expected": [
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": true},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false}
+   ]},
+  {"name": "labels are trimmed, and a blank or non-text one is the default",
+   "data": {"section_layout": [{"id": "summary", "label": "  About me "}, {"id": "experience", "label": "   "}, {"id": "skills", "label": 5}]},
+   "expected": [
+    {"id": "summary", "kind": "builtin", "label": "About me", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false}
+   ]},
+  {"name": "unknown and repeated ids are ignored, the first row wins",
+   "data": {"section_layout": [{"id": "skills", "label": "Core"}, {"id": "header"}, {"id": "hobbies"}, {"id": "skills", "hidden": true}, {"id": "custom:ab12cd34"}, "skills", null, {"label": "no id"}, {"id": 7}]},
+   "expected": [
+    {"id": "skills", "kind": "builtin", "label": "Core", "hidden": false},
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false}
+   ]},
+  {"name": "custom sections in the layout, renamed there or by their own title",
+   "data": {"section_layout": [{"id": "custom:ab12cd34"}, {"id": "summary"}, {"id": "custom:zz99yy88", "label": "Volunteering"}], "custom_sections": [{"id": "custom:zz99yy88", "title": "Other", "items": []}, {"id": "custom:ab12cd34", "title": " Certifications ", "items": []}]},
+   "expected": [
+    {"id": "custom:ab12cd34", "kind": "custom", "label": "Certifications", "hidden": false},
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "custom:zz99yy88", "kind": "custom", "label": "Volunteering", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false}
+   ]},
+  {"name": "custom sections without a row come last, in their stored order",
+   "data": {"section_layout": [{"id": "skills"}], "custom_sections": [{"id": "custom:zz99yy88", "title": "Second name", "items": []}, {"id": "custom:ab12cd34", "title": "First name", "items": []}]},
+   "expected": [
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false},
+    {"id": "custom:zz99yy88", "kind": "custom", "label": "Second name", "hidden": false},
+    {"id": "custom:ab12cd34", "kind": "custom", "label": "First name", "hidden": false}
+   ]},
+  {"name": "a hidden custom section, and one without a title",
+   "data": {"section_layout": [{"id": "custom:ab12cd34", "hidden": true}], "custom_sections": [{"id": "custom:ab12cd34", "title": "Private", "items": []}, {"id": "custom:zz99yy88", "items": []}]},
+   "expected": [
+    {"id": "custom:ab12cd34", "kind": "custom", "label": "Private", "hidden": true},
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false},
+    {"id": "custom:zz99yy88", "kind": "custom", "label": "", "hidden": false}
+   ]},
+  {"name": "a custom section with a bad or repeated id is ignored",
+   "data": {"custom_sections": [{"id": "custom:short", "title": "Too short", "items": []}, {"id": "custom:UPPERCASE1", "title": "Upper", "items": []}, {"id": "skills", "title": "Not custom", "items": []}, {"title": "No id"}, null, {"id": "custom:ab12cd34", "title": "Kept", "items": []}, {"id": "custom:ab12cd34", "title": "Repeated", "items": []}]},
+   "expected": [
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "skills", "kind": "builtin", "label": "Skills", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false},
+    {"id": "custom:ab12cd34", "kind": "custom", "label": "Kept", "hidden": false}
+   ]},
+  {"name": "text in other scripts",
+   "data": {"section_layout": [{"id": "skills", "label": "技能 & <Навыки>"}], "custom_sections": [{"id": "custom:ab12cd34", "title": "Zertifikate – “Übersicht”", "items": []}]},
+   "expected": [
+    {"id": "skills", "kind": "builtin", "label": "技能 & <Навыки>", "hidden": false},
+    {"id": "summary", "kind": "builtin", "label": "Summary", "hidden": false},
+    {"id": "experience", "kind": "builtin", "label": "Experience", "hidden": false},
+    {"id": "education", "kind": "builtin", "label": "Education", "hidden": false},
+    {"id": "projects", "kind": "builtin", "label": "Projects", "hidden": false},
+    {"id": "publications", "kind": "builtin", "label": "Publications", "hidden": false},
+    {"id": "custom:ab12cd34", "kind": "custom", "label": "Zertifikate – “Übersicht”", "hidden": false}
+   ]}
+ ]
+}

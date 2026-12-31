@@ -101,7 +101,7 @@ async def generate_cover_letter_body(resume_data: dict, preferences: dict, jd_te
     except json.JSONDecodeError as e:
         # The run's error goes straight to the user; a character offset into a
         # reply they never saw tells them nothing.
-        logger.error(f"Cover letter JSON parse failed: {e}. Raw: {resp['text'][:500]}")
+        logger.error(f"Cover letter JSON parse failed: {e} ({len(resp['text'])} characters)")
         raise ModelReplyError(UNPARSEABLE_MESSAGE)
     parsed["_usage"] = resp.get("usage", {})
     # What actually dispatched, for the caller's llm_call_log row.

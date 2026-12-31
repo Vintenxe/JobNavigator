@@ -34,105 +34,10 @@ def reset_scoring_semaphore():
     reset_limiter("scoring")
 
 
-def _flatten_resume(json_data: dict) -> str:
-    """Render a Resume.json_data dict (or Persona.resume_content) to plaintext with '## Section' headers for LLM scoring; empty sections are omitted."""
-    if not json_data:
-        return ""
-    parts = []
-
-    header = json_data.get("header") or {}
-    if isinstance(header, dict):
-        if header.get("name"):
-            parts.append(str(header["name"]))
-        contact_bits = []
-        for key in ("email", "phone", "linkedin", "github", "website", "location"):
-            if header.get(key):
-                contact_bits.append(str(header[key]))
-        if contact_bits:
-            parts.append(" | ".join(contact_bits))
-
-    summary = json_data.get("summary")
-    if summary:
-        parts.append("## Summary")
-        parts.append(str(summary))
-
-    experience = json_data.get("experience") or []
-    if experience:
-        parts.append("## Experience")
-        for exp in experience:
-            if not isinstance(exp, dict):
-                parts.append(str(exp))
-                continue
-            title = exp.get("title", "")
-            company = exp.get("company", "")
-            # schema field is "date"; keep "dates" as back-compat
-            dates = exp.get("date") or exp.get("dates") or ""
-            location = exp.get("location", "")
-            line = f"{title} at {company} ({dates})".strip(" ()")
-            if line:
-                parts.append(f"{line} — {location}".strip(" —") if location else line)
-            desc = exp.get("description", "")
-            if desc:
-                parts.append(desc)
-            for b in exp.get("bullets", []) or []:
-                parts.append(f"- {b}")
-
-    skills = json_data.get("skills") or {}
-    if skills:
-        parts.append("## Skills")
-        if isinstance(skills, dict):
-            for category, items in skills.items():
-                if isinstance(items, list):
-                    parts.append(f"{category}: {', '.join(str(i) for i in items)}")
-                else:
-                    parts.append(f"{category}: {items}")
-        elif isinstance(skills, list):
-            parts.append(", ".join(str(s) for s in skills))
-
-    education = json_data.get("education") or []
-    if education:
-        parts.append("## Education")
-        for edu in education:
-            if not isinstance(edu, dict):
-                parts.append(str(edu))
-                continue
-            degree = edu.get("degree", "")
-            school = edu.get("school", "")
-            loc = edu.get("location", "")
-            years = edu.get("years") or edu.get("year") or ""
-            tail = " ".join(x for x in (loc, years) if x)
-            parts.append(f"{degree} — {school}, {tail}".strip(" —,"))
-
-    projects = json_data.get("projects") or []
-    if projects:
-        parts.append("## Projects")
-        for proj in projects:
-            if not isinstance(proj, dict):
-                parts.append(str(proj))
-                continue
-            name = proj.get("name", "")
-            desc = proj.get("description", "")
-            line = f"{name}: {desc}".strip(": ")
-            if line:
-                parts.append(line)
-            for b in proj.get("bullets", []) or []:
-                parts.append(f"- {b}")
-
-    publications = json_data.get("publications") or []
-    if publications:
-        parts.append("## Publications")
-        for pub in publications:
-            if not isinstance(pub, dict):
-                parts.append(str(pub))
-                continue
-            title = pub.get("title", "")
-            # schema is {title, description}; keep venue/year as back-compat
-            detail = pub.get("description") or " ".join(x for x in (pub.get("venue"), pub.get("year")) if x)
-            line = f"{title} — {detail}".strip(" —,")
-            if line:
-                parts.append(line)
-
-    return "\n".join(p for p in parts if p)
+def _flatten_resume(json_data: dict, contact: bool = True) -> str:
+    """Render a Resume.json_data dict (or Persona.resume_content) to plaintext with '## Section' headers for LLM scoring; empty and hidden sections are omitted, and the header with `contact=False`."""
+    from backend.resume_document import flatten
+    return flatten(json_data, contact=contact)
 
 
 from backend.analyzer.score_keys import PERSONA, TAILORED, ScoringSet  # noqa: E402

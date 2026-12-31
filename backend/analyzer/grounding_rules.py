@@ -28,10 +28,23 @@ TAILOR_GROUNDING = (
 )
 
 
+# A stored tailor prompt may still ask for invented examples here, as the default once did.
+TAILOR_SUGGESTIONS = (
+    "Rules for suggested_bullets (they override any other instruction, also one that allows "
+    "invented or plausible examples):\n"
+    "- Each entry is one short question to the candidate about evidence that the job asks for "
+    "and the source resume does not show, for example 'Did you run a data migration in this role? "
+    "If so, on what, and with what result?'.\n"
+    "- Never write a claim, a number, a tool or an achievement there as if it had happened.\n"
+    "- Leave the list empty when nothing is missing."
+)
+
+
 def tailor_grounding(notes: bool) -> str:
-    """TAILOR_GROUNDING for one run. With tailor notes (routes_resumes._with_notes), a fact the
-    candidate wrote in them counts as much as one the resume states."""
+    """The grounding rules for one tailor run. With tailor notes (routes_resumes._with_notes), a
+    fact the candidate wrote in them counts as much as one the resume states."""
+    rules = f"{TAILOR_GROUNDING}\n\n{TAILOR_SUGGESTIONS}"
     if not notes:
-        return TAILOR_GROUNDING
-    return (TAILOR_GROUNDING.replace("the source resume", "the source resume or the candidate's notes")
+        return rules
+    return (rules.replace("the source resume", "the source resume or the candidate's notes")
             .replace("the resume lacks", "neither the resume nor the notes show"))

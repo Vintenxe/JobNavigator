@@ -24,6 +24,7 @@ html, body {
   color: #202124;
   background: #fff;
   -webkit-font-smoothing: antialiased;
+  overflow-wrap: break-word;  /* a long link wraps instead of running off the page */
 }
 
 .page {
@@ -265,15 +266,19 @@ ul.bullets li {
     </div>
 
   </div>
-  {% endif %}
+  {% endif %}{% if sections is not defined %}{% set sections = [
+  {'id': 'summary', 'name': 'Summary', 'label': 'Summary', 'first': true}, {'id': 'experience', 'name': 'Experience', 'label': 'Experience'},
+  {'id': 'skills', 'name': 'Skills', 'label': 'Skills'}, {'id': 'education', 'name': 'Education', 'label': 'Education'},
+  {'id': 'projects', 'name': 'Projects', 'label': 'Projects'}, {'id': 'publications', 'name': 'Publications', 'label': 'Publications'}
+] %}{% endif %}{# The renderer passes `sections`: the visible ones, in the user's order (backend/resume_document.py). #}{% for section in sections %}
 
 
-  <!-- Summary -->
-  {% if summary %}
+  <!-- {{ section.name }} -->
+  {% if section.id == 'summary' and summary %}
   <div class="section">
 
     <div class="section-title">
-      Summary
+      {{ section.label }}
     </div>
 
     <div class="summary-text">
@@ -281,15 +286,11 @@ ul.bullets li {
     </div>
 
   </div>
-  {% endif %}
-
-
-  <!-- Experience -->
-  {% if experience %}
+  {% elif section.id == 'experience' and experience %}
   <div class="section">
 
     <div class="section-title">
-      Experience
+      {{ section.label }}
     </div>
 
     {% for job in experience %}
@@ -302,7 +303,7 @@ ul.bullets li {
         </span>
 
         <span class="entry-date">
-          {{ job.date }}
+          {{ job.date or job.dates }}
         </span>
       </div>
 
@@ -339,36 +340,28 @@ ul.bullets li {
     {% endfor %}
 
   </div>
-  {% endif %}
-
-
-  <!-- Skills -->
-  {% if skills %}
+  {% elif section.id == 'skills' and skills %}
   <div class="section">
 
     <div class="section-title">
-      Skills
+      {{ section.label }}
     </div>
 
     {% for label, value in skills.items() %}
 
     <div class="skill-line">
-      <span class="skill-label">{{ label }}:</span>
-      {{ value }}
+      {% if label %}<span class="skill-label">{{ label }}:</span>
+      {% endif %}{{ value }}
     </div>
 
     {% endfor %}
 
   </div>
-  {% endif %}
-
-
-  <!-- Education -->
-  {% if education %}
+  {% elif section.id == 'education' and education %}
   <div class="section">
 
     <div class="section-title">
-      Education
+      {{ section.label }}
     </div>
 
     {% for edu in education %}
@@ -398,15 +391,11 @@ ul.bullets li {
     {% endfor %}
 
   </div>
-  {% endif %}
-
-
-  <!-- Projects -->
-  {% if projects %}
+  {% elif section.id == 'projects' and projects %}
   <div class="section">
 
     <div class="section-title">
-      Projects
+      {{ section.label }}
     </div>
 
     {% for project in projects %}
@@ -446,15 +435,11 @@ ul.bullets li {
     {% endfor %}
 
   </div>
-  {% endif %}
-
-
-  <!-- Publications -->
-  {% if publications %}
+  {% elif section.id == 'publications' and publications %}
   <div class="section">
 
     <div class="section-title">
-      Publications
+      {{ section.label }}
     </div>
 
     {% for pub in publications %}
@@ -486,7 +471,37 @@ ul.bullets li {
     {% endfor %}
 
   </div>
-  {% endif %}
+  {% elif section.entries %}
+  <div class="section">
+    {% if section.label %}<div class="section-title">{{ section.label }}</div>{% endif %}
+    {% for item in section.entries %}
+    {% if item.type == 'text' %}
+    <div class="entry" style="white-space: pre-line">{{ item.text | bold }}</div>
+    {% else %}
+    <div class="entry">
+      {% if item.title or item.date %}
+      <div class="entry-row">
+        <span class="entry-company">{{ item.title | bold }}</span>
+        <span class="entry-date">{{ item.date | bold }}</span>
+      </div>
+      {% endif %}
+      {% if item.subtitle or item.location %}
+      <div class="entry-row">
+        <span class="entry-title">{{ item.subtitle | bold }}</span>
+        <span class="entry-location">{{ item.location | bold }}</span>
+      </div>
+      {% endif %}
+      {% if item.description %}<div class="entry-description">{{ item.description | bold }}</div>{% endif %}
+      {% if item.bullets %}
+      <ul class="bullets">
+        {% for bullet in item.bullets %}<li>{{ bullet | bold }}</li>{% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+    {% endif %}
+    {% endfor %}
+  </div>
+  {% endif %}{% endfor %}
 
 </div>
 

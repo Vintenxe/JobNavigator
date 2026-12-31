@@ -75,6 +75,7 @@ PARAM_MODELS = {
     "search_id": "search", "matched_search": "search",
     "run_id": "job_run",
     "batch_id": "job_run",          # a generate batch is a JobRun
+    "version_id": "resume_version",
     "resume_id": "resume",
     "base_resume_id": "resume",
     "tailored_resume_id": "tailored",

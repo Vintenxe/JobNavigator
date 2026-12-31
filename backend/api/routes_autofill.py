@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from backend.accounts.owned import get_persona
 from backend.models.db import SessionLocal, Persona
+from backend.resume_document import visible_document
 from backend.accounts.settings import get_setting
 from backend.analyzer.llm_client import call_autofill_llm, call_autofill_llm_stream
 from backend.analyzer.model_json import first_json_object
@@ -20,7 +21,7 @@ router = APIRouter(prefix="/autofill", tags=["autofill"])
 def _flatten_persona(p: Persona) -> str:
     parts = []
     for label, node in (("Contact", p.contact), ("Work authorization", p.work_auth),
-                        ("Preferences", p.preferences), ("Resume content", p.resume_content)):
+                        ("Preferences", p.preferences), ("Resume content", visible_document(p.resume_content))):
         if node:
             parts.append(f"{label}:\n{_json.dumps(node, indent=2)}")
     return "\n\n".join(parts) if parts else "(empty)"

@@ -17,11 +17,16 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.accounts.owned import get_owned, get_owned_or_404, get_persona, owned_id_or_404
-from backend.models.db import get_db, Resume, TracerLink, TracerClickEvent, Job, Application, SessionLocal, utcnow, Persona
+from backend.models.db import get_db, Resume, ResumeVersion, TracerLink, TracerClickEvent, Job, Application, SessionLocal, utcnow, Persona
+from backend import resume_document, resume_versions
 from backend.accounts.settings import get_setting
 from backend.api._input import str_field, uuid_filter
 from backend.analyzer.model_json import UNPARSEABLE_MESSAGE, ModelReplyError, parse_model_json
+from backend.analyzer.tailor_merge import merge_tailored, prompt_sections, without_run_state
 from backend.job_monitor import launch_background, JobAlreadyRunningError
+from backend.resume_backup import (
+    BackupError, MAX_BYTES as BACKUP_MAX_BYTES, MAX_RESUMES as BACKUP_MAX_RESUMES, export_document, import_document,
+)
 from backend.scraper._shared.link_kinds import job_link
 
 
@@ -258,6 +263,16 @@ def validate_template_name(name, templates_dir: Path) -> str:
     return resolve_template_dir(name, templates_dir).name
 
 
+def _supports_sections(path: Path) -> bool:
+    """Whether a template prints `sections`: the user's order, labels and custom sections. One
+    that does not (a personal template from before them) keeps its own order; it still never
+    gets the content of a hidden section."""
+    try:
+        return re.search(r"{%-?\s*for\s+\w+\s+in\s+sections\b", path.read_text(encoding="utf-8")) is not None
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def _discover_templates() -> list[dict]:
     """Scan resume_templates/ for folders containing template.html.j2; each folder can optionally include meta.json with 'name' and 'description'."""
     templates = []
@@ -271,6 +286,7 @@ def _discover_templates() -> list[dict]:
                     meta["id"] = name  # folder name is always the ID
             except Exception:
                 pass
+        meta["supports_sections"] = _supports_sections(d / "template.html.j2")
         templates.append(meta)
     return templates
 
@@ -297,8 +313,31 @@ _EMPTY_RESUME = {"header": {"name": "", "contact_items": []}, "summary": "", "ex
                  "skills": {}, "education": [], "projects": [], "publications": []}
 
 
+# Names the renderer gives a template itself: a résumé key called the same must not replace them.
+_TEMPLATE_VARIABLES = ("sections", "page_format", "fonts", "fonts_base", "self")
+
+
+def _html_safe(value, attribute: bool = False):
+    """`value` with every string in it escaped for HTML, keys included (a skills category is a
+    key and is printed). The templates run without autoescape because they build the contact
+    links as markup, so the text is made safe here, for every template at once. Quotes are
+    escaped only where they matter, in a `url`, which is printed inside an attribute too. The
+    result is Markup: the `bold` filter reads that as "already escaped"."""
+    from markupsafe import Markup
+    if isinstance(value, str):
+        text = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        return Markup(text.replace('"', "&#34;") if attribute else text)
+    if isinstance(value, dict):
+        return {_html_safe(k) if isinstance(k, str) else k: _html_safe(v, attribute=k == "url")
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_html_safe(v, attribute) for v in value]
+    return value
+
+
 def _render_html(json_data: dict, template_name: str, page_format: str) -> str:
-    """Render a resume to HTML using its Jinja2 template."""
+    """Render a resume to HTML using its Jinja2 template: its visible sections only, in the
+    user's order (resume_document.printable)."""
     from jinja2 import Environment, FileSystemLoader
 
     allowed = template_paths(TEMPLATES_DIR)
@@ -312,24 +351,28 @@ def _render_html(json_data: dict, template_name: str, page_format: str) -> str:
     import re as _re
     env = Environment(loader=FileSystemLoader(str(template_dir)))
     from markupsafe import Markup
-    env.filters['bold'] = lambda text: Markup(_re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', _re.sub(r'[<>&]', lambda m: {'<':'&lt;','>':'&gt;','&':'&amp;'}[m.group()], text or '')))
+    env.filters['bold'] = lambda text: Markup(_re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text if isinstance(text, Markup) else _html_safe(text or '')))
     template = env.get_template("template.html.j2")
 
     # Embed fonts as base64 data URIs (file:// blocked by Chromium in set_content)
     fonts = _load_template_fonts(str(template_dir / "fonts"))
 
-    # json_data may carry internal metadata under "_"-prefixed keys (_tailor_context,
-    # _score) that are never résumé content — keep them out of the template namespace so they can't render or collide with a template global.
-    content = {k: v for k, v in (json_data or {}).items() if not str(k).startswith("_")}
+    # The visible document: no hidden section, and none of the internal metadata under
+    # "_"-prefixed keys (_tailor_context, _score), which is never résumé content.
+    content, sections = resume_document.printable(json_data)
+    content = {k: v for k, v in content.items() if k not in _TEMPLATE_VARIABLES}
     # A résumé made through the API or an import may lack sections the templates read: render
     # them empty, as the editor's new résumé has them, instead of failing with a 500.
     content = {**_EMPTY_RESUME, **content}
     if not isinstance(content.get("header"), dict):
         content["header"] = dict(_EMPTY_RESUME["header"])
     content["header"] = {**_EMPTY_RESUME["header"], **content["header"]}
-    content = _render_safe_links(content)
+    for key in ("name", "title"):
+        content["header"][key] = _as_text(content["header"].get(key))
+    content = _html_safe(_render_safe_links(content))
     html = template.render(
         **content,
+        sections=_html_safe(sections),
         page_format=page_format,
         fonts_base="",
         fonts=fonts,
@@ -830,7 +873,8 @@ JSON_DATA_MAX_BYTES = 512 * 1024
 
 
 def checked_json_data(value) -> dict:
-    """`json_data` as stored, or 400: an object (None means empty) of at most 512 KB."""
+    """`json_data` as stored, or 400: an object (None means empty) of at most 512 KB whose section
+    layout is sound. A custom section or item without an id gets one."""
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -839,7 +883,17 @@ def checked_json_data(value) -> dict:
     if size > JSON_DATA_MAX_BYTES:
         raise HTTPException(status_code=400,
                             detail=f"Résumé too large ({size // 1024} KB, max {JSON_DATA_MAX_BYTES // 1024} KB)")
+    value = resume_document.with_ids(value)
+    check_section_layout(value)
     return value
+
+
+def check_section_layout(value) -> None:
+    """400 with the first few problems when the section order or a custom section is malformed."""
+    errors = resume_document.validate_layout(value)
+    if errors:
+        more = f"; and {len(errors) - 5} more" if len(errors) > 5 else ""
+        raise HTTPException(status_code=400, detail="; ".join(errors[:5]) + more)
 
 
 @router.post("", status_code=201)
@@ -878,7 +932,6 @@ def _adopt_first_own_resume(db, resume) -> None:
 @router.post("/copy")
 def copy_resume_for_job(body: dict, db: Session = Depends(get_db)):
     """Copy a base resume for a job — no LLM, just exact copy with tracer links."""
-    import json as _json
     base_resume_id = body.get("base_resume_id")
     job_id = body.get("job_id")
     if not base_resume_id or not job_id:
@@ -895,7 +948,7 @@ def copy_resume_for_job(body: dict, db: Session = Depends(get_db)):
         job_id=job.id,
         template=base.template,
         page_format=base.page_format,
-        json_data=_json.loads(_json.dumps(base.json_data or {})),
+        json_data=without_run_state(base.json_data),
     )
     db.add(copy)
     db.commit()
@@ -1016,6 +1069,17 @@ def _with_notes(prompt: str, notes: str | None) -> str:
         return prompt
     body = notes.strip().replace("<<<", "< < <").replace(">>>", "> > >")
     return f"{prompt}\n\n{_TAILOR_NOTES_RULES}\n<<<CANDIDATE NOTES>>>\n{body}\n<<<END CANDIDATE NOTES>>>"
+
+
+def _with_custom_sections(prompt: str, text: str) -> str:
+    """The tailor prompt with the résumé's custom sections as context, or unchanged when there
+    are none. The reply format has no place for them, and the merge would not take one."""
+    if not text:
+        return prompt
+    body = text.replace("<<<", "< < <").replace(">>>", "> > >")
+    return (f"{prompt}\n\nThe resume also has the sections below. They stay as they are: use them as facts "
+            f"about the candidate, do not rewrite or return them.\n<<<OTHER RESUME SECTIONS>>>\n{body}\n"
+            "<<<END OTHER RESUME SECTIONS>>>")
 
 
 def _persist_job_description(job_id, description: str) -> None:
@@ -1147,11 +1211,8 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                 logger.error(f"Tailor: job {job_id} has no usable description")
                 raise RuntimeError(f"Tailor: job {job_id} has no usable description")
 
-        resume_sections = {
-            "summary": base_data.get("summary", ""),
-            "experience": list(base_data.get("experience", []) or []),
-            "skills": dict(base_data.get("skills", {}) or {}),
-        }
+        # Visible sections only: a hidden one is neither sent nor rewritten.
+        resume_sections, custom_sections = prompt_sections(base_data)
 
         # Persona is NOT auto-merged into Resume-as-base tailoring: Resume-as-base uses
         # only the base resume's bullets (predictable length); Persona-as-base uses the full pool via persona_tailor_prompt.
@@ -1163,7 +1224,7 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
         from backend.analyzer.grounding_rules import tailor_grounding
         from backend.analyzer.prompt_fence import fence
         prompt = prompt.replace("{job_description}", fence(jd_text[:TAILOR_JD_MAX], "JOB POSTING"))
-        prompt = _with_notes(prompt, notes)
+        prompt = _with_notes(_with_custom_sections(prompt, custom_sections), notes)
 
         system = (
             "You are an expert resume tailor. Rewrite the resume so it reads as written "
@@ -1199,33 +1260,20 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                 llm_result = parse_model_json(raw)
                 break
             except _json.JSONDecodeError as e:
-                logger.error(f"Tailor JSON parse failed (attempt {attempt}/2): {e}. Raw: {raw[:500]}")
+                logger.error(f"Tailor JSON parse failed (attempt {attempt}/2): {e} ({len(raw)} characters)")
                 if attempt == 2:
                     raise ModelReplyError(UNPARSEABLE_MESSAGE)
 
-        tailored_data = _json.loads(_json.dumps(base_data))
-        if "summary" in llm_result:
-            tailored_data["summary"] = llm_result["summary"]
-        if "experience" in llm_result:
-            llm_exp = llm_result["experience"]
-            base_exp = tailored_data.get("experience", [])
-            for i, llm_job in enumerate(llm_exp):
-                if i < len(base_exp):
-                    base_exp[i]["bullets"] = llm_job.get("bullets", base_exp[i].get("bullets", []))
-                    if llm_job.get("suggested_bullets"):
-                        base_exp[i]["suggested_bullets"] = llm_job["suggested_bullets"]
-                    if llm_job.get("description") is not None:
-                        base_exp[i]["description"] = llm_job["description"]
-            tailored_data["experience"] = base_exp
-        if "skills" in llm_result:
-            tailored_data["skills"] = llm_result["skills"]
+        # The reply rewrites text; the facts stay the résumé's own (tailor_merge). base_data is not changed.
+        tailored_data, review = merge_tailored(base_data, llm_result, notes)
+        if review:
+            logger.info("Tailor: %d claim(s) of the reply need the user's confirmation", len(review))
 
         # A copy tailored from a pasted description has no Job row, so keep the text
         # it was written against on the copy under an "_"-prefixed key, which _render_html and the editors ignore.
         if not job_id and jd_text:
             tailored_data["_tailor_context"] = {"job_description": jd_text[:TAILOR_JD_MAX], "source": "freeform"}
         # The notes stay on the copy, so a re-tailor of it can start from them.
-        tailored_data.pop("_tailor_notes", None)
         if notes:
             tailored_data["_tailor_notes"] = notes
 
@@ -1244,6 +1292,9 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                 json_data=tailored_data,
             )
             db.add(tailored)
+            db.flush()
+            # The text the copy started from, so its editor can go back to it.
+            resume_versions.snapshot(db, tailored, resume_versions.TAILOR, json_data=without_run_state(base_data))
             db.commit()
             db.refresh(tailored)
             tailored_id = str(tailored.id)
@@ -1281,6 +1332,123 @@ async def _tailor_impl(base_resume_id: str, job_id: str | None, job_description_
                 + (f" - {chain_depth} score chained" if chain_depth and job_id else ""))
 
 
+# ── Tailoring prompt status ─────────────────────────────────────────────────
+
+_INVITES_INVENTION_RE = re.compile(
+    r"\bmay\s+invent\b|\bpossibly\s+invented\b|\binvent\s+(?:realistic|believable|plausible)\b"
+    r"|\bplausible\b[^.\n]{0,40}\b(?:bullets?|gap-fillers?|metrics?)\b", re.IGNORECASE)
+
+
+@router.get("/tailor-prompt-status")
+def tailor_prompt_status(db: Session = Depends(get_db)):
+    """Whether the tailoring prompts this account uses are its own text, and whether one still
+    asks the model to make facts up, as the default did before. A stored prompt is never
+    rewritten: Settings can offer a reset to the default (GET /api/settings/defaults). `prompts`
+    has both; the top level repeats the one to look at first."""
+    from backend.seed import DEFAULT_SETTINGS
+    prompts = []
+    for key in ("cv_tailor_prompt", "persona_tailor_prompt"):
+        text = (get_setting(db, key) or "").strip()
+        prompts.append({"key": key, "customised": bool(text) and text != DEFAULT_SETTINGS[key][0].strip(),
+                        "invites_invention": _INVITES_INVENTION_RE.search(text) is not None})
+    return {**max(prompts, key=lambda p: (p["invites_invention"], p["customised"])), "prompts": prompts}
+
+
+# ── Backup ──────────────────────────────────────────────────────────────────
+
+@router.get("/export")
+def export_resumes(ids: Optional[str] = None, versions: bool = False, db: Session = Depends(get_db)):
+    """Résumés as one JSON backup file: all of them, or `ids` (comma-separated). `versions=true`
+    adds their earlier versions. POST /resumes/import reads the file back."""
+    q = db.query(Resume)
+    if ids is not None:
+        wanted = [uuid_filter(i.strip(), "ids") for i in ids.split(",") if i.strip()]
+        if not wanted:
+            raise HTTPException(status_code=422, detail="ids is empty")
+        q = q.filter(Resume.id.in_(wanted))
+    # Bases first, so that the file reads in the order it is made.
+    rows = q.order_by(Resume.is_base.desc(), Resume.created_at, Resume.id).all()
+    if ids is not None and len(rows) < len(set(wanted)):
+        raise HTTPException(status_code=404, detail="Resume not found")
+    if len(rows) > BACKUP_MAX_RESUMES:
+        raise HTTPException(status_code=400, detail=f"A backup holds {BACKUP_MAX_RESUMES} résumés at most, and this one "
+                                                    f"would have {len(rows)}. Choose them with ids.")
+    kept = []
+    if versions:
+        kept = (db.query(ResumeVersion).filter(ResumeVersion.resume_id.in_([r.id for r in rows]))
+                .order_by(ResumeVersion.created_at.desc(), ResumeVersion.id.desc()).all())
+    content = json.dumps(export_document(rows, kept), ensure_ascii=False, indent=1)
+    if len(content.encode("utf-8", "surrogatepass")) > BACKUP_MAX_BYTES:
+        raise HTTPException(status_code=400, detail=f"This backup would be over {BACKUP_MAX_BYTES // 1024 // 1024} MB, the most an "
+                                                    "import takes. Choose fewer résumés, or leave out the versions.")
+    return Response(
+        content=content,
+        media_type="application/json",
+        headers={"Content-Disposition": _content_disposition(f"jobnavigator-resumes-{utcnow():%Y-%m-%d}", "json")})
+
+
+@router.post("/import")
+def import_resumes(body: dict, db: Session = Depends(get_db)):
+    """Create résumés from a backup: {"document": <the file>, "dry_run": true | false}. Nothing
+    that exists is changed. The reply lists each résumé with its warnings and errors; a résumé
+    with an error stops the whole import, so `ok` is false and nothing is created. `dry_run`
+    gives the same reply without creating anything."""
+    dry_run = body.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise HTTPException(status_code=400, detail="dry_run must be true or false")
+
+    def check_json(value) -> Optional[str]:
+        try:
+            checked_json_data(value)
+        except HTTPException as error:
+            return str(error.detail)
+        except ValueError:   # a lone surrogate cannot be stored
+            return "The content holds text that cannot be stored"
+        return None
+
+    try:
+        result = import_document(db, body.get("document"), templates=list(template_paths(TEMPLATES_DIR)),
+                                 default_template=_default_template_id(db), check_json=check_json, dry_run=dry_run)
+    except BackupError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if result["created"]:
+        db.commit()
+        first_base = next((r["id"] for r in result["resumes"] if r["is_base"]), None)
+        if first_base:
+            _adopt_first_own_resume(db, get_owned(db, Resume, first_base))
+    return result
+
+
+# ── Versions ────────────────────────────────────────────────────────────────
+
+@router.get("/{resume_id}/versions")
+def list_resume_versions(resume_id: str, db: Session = Depends(get_db)):
+    """The earlier states kept of a résumé, newest first, without their content."""
+    return resume_versions.list_versions(db, get_owned_or_404(db, Resume, resume_id))
+
+
+@router.post("/{resume_id}/versions/{version_id}/restore")
+def restore_resume_version(resume_id: str, version_id: str, db: Session = Depends(get_db)):
+    """Put an earlier state back: content, template and paper size. The present state is kept as
+    a version first, so a restore can be undone the same way."""
+    resume = get_owned_or_404(db, Resume, resume_id)
+    version = get_owned(db, ResumeVersion, version_id)
+    if version is None or version.resume_id != resume.id:
+        raise HTTPException(status_code=404, detail="Version not found")
+    # Read before the snapshot: at the cap, it may be the oldest one and go.
+    json_data, template, page_format = version.json_data or {}, version.template, version.page_format
+    resume_versions.snapshot(db, resume, resume_versions.RESTORE)
+    resume.json_data = json.loads(json.dumps(json_data))
+    flag_modified(resume, "json_data")
+    if template in template_paths(TEMPLATES_DIR):
+        resume.template = template
+    resume.page_format = page_format or resume.page_format
+    resume.updated_at = utcnow()
+    db.commit()
+    db.refresh(resume)
+    return _resume_to_dict(resume, include_json_data=True)
+
+
 @router.get("/{resume_id}")
 def get_resume(resume_id: str, db: Session = Depends(get_db)):
     """Get a single resume with its full json_data."""
@@ -1292,7 +1460,10 @@ def get_resume(resume_id: str, db: Session = Depends(get_db)):
 
 @router.patch("/{resume_id}")
 def update_resume(resume_id: str, body: dict, db: Session = Depends(get_db)):
-    """Update resume fields (partial); accepts any subset of name/is_base/parent_id/job_id/template/page_format/json_data."""
+    """Update resume fields (partial); accepts any subset of name/is_base/parent_id/job_id/template/page_format/json_data.
+
+    `snapshot: true` keeps the stored state as a version first (GET .../versions), for a step that
+    replaces content, such as applying a tailoring review; `reason` names the step (default "review")."""
     resume = db.query(Resume).filter(Resume.id == resume_id).first()
     if not resume:
         raise HTTPException(status_code=404, detail="Resume not found")
@@ -1314,6 +1485,13 @@ def update_resume(resume_id: str, body: dict, db: Session = Depends(get_db)):
         body["parent_id"] = owned_id_or_404(db, Resume, body["parent_id"], "Parent resume not found")
     if "job_id" in body:
         body["job_id"] = owned_id_or_404(db, Job, body["job_id"])
+    snapshot, reason = body.get("snapshot", False), body.get("reason", resume_versions.REVIEW)
+    if not isinstance(snapshot, bool):
+        raise HTTPException(status_code=400, detail="snapshot must be true or false")
+    if snapshot:
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > resume_versions.REASON_MAX:
+            raise HTTPException(status_code=400, detail=f"reason must be text of at most {resume_versions.REASON_MAX} characters")
+        resume_versions.snapshot(db, resume, reason.strip())
     for key, value in body.items():
         if key in allowed:
             setattr(resume, key, value)
@@ -1496,10 +1674,7 @@ async def export_pdf(resume_id: str, template: Optional[str] = None, format: Opt
             header_template="<span></span>",
             footer_template=_footer_html_template(footer_text),
         )
-        # Count pages (rough estimate from PDF byte boundaries)
-        page_count = pdf_bytes.count(b"/Type /Page") - pdf_bytes.count(b"/Type /Pages")
-        if page_count < 1:
-            page_count = 1
+        page_count, last_page_fill = _pdf_pages(pdf_bytes)
     except Exception as e:
         logger.error(f"PDF generation failed: {e}")
         raise HTTPException(status_code=500, detail=f"PDF generation failed: {str(e)}")
@@ -1510,12 +1685,37 @@ async def export_pdf(resume_id: str, template: Optional[str] = None, format: Opt
     }
     if page_count > 1:
         headers["X-Warning"] = f"Resume is {page_count} pages - consider trimming to 1 page"
+        if last_page_fill is not None:
+            headers["X-Last-Page-Fill"] = str(last_page_fill)
 
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers=headers,
     )
+
+
+def _pdf_pages(pdf_bytes: bytes) -> tuple[int, Optional[int]]:
+    """(pages, how far down the text of the last page reaches in percent). The percentage is None
+    for a one-page or unreadable PDF; the count then falls back to the page objects in the file."""
+    try:
+        import pypdfium2   # comes with pdfplumber, and reads a page in milliseconds
+        pdf = pypdfium2.PdfDocument(pdf_bytes)
+        try:
+            pages = len(pdf)
+            if pages < 2:
+                return max(1, pages), None
+            last = pdf[pages - 1]
+            height, text = last.get_height(), last.get_textpage()
+            # From the page's foot up. The bottom margin (0.45in and more) holds the footer line.
+            boxes = [text.get_charbox(i) for i in range(text.count_chars())]
+            foot = min((low for _, low, _, top in boxes if top > max(low, 32)), default=height)
+            return pages, round(100 * (height - foot) / height)
+        finally:
+            pdf.close()
+    except Exception as error:   # noqa: BLE001 — a count must never fail the download
+        logger.info("Could not read the pages of a rendered PDF: %s", type(error).__name__)
+    return max(1, pdf_bytes.count(b"/Type /Page") - pdf_bytes.count(b"/Type /Pages")), None
 
 
 def _resume_download_name(db: Session, resume: "Resume") -> str:
@@ -1622,9 +1822,8 @@ def _docx_href(url) -> Optional[str]:
 
 
 def _build_docx(json_data: dict, fmt: str, footer_text: str = "") -> bytes:
-    """An editable, template-neutral Word résumé from the résumé's JSON sections, in the
-    PDF templates' order: header, summary, experience, skills, education, projects,
-    publications."""
+    """An editable, template-neutral Word résumé: the header, then the same sections as the PDF,
+    in the same order and under the same headings (resume_document.printable)."""
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
     from docx.opc.constants import RELATIONSHIP_TYPE as RT
@@ -1632,7 +1831,7 @@ def _build_docx(json_data: dict, fmt: str, footer_text: str = "") -> bytes:
     from docx.oxml.ns import qn
     from docx.shared import Emu, Inches, Pt, RGBColor
 
-    data = _xml_safe(json_data or {})
+    data, sections = map(_xml_safe, resume_document.printable(json_data))
     footer_text = _xml_safe(footer_text or "")
     doc = Document()
     page = doc.sections[0]
@@ -1699,8 +1898,47 @@ def _build_docx(json_data: dict, fmt: str, footer_text: str = "") -> bytes:
         for bullet in item.get("bullets") or []:
             runs(doc.add_paragraph(style="List Bullet"), bullet)
 
-    def items(key):
-        return [i for i in (data.get(key) or []) if isinstance(i, dict)]
+    def experience(section):
+        for job in data["experience"]:
+            row(f"{job.get('title') or ''}{' at ' + str(job['company']) if job.get('company') else ''}", job["date"])
+            if job.get("location"):
+                doc.add_paragraph(str(job["location"]))
+            details(job)
+
+    def skills(section):
+        for label, value in data["skills"].items():
+            paragraph = doc.add_paragraph()
+            if label:
+                runs(paragraph, f"{label}: ", bold=True)
+            runs(paragraph, value)
+
+    def education(section):
+        for school in data["education"]:
+            row(school.get("school") or "", school.get("location") or "")
+            if school.get("degree"):
+                runs(doc.add_paragraph(), school["degree"])
+
+    def works(section):
+        for item in data[section["id"]]:
+            row(item.get("name") or item.get("title") or "")
+            if item.get("url"):
+                link(doc.add_paragraph(), str(item["url"]), item["url"])
+            details(item)
+
+    def custom(section):
+        for item in section["entries"]:
+            if item["type"] == "text":
+                runs(doc.add_paragraph(), item["text"])
+                continue
+            if item.get("title") or item.get("date"):
+                row(item["title"], item["date"])
+            place = " | ".join(x for x in (item.get("subtitle"), item.get("location")) if x)
+            if place:
+                runs(doc.add_paragraph(), place)
+            details(item)
+
+    write = {"summary": lambda section: runs(doc.add_paragraph(), data["summary"]), "experience": experience,
+             "skills": skills, "education": education, "projects": works, "publications": works}
 
     name = doc.add_paragraph().add_run(candidate)
     name.bold = True
@@ -1718,43 +1956,14 @@ def _build_docx(json_data: dict, fmt: str, footer_text: str = "") -> bytes:
             else:
                 runs(contact, item.get("text"))
 
-    if data.get("summary"):
-        runs(doc.add_paragraph(), data["summary"])
-    if items("experience"):
-        doc.add_heading("Experience", level=2)
-        for job in items("experience"):
-            row(f"{job.get('title') or ''}{' at ' + str(job['company']) if job.get('company') else ''}",
-                job.get("date") or job.get("dates") or "")
-            if job.get("location"):
-                doc.add_paragraph(str(job["location"]))
-            details(job)
-    skills = data.get("skills")
-    if skills:
-        if isinstance(skills, dict):
-            pairs = list(skills.items())
-        else:
-            pairs = [(s.get("category"), s.get("items")) for s in skills if isinstance(s, dict)]
-        if pairs:
-            doc.add_heading("Skills", level=2)
-            for label, value in pairs:
-                paragraph = doc.add_paragraph()
-                if label:
-                    runs(paragraph, f"{label}: ", bold=True)
-                runs(paragraph, ", ".join(map(str, value)) if isinstance(value, list) else value)
-    if items("education"):
-        doc.add_heading("Education", level=2)
-        for education in items("education"):
-            row(education.get("school") or "", education.get("location") or "")
-            if education.get("degree"):
-                runs(doc.add_paragraph(), education["degree"])
-    for key, title in (("projects", "Projects"), ("publications", "Publications")):
-        if items(key):
-            doc.add_heading(title, level=2)
-            for item in items(key):
-                row(item.get("name") or item.get("title") or "")
-                if item.get("url"):
-                    link(doc.add_paragraph(), str(item["url"]), item["url"])
-                details(item)
+    for section in sections:
+        if section["kind"] == "builtin" and not data.get(section["id"]):
+            continue
+        # The summary opens the résumé without a heading, unless the user named or moved it.
+        plain = section["id"] == "summary" and section["first"] and not section["custom_label"]
+        if section["label"] and not plain:
+            doc.add_heading(section["label"], level=2)
+        write.get(section["id"], custom)(section)
 
     output = io.BytesIO()
     doc.save(output)
@@ -1851,7 +2060,7 @@ async def parse_resume_pdf(pdf_bytes: bytes, db: Session) -> dict:
         try:
             return _parse_model_json(raw_response)
         except json.JSONDecodeError as e:
-            logger.error(f"LLM returned invalid JSON for PDF import: {e}\nRaw: {raw_response[:500]}")
+            logger.error(f"LLM returned invalid JSON for PDF import: {e} ({len(raw_response)} characters)")
             raise HTTPException(status_code=422, detail="LLM returned invalid JSON. Try again or enter data manually.")
     except HTTPException:
         raise
