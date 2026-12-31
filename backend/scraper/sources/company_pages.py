@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from backend.models.db import (
     SessionLocal, Company, Job, ScrapeLog, get_existing_external_ids,
 )
+from backend.redact import scrub
 from backend.scraper._shared.browser import _get_browser, _new_page, _close_page, guarded_goto
 from backend.scraper._shared.filters import _apply_company_filters
 from backend.scraper._shared.dedup import make_external_id, make_content_hash, mark_ignored, _normalize_url
@@ -140,7 +141,7 @@ def record_company_scrape_log(company_id, company_name: str, result: dict, db=No
             company_id=company_id,
             jobs_found=result.get("jobs_found", 0),
             new_jobs=result.get("new_jobs", 0),
-            error=result.get("error"),
+            error=scrub(result.get("error")),   # a saved address can carry a login
             is_warning=is_warning,
             duration_seconds=result.get("duration", 0),
             run_id=run_id,
@@ -207,8 +208,9 @@ async def _fetch_postings(company, target_urls: list, browser) -> tuple[list, li
                     seen_urls.add(j["url"])
                     unique_jobs.append(j)
         except Exception as e:
-            logger.warning(f"Scrape error on {target_url}: {e}")
-            url_errors.append(f"{target_url}: {type(e).__name__}: {e}")
+            message = scrub(f"{target_url}: {type(e).__name__}: {e}")
+            logger.warning(f"Scrape error on {message}")
+            url_errors.append(message)
     return unique_jobs, url_errors
 
 
@@ -458,12 +460,13 @@ async def scrape_single_career_page(company: Company, shared_browser=None,
     except Exception as e:
         duration = time.time() - start_time
         ats_label = _ats_labels_for(target_urls)
-        logger.error(f"{company_name} ({ats_label}) scrape failed: {e}")
+        error = scrub(e)
+        logger.error(f"{company_name} ({ats_label}) scrape failed: {error}")
 
         from backend.activity import log_activity
-        log_activity("scrape", f"{company_name} ({ats_label}) failed: {e}", company=company_name)
+        log_activity("scrape", f"{company_name} ({ats_label}) failed: {error}", company=company_name)
 
-        return {"jobs_found": 0, "new_jobs": 0, "error": str(e), "duration": duration}
+        return {"jobs_found": 0, "new_jobs": 0, "error": error, "duration": duration}
     finally:
         if own_browser:
             if browser:

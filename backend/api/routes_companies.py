@@ -11,6 +11,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from backend.models.db import get_db, Company, Job, Application, ScrapeLog, is_acknowledged
 from backend.accounts.settings import default_resume_ids as _default_resume_ids
+from backend.redact import scrub
 
 logger = logging.getLogger("jobnavigator.companies")
 
@@ -191,7 +192,7 @@ def list_companies(
             application_count=app_count,
             h1b=h1b_map.get((c.name or "").strip().lower()),
             open_jobs=open_jobs, open_jobs_week=open_week, avg_fit=avg_fit,
-            last_error=(ll.error if ll else None),
+            last_error=(scrub(ll.error) if ll else None),
             last_run_warning=(bool(ll.is_warning) if ll else False),
             last_run_at=(ll.ran_at.isoformat() if (ll and ll.ran_at) else None),
             warning_acknowledged=is_acknowledged(

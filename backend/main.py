@@ -1857,6 +1857,7 @@ def get_scrape_log(
 ):
     """Raw scrape run history with per-search/company details, including per-board `source_breakdown`; optionally filtered to errored or 0-result (warning) runs."""
     from backend.models.db import ScrapeLog
+    from backend.redact import scrub
     db = SessionLocal()
     try:
         q = db.query(ScrapeLog)
@@ -1873,7 +1874,8 @@ def get_scrape_log(
                 "source": log.source,
                 "jobs_found": log.jobs_found,
                 "new_jobs": log.new_jobs,
-                "error": log.error,
+                "error": scrub(log.error),   # rows from before errors were scrubbed when written
+                "stopped": bool((log.query_breakdown or {}).get("stopped")),
                 "is_warning": log.is_warning,
                 "duration_seconds": log.duration_seconds,
                 # Per-board {seen, new, error?} — without it a run whose ZipRecruiter
@@ -1933,6 +1935,7 @@ def get_failing_entities(window: Annotated[int, Query(ge=1, le=100)] = 3):
     (R4-T1-10).
     """
     from backend.models.db import ScrapeLog, Company, Search, is_acknowledged
+    from backend.redact import scrub
     from backend.scraper.orchestrator import empty_sources, source_errors, source_label
     db = SessionLocal()
     try:
@@ -1953,7 +1956,7 @@ def get_failing_entities(window: Annotated[int, Query(ge=1, le=100)] = 3):
                     ) + " on the last run"
             if len(recent) < window or not all(r.error or r.is_warning for r in recent):
                 return None
-            err = next((r.error for r in recent if r.error), None)
+            err = scrub(next((r.error for r in recent if r.error), None))
             if err:
                 return err[:160]
             # is_warning also covers "one board returned nothing while the others

@@ -12,6 +12,7 @@ from typing import Optional
 from backend.accounts.context import current_account, owner_account_id, owner_context, owner_unlocked
 from backend.models.db import SessionLocal, JobRun
 from backend.accounts.settings import get_setting
+from backend.redact import scrub
 
 logger = logging.getLogger("jobnavigator.monitor")
 
@@ -300,11 +301,12 @@ _DRIVER_PREFIX_RE = re.compile(r"^\((?:\w+\.)+(\w+)\)\s*")
 
 
 def sanitize_run_error(error: Optional[str]) -> Optional[str]:
-    """Return the message of a run error without the SQL, the parameters or the driver module path."""
+    """Return the message of a run error without the SQL, the parameters, the driver module path
+    or any credential in it (a login in an address, a key a provider repeats)."""
     if error is None:
         return None
     text = str(error).split(_SQL_BLOCK, 1)[0].strip()
-    text = _DRIVER_PREFIX_RE.sub(r"\1: ", text)
+    text = scrub(_DRIVER_PREFIX_RE.sub(r"\1: ", text))
     if len(text) > MAX_RUN_ERROR_CHARS:
         text = text[:MAX_RUN_ERROR_CHARS].rstrip() + "..."
     return text or None
@@ -626,7 +628,7 @@ def _finish_job_run(run_id: uuid.UUID, status: str, result_summary: Optional[str
             # SQLite (tests) hands back naive datetimes; treat them as UTC
             started = run.started_at if run.started_at.tzinfo else run.started_at.replace(tzinfo=timezone.utc)
             run.duration_seconds = round((now - started).total_seconds(), 1)
-            run.result_summary = result_summary
+            run.result_summary = scrub(result_summary)
             run.error = sanitize_run_error(error)
             if created:
                 run.meta = {**(run.meta or {}), "created": created}
@@ -799,7 +801,7 @@ def launch_background(
             _finish_job_run(run_id, "failed" if reason else "completed", summary, reason,
                             running_job.created)
         except Exception as e:
-            logger.error(f"Background job {job_type} failed: {e}")
+            logger.error(f"Background job {job_type} failed: {scrub(e)}")
             running_job.error = sanitize_run_error(str(e)) or "The run failed"
             _finish_job_run(run_id, "failed", None, str(e))
         finally:

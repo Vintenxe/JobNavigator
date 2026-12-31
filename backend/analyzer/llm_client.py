@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from backend.models.db import SessionLocal
 from backend.accounts.settings import get_setting
 from backend.config import read_secret
+from backend.redact import scrub
 
 logger = logging.getLogger("jobnavigator.llm")
 
@@ -143,18 +144,18 @@ async def call_llm(prompt: str, system: str, max_tokens: int = 1200,
         except Exception as e:
             last_primary_err = e
             if isinstance(e, NonRetryableLLMError):
-                logger.warning(f"LLM primary failed, not retrying: {e}")
+                logger.warning(f"LLM primary failed, not retrying: {scrub(e)}")
                 break
             asked = _retry_after(e) or 0
             if asked > MAX_RETRY_AFTER:
-                logger.warning(f"LLM primary asks to wait {asked:.0f}s, not retrying: {e}")
+                logger.warning(f"LLM primary asks to wait {asked:.0f}s, not retrying: {scrub(e)}")
                 break
             if attempt < MAX_ATTEMPTS:
                 wait = max(BACKOFF_BASE ** attempt, asked)  # 2, 4, 8
-                logger.warning(f"LLM primary attempt {attempt}/{MAX_ATTEMPTS} failed: {e}, retrying in {wait}s")
+                logger.warning(f"LLM primary attempt {attempt}/{MAX_ATTEMPTS} failed: {scrub(e)}, retrying in {wait}s")
                 await asyncio.sleep(wait)
             else:
-                logger.warning(f"LLM primary exhausted {MAX_ATTEMPTS} attempts: {e}")
+                logger.warning(f"LLM primary exhausted {MAX_ATTEMPTS} attempts: {scrub(e)}")
 
     # Try fallback with retries
     if fallback_provider and fallback_model:
@@ -171,18 +172,18 @@ async def call_llm(prompt: str, system: str, max_tokens: int = 1200,
             except Exception as e:
                 last_fallback_err = e
                 if isinstance(e, NonRetryableLLMError):
-                    logger.error(f"LLM fallback failed, not retrying: {e}")
+                    logger.error(f"LLM fallback failed, not retrying: {scrub(e)}")
                     break
                 asked = _retry_after(e) or 0
                 if asked > MAX_RETRY_AFTER:
-                    logger.error(f"LLM fallback asks to wait {asked:.0f}s, not retrying: {e}")
+                    logger.error(f"LLM fallback asks to wait {asked:.0f}s, not retrying: {scrub(e)}")
                     break
                 if attempt < MAX_ATTEMPTS:
                     wait = max(BACKOFF_BASE ** attempt, asked)
-                    logger.warning(f"LLM fallback attempt {attempt}/{MAX_ATTEMPTS} failed: {e}, retrying in {wait}s")
+                    logger.warning(f"LLM fallback attempt {attempt}/{MAX_ATTEMPTS} failed: {scrub(e)}, retrying in {wait}s")
                     await asyncio.sleep(wait)
                 else:
-                    logger.error(f"LLM fallback exhausted {MAX_ATTEMPTS} attempts: {e}")
+                    logger.error(f"LLM fallback exhausted {MAX_ATTEMPTS} attempts: {scrub(e)}")
 
         raise RuntimeError(
             f"Both LLM providers failed after {MAX_ATTEMPTS} attempts each. "

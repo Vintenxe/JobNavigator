@@ -167,7 +167,7 @@ async def classify_email_llm(from_header: str, subject: str, body: str, active_a
         result = json.loads(text)
 
         if not isinstance(result.get("confidence"), (int, float)):
-            logger.warning(f"Email LLM: missing/invalid confidence in response: {raw[:200]}")
+            logger.warning(f"Email LLM: missing/invalid confidence in response ({len(raw)} characters)")
             return None
         if result.get("status") not in ("interview", "offer", "rejected", "no_change"):
             logger.warning(f"Email LLM: invalid status '{result.get('status')}' in response")
@@ -182,7 +182,7 @@ async def classify_email_llm(from_header: str, subject: str, body: str, active_a
         return result
 
     except json.JSONDecodeError as e:
-        logger.warning(f"Email LLM: failed to parse JSON: {e}. Raw: {raw[:300]}")
+        logger.warning(f"Email LLM: failed to parse JSON: {e} ({len(raw)} characters)")
         return None
     except Exception as e:
         logger.warning(f"Email LLM classification failed: {e}")

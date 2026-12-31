@@ -81,7 +81,7 @@ def _render_html(json_data: dict, template_name: str, page_format: str) -> str:
     from markupsafe import Markup
 
     from backend.api.routes_resumes import (
-        _TEMPLATE_NAME_RE, _load_template_fonts, _render_safe_links, resolve_template_dir, template_paths,
+        _TEMPLATE_NAME_RE, _as_text, _html_safe, _load_template_fonts, _render_safe_links, resolve_template_dir, template_paths,
     )
 
     # A stored name that is not a letter template on this install (a résumé-only one such
@@ -94,10 +94,8 @@ def _render_html(json_data: dict, template_name: str, page_format: str) -> str:
     template_dir = resolve_template_dir(template_name, TEMPLATES_DIR)
 
     env = Environment(loader=FileSystemLoader(str(template_dir)))
-    env.filters['bold'] = lambda text: Markup(
-        _re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>',
-                _re.sub(r'[<>&]', lambda m: {'<': '&lt;', '>': '&gt;', '&': '&amp;'}[m.group()], text or ''))
-    )
+    env.filters['bold'] = lambda text: Markup(_re.sub(
+        r'\*\*(.+?)\*\*', r'<b>\1</b>', text if isinstance(text, Markup) else _html_safe(_as_text(text))))
     template = env.get_template("template.html.j2")
 
     fonts = _load_template_fonts(str(template_dir / "fonts"))
@@ -109,7 +107,14 @@ def _render_html(json_data: dict, template_name: str, page_format: str) -> str:
         if not isinstance(content.get(part), dict):
             content[part] = dict(_EMPTY_LETTER[part])
         content[part] = {**_EMPTY_LETTER[part], **content[part]}
-    return template.render(**_render_safe_links(content), page_format=page_format, fonts=fonts)
+    paragraphs = content["body_paragraphs"]
+    paragraphs = [paragraphs] if isinstance(paragraphs, str) else paragraphs if isinstance(paragraphs, list) else []
+    content["body_paragraphs"] = [_as_text(p) for p in paragraphs]
+    content["header"]["name"] = _as_text(content["header"]["name"])
+    # The templates print text as it is, so it is made safe here, as for a résumé: a "<" or "&"
+    # typed or written by a model prints as that character and is never markup.
+    content = _html_safe(_render_safe_links({k: v for k, v in content.items() if k not in ("page_format", "fonts")}))
+    return template.render(**content, page_format=page_format, fonts=fonts)
 
 
 # The sections a new letter has (frontend CoverLetterEditor.jsx EMPTY): what a template may read.
@@ -509,16 +514,18 @@ async def _generate_inner(resume_id, job_id, voice, length, template, page_forma
         body.pop("_usage", None)  # superseded by _llm; keep the dict clean
 
     # Assemble json_data: header from resume, recipient/date from job/company
-    header = resume_data.get("header", {})
+    header = resume_data.get("header")
+    header = header if isinstance(header, dict) else {}   # null after some imports
+    items = header.get("contact_items")
     today = date.today().strftime("%B %d, %Y")
     json_data = {
-        "header": {"name": header.get("name", ""), "contact_items": header.get("contact_items", [])},
+        "header": {"name": header.get("name") or "", "contact_items": items if isinstance(items, list) else []},
         "recipient": {"company": job_company or "", "manager": "", "address": ""},
         "date": today,
         "greeting": body["greeting"],
         "body_paragraphs": body["body_paragraphs"],
         "closing": body["closing"],
-        "signature": body["signature"] or header.get("name", ""),
+        "signature": body["signature"] or header.get("name") or "",
     }
 
     job_label = f"{job_company} \u2014 {job_title}" if job_company else (job_title or "Job")
