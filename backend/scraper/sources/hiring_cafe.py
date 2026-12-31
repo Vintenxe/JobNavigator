@@ -26,7 +26,8 @@ from backend.analyzer.work_arrangement import HYBRID, ONSITE, REMOTE
 from backend.scraper._shared.html_text import html_to_text
 from backend.models.db import Search
 from backend.scraper._shared import cooldown, job_boards
-from backend.scraper._shared.job_boards import Board, BoardError, annual_usd, employer_apply, make_row, pay_facts
+from backend.scraper._shared.job_boards import (Board, BoardError, NotReadYet, annual_usd, employer_apply, keeping,
+                                                make_row, pay_facts)
 
 _SITE = "https://hiring.cafe"
 SITE_HOSTS = ("hiring.cafe", "hiringcafe.com")
@@ -34,6 +35,7 @@ PAGE_SIZE = 40
 _MAX_PAGES = 13           # 500 results, the most a search may want
 _MAX_DETAILS = 150        # one quick hiring.cafe request each; a broad title search finds ~250 a day
 _GAP = 1.5                # seconds between search pages
+_REFUSED = (403, 429, 503)
 _NEXT_DATA = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 _ARRANGEMENTS = {"remote": REMOTE, "hybrid": HYBRID, "onsite": ONSITE, "on-site": ONSITE}
 
@@ -110,7 +112,7 @@ def excluded_industries(url) -> set:
     query = dict(parse_qsl(urlparse(str(url or "")).query))
     try:
         state = json.loads(query.get("searchState") or "{}")
-    except ValueError:
+    except (ValueError, RecursionError):
         return set()
     names = state.get("excludedIndustries") if isinstance(state, dict) else None
     return {n.strip().lower() for n in names if isinstance(n, str) and n.strip()} if isinstance(names, list) else set()
@@ -126,27 +128,28 @@ async def _list(_client, search: Search, limit: int) -> list:
     if not is_search_url(url):
         raise BoardError("Paste a hiring.cafe search link (https://hiring.cafe/?searchState=...)")
     rows, seen = [], set()
-    async with _session() as session:
-        for page in range(_MAX_PAGES):
-            if page:
-                await asyncio.sleep(_GAP)
-            resp = await session.get(page_url(url, page))
-            if resp.status_code in (403, 429, 503):
-                if rows:
-                    cooldown.refused_by("hiring_cafe", resp, served=True)
-                    break       # keep what the earlier pages gave
-                raise BoardError(f"hiring.cafe refused the request (HTTP {resp.status_code})", resp)
-            if resp.status_code >= 400:
-                raise BoardError(f"HTTP {resp.status_code} from hiring.cafe")
-            props = page_data(resp.text)
-            hits = props.get("ssrHits") or []
-            for hit in hits:
-                row = parse_hit(hit)
-                if row and row["url"] not in seen:
-                    seen.add(row["url"])
-                    rows.append(row)
-            if not hits or props.get("ssrIsLastPage") or len(rows) >= limit:
-                break
+    with keeping(rows):
+        async with _session() as session:
+            for page in range(_MAX_PAGES):
+                if page:
+                    await asyncio.sleep(_GAP)
+                resp = await session.get(page_url(url, page))
+                if resp.status_code in _REFUSED:
+                    if rows:
+                        cooldown.refused_by("hiring_cafe", resp, served=True)
+                        break       # keep what the earlier pages gave
+                    raise BoardError(f"hiring.cafe refused the request (HTTP {resp.status_code})", resp)
+                if resp.status_code >= 400:
+                    raise BoardError(f"HTTP {resp.status_code} from hiring.cafe")
+                props = page_data(resp.text)
+                hits = props.get("ssrHits") or []
+                for hit in hits:
+                    row = parse_hit(hit)
+                    if row and row["url"] not in seen:
+                        seen.add(row["url"])
+                        rows.append(row)
+                if not hits or props.get("ssrIsLastPage") or len(rows) >= limit:
+                    break
     return rows[:limit]
 
 
@@ -162,22 +165,30 @@ async def _detail(_client, row: dict) -> None:
     """The posting's text: hiring.cafe's copy (/api/job-description answers without a sign-in),
     else the employer's page through the ATS readers. hiring.cafe's summary stays when neither
     can be read. Measured 2026-12-05: hiring.cafe had the text of every job tried, the employer
-    readers of 4 in 14 (TCS, Workable, ClearCompany and BambooHR pages gave nothing)."""
-    text = ""
-    if row.get("ref") and not cooldown.waiting(["hiring_cafe"]):
+    readers of 4 in 14 (TCS, Workable, ClearCompany and BambooHR pages gave nothing).
+
+    It is asked also after a page of the search was refused: the two are refused apart. When this
+    request is refused the job waits for the next run (NotReadYet) instead of being stored with
+    the summary for good; after a 429 no other text is asked for in this run."""
+    text, refused = "", None
+    if row.get("ref"):
         try:
             async with _session() as session:
                 resp = await session.get(f"{_SITE}/api/job-description", params={"id": row["ref"]},
                                          headers={"Referer": f"{_SITE}/"})
             if resp.status_code == 200:
                 text = description_of(resp.json())
-            elif resp.status_code == 429:     # the other texts come from the employers' pages
-                cooldown.refused_by("hiring_cafe", resp, served=True)
+            elif resp.status_code in _REFUSED:
+                refused = NotReadYet(f"hiring.cafe refused the job's text (HTTP {resp.status_code})", resp)
         except Exception:
             text = ""
+    if refused is not None and refused.response.status_code == 429:
+        raise refused
     if not text:
         from backend.scraper.ats._descriptions import _fetch_job_description
         text = (await _fetch_job_description(row["url"], job=row) or "").strip()
+        if refused is not None and not text:
+            raise refused
     if text and len(text) > len(row.get("description") or ""):
         row["description"] = text
 

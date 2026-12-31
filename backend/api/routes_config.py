@@ -20,7 +20,7 @@ from pydantic import BaseModel, StrictBool, ValidationError
 from sqlalchemy.orm import Session
 
 from backend.accounts import settings as acct_settings
-from backend.api.routes_searches import SearchCreate, checked_payload
+from backend.api.routes_searches import MAX_DIRECT_URL, SearchCreate, checked_payload
 from backend.models.db import Search, get_db, utcnow
 from backend.redact import HIDDEN, scrub
 from backend.scraper.search_modes import EXTENSION_MODES, get_mode
@@ -153,7 +153,7 @@ def _text_problem(value, limit: int) -> Optional[str]:
 def _field_problem(field: str, value) -> Optional[str]:
     """What the form keeps out by its controls and the API does not check."""
     if isinstance(value, str):
-        problem = _text_problem(value, MAX_NAME if field == "name" else MAX_TEXT)
+        problem = _text_problem(value, {"name": MAX_NAME, "direct_url": MAX_DIRECT_URL}.get(field, MAX_TEXT))
         return f"{field}: {problem}" if problem else None
     if isinstance(value, int) and not isinstance(value, bool) and not 0 <= value <= MAX_NUMBER:
         return f"{field}: must be from 0 to {MAX_NUMBER}"

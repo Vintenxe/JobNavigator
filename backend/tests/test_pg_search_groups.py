@@ -141,3 +141,23 @@ def test_two_runs_that_add_the_same_postings_at_once_store_them_once(owner, boar
     assert db.query(m.Job).count() == 30 and db.query(m.JobSighting).count() == 60
     for session, _ in both:
         session.close()
+
+
+@pytest.mark.asyncio
+async def test_the_health_alert_counts_only_runs_that_asked(owner, monkeypatch):
+    from backend.notifier import telegram
+    from backend.scheduler import check_scrape_health
+    sent = []
+
+    async def alert(message):
+        sent.append(message)
+    monkeypatch.setattr(telegram, "send_system_alert", alert)
+    db = m.SessionLocal()
+    waited = {"totals": {}, "queries": [], "notes": [], "not_asked": True}
+    for source, breakdowns in (("waits", [waited] * 3), ("fails", [None, {"totals": {}}, waited, {"stopped": True}])):
+        for breakdown in breakdowns:
+            db.add(m.ScrapeLog(source=source, jobs_found=0, error="x", query_breakdown=breakdown))
+    db.commit()
+    db.close()
+    await check_scrape_health()
+    assert len(sent) == 1 and "fails" in sent[0] and "waits" not in sent[0]

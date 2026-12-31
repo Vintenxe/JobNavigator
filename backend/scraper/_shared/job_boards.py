@@ -19,6 +19,7 @@ import json
 import logging
 import time
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
@@ -70,9 +71,27 @@ class NoneAsked(BoardError):
 class PartialListing(BoardError):
     """The listing broke off after some pages: `rows` holds what was read, and is used."""
 
-    def __init__(self, message: str, rows: list):
-        super().__init__(message)
+    def __init__(self, message: str, rows: list, response=None):
+        super().__init__(message, response)
         self.rows = rows
+
+
+@contextmanager
+def keeping(rows: list):
+    """Around the paging of a listing: a page that fails after `rows` got some ends the listing
+    with those (PartialListing), so the pages before it are used and count as served."""
+    try:
+        yield
+    except Exception as e:
+        if not rows:
+            raise
+        raise PartialListing(f"{_error_text(e)}. The {len(rows)} jobs read before that were kept", rows,
+                             getattr(e, "response", None)) from None
+
+
+class NotReadYet(BoardError):
+    """A job's text could not be had now, for a reason that says nothing about the job: it waits
+    for the next run, unsaved, even when the listing gave a summary."""
 
 
 @dataclass(frozen=True)
@@ -199,13 +218,15 @@ def _defer_over_budget(fresh: list, breakdown: dict, boards: dict) -> list:
 
 
 def _defer_failed_details(fresh: list, breakdown: dict) -> list:
-    """Drop the rows whose detail query failed and left them with no description: saved
-    empty, scoring would fall back to reading the board's page, which these boards draw by
-    script (Behance), so the text would be the page chrome. They are counted as `deferred`
-    and read again on the next run. A row that kept a listing text (Eluta's feed snippet) stays."""
+    """Drop the rows whose page the board would not give now (`unread`): saved with the listing's
+    text they would never be read again. Drop also those whose detail query failed and left them
+    with no description: saved empty, scoring would fall back to reading the board's page, which
+    these boards draw by script (Behance), so the text would be the page chrome. Both are counted
+    as `deferred` and read again on the next run. Another row that kept a listing text (Eluta's
+    feed snippet) stays."""
     out = []
     for r in fresh:
-        if r.get("detail_error") and not (r.get("description") or "").strip():
+        if r.get("unread") or r.get("detail_error") and not (r.get("description") or "").strip():
             breakdown[r["source"]]["deferred"] = breakdown[r["source"]].get("deferred", 0) + 1
             continue
         out.append(r)
@@ -235,12 +256,12 @@ async def _collect(client: httpx.AsyncClient, search: Search, boards: dict, limi
         if not isinstance(outcome, BaseException):
             cooldown.answered(key)
         else:
-            cooldown.refused_by(key, getattr(outcome, "response", None))
+            cooldown.refused_by(key, getattr(outcome, "response", None), served=isinstance(outcome, PartialListing))
             breakdown[key]["error"] = _error_text(outcome)
             logger.warning(f"{key} for '{search.name}' failed: {breakdown[key]['error']}")
             if not isinstance(outcome, PartialListing):
                 continue
-            outcome = outcome.rows
+            outcome = outcome.rows[:limit]
         breakdown[key]["returned"] = len(outcome)
         for r in outcome:
             r["source"] = key
@@ -253,7 +274,8 @@ async def _collect(client: httpx.AsyncClient, search: Search, boards: dict, limi
 async def _fill_details(client: httpx.AsyncClient, rows: list, boards: dict) -> None:
     """Run the board's detail query for each row that needs one. A row whose query fails
     keeps its listing fields and gets `detail_error`. After a 429 the board's other pages are
-    not asked for; a 403 may be about one page, so only the listing's counts as a refusal."""
+    not asked for, and those rows are `unread`; a 403 may be about one page, so only the
+    listing's counts as a refusal."""
     sem = asyncio.Semaphore(_DETAIL_CONCURRENCY)
     limited = set()
 
@@ -263,15 +285,17 @@ async def _fill_details(client: httpx.AsyncClient, rows: list, boards: dict) -> 
             return
         async with sem:
             if r["source"] in limited:
-                r["detail_error"] = "not asked: the board had just answered HTTP 429"
+                r["detail_error"], r["unread"] = "not asked: the board had just answered HTTP 429", True
                 return
             try:
                 await detail(client, r)
             except Exception as e:
                 response = getattr(e, "response", None)
-                if getattr(response, "status_code", None) == 429 and r["source"] not in limited:
+                too_many = getattr(response, "status_code", None) == 429
+                if too_many and r["source"] not in limited:
                     limited.add(r["source"])
                     cooldown.refused_by(r["source"], response, served=True)
+                r["unread"] = too_many or isinstance(e, NotReadYet)
                 r["detail_error"] = _error_text(e)
                 logger.warning(f"{r['source']} detail failed for {r['url']}: {r['detail_error']}")
     await asyncio.gather(*(one(r) for r in rows))

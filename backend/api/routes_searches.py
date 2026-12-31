@@ -290,8 +290,10 @@ def _checked_direct_url(value) -> None:
 
 
 # The free text of a search is matched, shown and scrubbed on every load, so it has an end. The
-# lists of terms have limits of their own (query_plan).
-_TEXT_LIMITS = {"name": 200, "direct_url": 2000, "search_term": 2000, "location": 200, "job_type": 200,
+# lists of terms have limits of their own (query_plan). An address is longer than other texts: a
+# hiring.cafe link holds every filter, about 700 characters for each place.
+MAX_DIRECT_URL = 16_000
+_TEXT_LIMITS = {"name": 200, "direct_url": MAX_DIRECT_URL, "search_term": 2000, "location": 200, "job_type": 200,
                 "auto_scoring_depth": 200}
 _TEXT_LISTS = ("title_include_keywords", "title_exclude_keywords", "company_filter", "company_exclude")
 _LIST_TEXT_MAX = 2000
