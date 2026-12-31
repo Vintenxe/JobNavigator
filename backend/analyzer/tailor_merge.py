@@ -72,9 +72,9 @@ _MULTIPLIERS = ("dozen", "hundred", "thousand", "million", "billion")
 _TIMES = {"double": 2, "doubled": 2, "doubling": 2, "twice": 2, "twofold": 2,
           "triple": 3, "tripled": 3, "tripling": 3, "threefold": 3, "quadrupled": 4, "tenfold": 10}
 _HALF = ("half", "halved", "halving")
-# A digit inside a name (S3, B2B, OAuth2) is part of the name, not a quantity.
+# A digit inside a name (S3, B2B, OAuth2, K-12) is part of the name, not a quantity.
 _NUMBER_RE = re.compile(
-    r"(?<![A-Za-z\d.])(\d+(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*"
+    r"(?<![A-Za-z\d.])(?<!(?-i:[A-Z])-)(\d+(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*"
     r"(%|percent\b|(?:thousand|million|billion|mm|mn|bn|[kmbx])(?![A-Za-z\d]))?", re.IGNORECASE)
 _WORD_RE = re.compile(r"[a-z]+")
 _TENURE_RE = re.compile(rf"\b(\d{{1,2}}|{'|'.join(_WORDS)})\s*\+?\s*(?:-\s*)?(?:years?|yrs?)\b", re.IGNORECASE)
@@ -136,10 +136,13 @@ def _years_shown(experience) -> int:
 
 # ── Words ────────────────────────────────────────────────────────────────────
 
-def _shown(skill: str, lines: list[set]) -> bool:
+def _shown(skill: str, shown: Evidence, lines: list[set]) -> bool:
     """Whether one line of the résumé holds every word of `skill`. One line, not the whole text:
-    "machine" in one bullet and "learning" in another do not make machine learning."""
+    "machine" in one bullet and "learning" in another do not make machine learning. "Go-live" does
+    not show Go either."""
     words = _terms(skill)
+    if any(word in claims.TOOL_WORDS and not shown.says(word) for word in words) and not (len(words) > 1 and shown.phrase(skill.lower())):
+        return False
     return not words or any(words <= line for line in lines)
 
 
@@ -228,29 +231,35 @@ def _suggestions(value) -> list[str]:
 class _Check:
     """What the résumé and the notes show, and whether a rewritten text stays inside it."""
 
-    def __init__(self, doc: dict, notes: str, posting: str, job_title: str):
+    def __init__(self, doc: dict, notes: str, posting: str, job_title: str, company: str):
         roles = [e for e in doc.get("experience") or [] if isinstance(e, dict)]
         header = doc.get("header")
         self.notes = claims.affirmed(notes)
         sections = flatten({**doc, "experience": []}, contact=False)
-        self.common = Evidence("\n".join([_with_heading(sections), _all_text(header), self.notes]))
-        self._roles = {id(e): Evidence(_role_text(e)) for e in roles}
+        self.common = Evidence("\n".join([_with_heading(sections), self.notes]), person=_all_text(header))
+        self._roles = {id(e): Evidence(_role_text(e), role=True) for e in roles}
         self.everywhere = [self.common, *self._roles.values()]
         self.pending = claims.qualified(sections, "\n".join(_role_text(e) for e in roles), self.notes)
         self._noted = Evidence(self.notes)
-        self.title = job_title or next((line.strip() for line in str(posting or "").splitlines() if line.strip()), "")[:120]
-        self.foreign = claims.posting_names(posting, self.title)
+        self.german = claims.is_german(flatten(doc, contact=False))
+        # A pasted posting has no title of its own; its first line is one, or a sentence about the company.
+        title = job_title or next((line.strip() for line in str(posting or "").splitlines() if line.strip()), "")[:120]
+        self.foreign = claims.posting_names(posting, company=company)
+        # Only the summary opens with the title. A bullet may well begin with "Build" for a Build Engineer.
+        self.aimed_at = claims.posting_names(posting, title, company)
 
     def summary(self, text: str, numbers: set) -> str:
-        return claims.problems(text, self.everywhere, self.everywhere, self.pending, summary=True, title=self.title,
-                               foreign=self.foreign, numbers=_spell(numbers))
+        return claims.problems(text, self.everywhere, self.everywhere, self.pending, summary=True, german=self.german,
+                               foreign=self.aimed_at, numbers=_spell(numbers))
 
     def role(self, role: dict, text: str, numbers: set, source: str) -> str:
         """What the résumé says about the person as a whole (summary, skills, education, added
-        sections) may be used in any role, except a tool, which has to be one of this role."""
+        sections) may be used in any role, except a tool, which has to be one of this role. Only
+        where there is no other role can a tool of the skills not belong to another."""
         own = self._roles[id(role)]
-        return claims.problems(text, [own, self.common], self.everywhere, self.pending, source=source, used=[own, self._noted],
-                               foreign=self.foreign, numbers=_spell(numbers))
+        used = [own, self.common] if len(self._roles) == 1 else [own, self._noted]
+        return claims.problems(text, [own, self.common], self.everywhere, self.pending, source=source, used=used,
+                               german=self.german, foreign=self.foreign, numbers=_spell(numbers))
 
 
 def _role_text(role: dict) -> str:
@@ -274,12 +283,13 @@ def _all_text(value) -> str:
     return "\n".join(_all_text(v) for v in value) if isinstance(value, list) else str(value or "")
 
 
-def merge_tailored(base: dict, reply, notes: str | None = None, *, posting: str = "", job_title: str = "") -> tuple[dict, list[dict]]:
+def merge_tailored(base: dict, reply, notes: str | None = None, *, posting: str = "", job_title: str = "",
+                   company: str = "") -> tuple[dict, list[dict]]:
     """(the tailored document, the review list).
 
     A review item is {kind, where, proposed, kept, reason}: kind is "summary", "bullet",
     "description", "skill" or "role"; `proposed` is the text that was not used and `kept` what the
-    copy has instead (null when nothing took its place). `posting` and `job_title` are what the
+    copy has instead (null when nothing took its place). `posting`, `job_title` and `company` are what the
     copy is written for: they show nothing about the user, but tell a name from an ordinary word."""
     data = without_run_state(base)
     reply = reply if isinstance(reply, dict) else {}
@@ -291,7 +301,7 @@ def merge_tailored(base: dict, reply, notes: str | None = None, *, posting: str 
 
     doc = visible_document(base)
     source = flatten(doc, contact=False)
-    check = _Check(doc, str(notes or ""), posting, job_title)
+    check = _Check(doc, str(notes or ""), posting, job_title, company)
     everywhere = _quantities(source) | _quantities(check.notes)
     common = _quantities(doc.get("summary")) | _quantities(check.notes) | _quantities(
         " ; ".join(f"{k}: {v}" for k, v in skill_rows(doc.get("skills"))))
@@ -320,8 +330,7 @@ def merge_tailored(base: dict, reply, notes: str | None = None, *, posting: str 
             _merge_role(data["experience"][i], entry, common, partial(check.role, doc["experience"][i]), flag)
 
     if "skills" in visible and isinstance(reply.get("skills"), (dict, list)):
-        lines = [_terms(line) for line in (source + "\n" + check.notes).splitlines()]
-        skills = _merge_skills(data.get("skills"), reply["skills"], lines, check.pending, flag)
+        skills = _merge_skills(data.get("skills"), reply["skills"], Evidence(source + "\n" + check.notes), check.pending, flag)
         if skills:
             data["skills"] = skills
 
@@ -396,10 +405,11 @@ def _items(value) -> list[str]:
     return _strings(value) if isinstance(value, list) else claims.cut(str(value or ""))
 
 
-def _merge_skills(base, reply, lines: list[set], pending: dict, flag) -> dict:
+def _merge_skills(base, reply, shown: Evidence, pending: dict, flag) -> dict:
     """The reply's skills without the ones nothing shows, as {category: text}, or {category: list}
     where the résumé has a list. A category that loses all of its items keeps what it had. A
     skill the résumé qualifies ("CISSP (in progress)") stays as the résumé has it."""
+    lines = [_terms(line) for line in shown.lines]
     stored = {label.strip().lower(): (label, value) for label, value in
               (base.items() if isinstance(base, dict) else skill_rows(base))}
     own = [(item, claims.item_status(item)) for _, value in stored.values() for item in _items(value)]
@@ -418,7 +428,7 @@ def _merge_skills(base, reply, lines: list[set], pending: dict, flag) -> dict:
         kept = []
         for item in items:
             use, reason = item, ""
-            if not _shown(item, lines):
+            if not _shown(item, shown, lines):
                 use, reason = None, claims.not_shown([item])
             elif item.lower() not in known:
                 full = next((i for i, status in own if status and _terms(item) and _terms(item) < _terms(i)

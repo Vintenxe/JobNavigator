@@ -244,6 +244,65 @@ def test_the_label_of_a_row_can_qualify_it(label):
     assert data["skills"] == {"Tools": "Go", label: "CKA, CISSP"} and [r["proposed"] for r in review] == ["CKA"]
 
 
+@pytest.mark.parametrize("skill,shown", [("Go", False), ("React", False), ("Spring", False), ("Spring planning", True), ("Excel", True), ("Helm", True)])
+def test_an_ordinary_word_is_no_proof_of_a_skill(skill, shown):
+    base = {"skills": {"Tools": "excel, Helm"}, "experience": [{"company": "Shop", "title": "Clerk", "bullets": [
+        "Supported the go-live", "Reacted to outages", "Did the spring planning"]}]}
+    data, _ = merge_tailored(base, {"skills": {"Tools": f"{skill}, excel"}})
+    assert (skill in data["skills"]["Tools"].split(", ")) is shown
+
+
+# ── names that a word of the résumé seems to show ────────────────────────────
+
+ANA = {"header": {"name": "Ana Ruiz Moreno"}, "summary": "Clerk with 4 years.", "skills": {"Areas": "Accounts payable, Filing, Stock management", "Tools": "Java"},
+       "experience": [{"company": "Shop", "title": "Clerk", "bullets": [
+           "Worked with physicians and registered nurses", "Drafted papers for the audit manager", "Planned the spring gala", "Lead daily meetings"]},
+           {"company": "Bistro Nord", "title": "Sous Chef", "bullets": ["Ran a grill", "Maintained the menu"]}]}
+
+
+@pytest.mark.parametrize("where,text,said", [
+    ("summary", "Clerk with 4 years in AR and AP.", "AR is not"), ("summary", "Clerk with 4 years in AP.", ""),   # her initials; "Accounts payable"
+    ((0, 0), "Sent SMS to physicians and nurses", "SMS is not"),
+    ("summary", "MD with 4 years.", "MD"), ("summary", "Registered nurse with 4 years.", "nurse"),              # she worked with them
+    ("summary", "Audit manager with 4 years.", "manager"), ("summary", "Lead engineer with 4 years.", "Lead"),
+    ("summary", "Chef with 4 years in kitchens.", ""), ("summary", "Executive Chef with 4 years.", "Executive"),
+    ((0, 0), "Partnered with MDs and nurses", ""), ((0, 2), "Planned the annual Spring Gala", ""), ((0, 2), "Planned the gala in Spring Boot", "Spring"),
+    ((0, 1), "Drafted papers in Java for the audit manager", "but not in this role"),
+    ((1, 1), "Pioneered the menu", "claims more"), ((1, 1), "Maintained and extended the menu", "")])
+def test_what_a_word_of_the_resume_shows(where, text, said):
+    kept, review = tailor(where, text, base=ANA)
+    assert (kept == text) is (said == "") and said in (review[0]["reason"] if review else "")
+
+
+def test_a_tool_of_the_skills_is_that_of_the_only_role():
+    base = {**ANA, "experience": ANA["experience"][:1]}
+    text = "Drafted papers in Java for the audit manager"
+    assert tailor((0, 1), text, base=base)[0] == text
+    assert tailor((0, 1), text.replace("Java", "Python"), base=base)[0] != text
+
+
+def test_the_company_of_the_job_is_no_experience():
+    """At the start of a sentence a capital says nothing, so the name has to be known."""
+    for text, used in (("Contoso clerk with 4 years.", False), ("Contented clerk with 4 years.", True)):
+        data, _ = merge_tailored(ANA, {"summary": text}, posting="We sell things.", job_title="Clerk", company="Contoso Ltd")
+        assert (data["summary"] == text) is used
+
+
+def test_a_bullet_may_begin_with_a_word_of_the_job_title():
+    text = "Build and restock the grill"
+    data, review = merge_tailored(ANA, {"experience": [ANA["experience"][0], {**ANA["experience"][1], "bullets": [text, "Maintained the menu"]}]},
+                                  posting="Travel is required.", job_title="Build Engineer")
+    assert (data["experience"][1]["bullets"][0], review) == (text, [])
+    assert merge_tailored(ANA, {"summary": "Build engineer with 4 years."}, posting="Travel is required.", job_title="Build Engineer")[1]
+
+
+def test_a_word_that_is_only_alike_is_not_said_to_be_in_the_resume():
+    base = {"summary": "Clerk.", "experience": [{"company": "Customershop", "title": "Clerk", "bullets": ["Filed papers"]},
+                                                            {"company": "Alpha", "title": "Clerk", "bullets": ["Answered phones"]}]}
+    (item,) = tailor((1, 0), "Answered phones for Customershopping", base=base)[1]
+    assert item["reason"] == "Customershopping is not in the résumé or your notes"
+
+
 # ── the rest ─────────────────────────────────────────────────────────────────
 
 def test_the_names_of_a_posting():
@@ -261,6 +320,19 @@ def test_long_and_odd_documents_are_read_quickly():
                           "skills": {"A": "Okta"}}, notes=text, posting=text)
     assert time.perf_counter() - started < 20
     assert json.dumps(merge_tailored({}, {"summary": "Okta", "skills": {"a": "b"}}))
+
+
+def test_the_time_grows_with_the_length_only():
+    """Thousands of names, all different, as no résumé has them. Looking each one up in the whole
+    text took 20 seconds and more."""
+    def names(ending, n=8000):
+        return " ".join(f"with N{''.join(chr(97 + int(d)) for d in str(i))}{ending}" for i in range(n))
+
+    started = time.perf_counter()
+    for summary, posting in ((names("a"), ""), (names("b"), names("b")), (names("c") + " certification", ""), ("Go React Spring " * 8000, "")):
+        base = {"summary": names("z") + "\ncertified" * 4000, "experience": [{"company": "Acme", "title": "T", "bullets": ["x"]}]}
+        assert merge_tailored(base, {"summary": summary}, posting=posting)[1]
+    assert time.perf_counter() - started < 20
 
 
 @pytest.mark.parametrize("text,amounts", [

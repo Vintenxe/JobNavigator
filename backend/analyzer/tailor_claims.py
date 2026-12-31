@@ -38,19 +38,26 @@ python java javascript typescript golang postgresql postgres mysql mariadb mongo
 confluence workday netsuite sap hubspot marketo zendesk intercom figma photoshop illustrator powershell linux unix vmware
 citrix cisco fortinet crowdstrike sharepoint quickbooks powerbi django nodejs angular graphql elasticsearch datadog
 grafana prometheus github gitlab bitbucket airflow dbt looker pytorch tensorflow kotlin scala perl matlab sas stata
-autocad solidworks revit intune sccm bigquery redshift dynamodb cassandra rabbitmq openshift cloudformation pulumi argocd
+vue autocad solidworks revit intune sccm bigquery redshift dynamodb cassandra rabbitmq openshift cloudformation pulumi argocd
 istio nginx tomcat wordpress shopify magento twilio pagerduty hashicorp siem devops devsecops mlops sql nosql php html css
 selenium cypress playwright junit cucumber webpack nextjs vuejs blockchain cobol fortran sybase teradata informatica alteryx
 qlik zapier marketo pardot mailchimp hootsuite semrush ahrefs seo sem canva wireshark nessus qualys tenable sailpoint
 cyberark duo zscaler proofpoint sentinelone kibana logstash openshift mulesoft boomi soc2 hipaa pci gdpr sox iso
 """.split())
-# Ordinary words that are also tools: a claim only with a capital.
-_TOOL_WORDS = frozenset("""
+# Ordinary words that are also tools: a claim, and a proof, only with a capital (or as an entry of a list).
+TOOL_WORDS = frozenset("""
 react spark swift rust ruby spring oracle slack excel chef puppet flask notion asana vault helm go sentry concur greenhouse
 """.split())
+# What follows, or comes before, one of them when it is only a word: "Go live", "React to", "each Spring".
+_WORD_BEFORE = {"go": "live to beyond above forward ahead out through over into back", "react": "to quickly promptly calmly",
+                "excel": "at in", "spring": "semester term season break sale cleaning summer loaded", "swift": "response responses resolution action",
+                "rust": "proof", "spark": "interest ideas ignition plug plugs", "concur": "with", "slack": "time"}
+_WORD_BEFORE = {word: frozenset(after.split()) for word, after in _WORD_BEFORE.items()}
+_SEASON_RE = re.compile(r"\b(?:each|every|last|this|next|during|by)\s+$", re.IGNORECASE)
 _CREDENTIALS = frozenset("""
 pmp capm cissp ccsp sscp cisa cism crisc ceh oscp ccna ccnp ccie ccda cka ckad cks rhce rhcsa mcse mcsa mcitp itil togaf cpa
 cfa frm shrm phr sphr csm cspo psm prince2 gsec gcih gpen gcia giac comptia phd mba msc bsc nclex leed
+rn lpn lvn np aprn crna cna emt acls bls ccrn md jd dds dvm eit
 """.split())
 # Capitals that name nothing: abbreviations every office uses, and the words of headings and titles
 # that a model likes to capitalise. No tool, no title of rank and no credential belongs here.
@@ -64,12 +71,19 @@ frontend full growth help impact improvement infrastructure integration internal
 logistics maintenance management market marketing migration mobile monitoring network onboarding operation operations
 payment payments performance planning platform platforms process processes procurement product production program project
 projects purchasing quality recruiting regulatory reliability report reporting requirements research resolution response
-review revenue risk sales scheduling security service services site software solution stack stakeholder stakeholders
+review revenue risk sales scheduling security service services site sku software solution stack stakeholder stakeholders
 standard standards strategy success supply support system systems team teams technical technology testing ticket tickets
 tool tools training troubleshooting user users vendor vendors web website workflow workflows years year
 """.split())
 _RANK = frozenset("senior sr principal lead staff head director chief vp vice president executive cto ceo cfo coo ciso cio "
                   "supervisor".split())
+# What a job title is made of besides its field. Of the title a copy is written for, only these may
+# be used without the résumé showing them: no tool, employer, rank or licensed profession is here.
+_ROLE_NOUNS = frozenset("""
+administrator admin advisor agent analyst architect assistant associate consultant coordinator dba designer developer engineer
+expert generalist intern officer operator planner professional programmer representative researcher scientist specialist
+strategist technician technologist tester trainee trainer writer
+""".split())
 
 # Two ways to write one thing. The résumé showing either one shows the other.
 _SAME = [frozenset(g.split("|")) for g in (
@@ -80,13 +94,30 @@ _SAME = [frozenset(g.split("|")) for g in (
     "sso|single sign-on|single sign on", "mfa|2fa|multi-factor authentication|two-factor authentication",
     "sre|site reliability", "dr|disaster recovery", "nlp|natural language processing", "html|html5", "css|css3",
     "bachelor|bachelor's|bachelors|bsc|b.sc|bs|b.s|ba|b.a|beng", "master|master's|masters|msc|m.sc|m.s|m.a|meng", "phd|ph.d|doctorate|doctoral",
-    "rest|restful", "seo|search engine optimization", "siem|security information and event management", "soc2|soc 2")]
+    "rest|restful", "vue|vuejs|vue.js", "rn|registered nurse", "ed|er|emergency department|emergency room",
+    "md|physician|doctor of medicine", "mds|physicians", "lpn|licensed practical nurse", "np|nurse practitioner", "seo|search engine optimization", "siem|security information and event management", "soc2|soc 2")]
+# These letters mean only what _SAME says, or a degree: "Maria Lopez" does not show ML.
+_ONE_MEANING = frozenset(name for group in _SAME for name in group if " " not in name) | {"ms", "ma"}
 # One way only: PostgreSQL shows SQL, and SQL does not show PostgreSQL.
-_SHOWN_BY = {"sql": ("mysql", "postgresql", "postgres", "mariadb", "t-sql", "pl/sql"), "nosql": ("mongodb", "dynamodb", "cassandra"),
+_SHOWN_BY = {"sql": ("mysql", "postgresql", "postgres", "mariadb", "t-sql", "pl/sql", "snowflake", "bigquery", "redshift"), "nosql": ("mongodb", "dynamodb", "cassandra"),
              "linux": ("ubuntu", "debian", "red hat", "rhel", "centos"), "unix": ("linux",),
-             "kubernetes": ("eks", "gke", "aks", "openshift"), "aws": ("ec2", "eks", "s3", "rds"), "gcp": ("gke", "bigquery"),
+             "kubernetes": ("eks", "gke", "aks", "openshift"), "aws": ("ec2", "ecs", "eks", "s3", "rds", "dynamodb", "cloudformation", "redshift"), "gcp": ("gke", "bigquery"),
              "azure": ("aks",), "erp": ("sap", "netsuite", "oracle", "dynamics"), "ehr": ("epic", "cerner", "meditech", "emr"),
-             "emr": ("epic", "cerner", "meditech", "ehr"), "crm": ("salesforce", "hubspot", "dynamics", "zoho")}
+             "emr": ("epic", "cerner", "meditech", "ehr"), "crm": ("salesforce", "hubspot", "dynamics", "zoho"),
+             "python": ("django", "flask", "fastapi", "pandas", "numpy", "pytest", "pytorch"),
+             "javascript": ("react", "angular", "vue", "vue.js", "node.js", "nodejs", "jquery", "typescript"), "java": ("spring", "hibernate"),
+             "php": ("laravel", "symfony"), "ruby": ("ruby on rails", "rails")}
+# Whose product it is may be said of a product the résumé shows. Only names that mean nothing else:
+# "projects" in the résumé does not show Microsoft Project.
+_MAKERS = {"microsoft": "excel azure sharepoint powerpoint visio intune power_bi sql_server active_directory",
+           "amazon": "aws ec2 ecs eks s3 rds redshift dynamodb", "apache": "kafka spark airflow hadoop cassandra tomcat",
+           "google": "bigquery gke gcp", "atlassian": "jira confluence bitbucket", "adobe": "photoshop illustrator indesign",
+           "hashicorp": "terraform vault", "oracle": "netsuite"}
+_MAKERS = {maker: tuple(p.replace("_", " ") for p in products.split()) for maker, products in _MAKERS.items()}
+# Short forms that are looked up as what they stand for, in the résumé and in the new text.
+_WRITTEN_OUT = [(re.compile(short), full) for short, full in (
+    (r"\bMS(?=[ -](?:Project|Office|Excel|Word|SQL|Teams|Access|Visio|Outlook|PowerPoint|Dynamics|SharePoint|Azure|Windows|365)\b)", "Microsoft"),
+    (r"\b[Mm]ed[- ][Ss]urg\b", "medical-surgical"))]
 # What a credential is called when it is written out.
 _LONG_FORMS = {"cpa": "certified public accountant", "pmp": "project management professional", "cfa": "chartered financial analyst",
                "cissp": "certified information systems security professional", "ccna": "cisco certified network associate"}
@@ -188,6 +219,47 @@ _TOKEN_RE = re.compile(r"[^\W_][\w+#.&'’]*")
 _ABBREVIATION_RE = re.compile(r"\b(?:e\.g|i\.e|incl|vs|etc|approx)\.$", re.IGNORECASE)
 _PERIOD_RE = re.compile(r"[qh][1-4]")
 _GERMAN = frozenset("und der die das mit für von bei den im zur zum eine einen".split())
+_ALSO_GERMAN = _GERMAN | frozenset("um am an auf des dem zu sowie nach durch als".split())
+_ENGLISH = frozenset("the and of to with for on by from".split())   # not "at": flatten puts it between title and employer
+_ROMANCE = frozenset("de la le les et du des en el los las del con para por une".split())
+
+
+def _written_out(text) -> str:
+    text = str(text or "").replace("**", "")
+    for short, full in _WRITTEN_OUT:
+        text = short.sub(full, text)
+    return text
+
+
+def is_german(text: str) -> bool:
+    """Whether a whole résumé or posting is in German, by its small words. One bullet has too few."""
+    words = [w.lower() for w in re.findall(r"[^\W\d_]+", text)]
+    small = [w for w in words if w in _ALSO_GERMAN]
+    enough = len(set(small)) >= 2 or (small and re.search(r"[äöüß]", text, re.IGNORECASE))
+    return bool(enough) and len(small) > sum(w in _ENGLISH or w in _ROMANCE for w in words)
+
+
+def _is_english(text: str) -> bool:
+    words = {w.lower() for w in re.findall(r"[^\W\d_]+", text)}
+    return len(words & _ENGLISH) >= 2 and not words & _GERMAN
+
+
+_TOOL_WORD_RE = re.compile(rf"(?<!\w)({'|'.join(sorted(TOOL_WORDS))})(?!\w)", re.IGNORECASE)
+
+
+def _tool_words(text: str) -> dict:
+    """{position: word} of the ordinary words that stand for a tool in `text`: "React screens", not
+    "reacted", "React to outages" or "go-live". Without a capital only as an entry of a list."""
+    found = {}
+    for m in _TOOL_WORD_RE.finditer(text):
+        word, after, before = m.group().lower(), text[m.end():m.end() + 14], text[max(0, m.start() - 10):m.start()]
+        following = re.match(r"[ \t-]*([^\W_]*)", after).group(1).lower()
+        if following in _WORD_BEFORE.get(word, ()) or (word == "spring" and (following[:4].isdigit() or _SEASON_RE.search(before))):
+            continue
+        entry = re.search(r"(?:^|[,;:(/|•\n])\s*$", before) and re.match(r"\s*(?:[,;)/|\n]|$)", after)
+        if m.group()[0].isupper() or (entry and (m.start() < 10 or before.strip())):
+            found[m.start()] = word
+    return found
 
 
 def _starts(text: str, at: int) -> bool:
@@ -216,6 +288,7 @@ def _names(text: str, loose: bool = False, foreign=frozenset()) -> list:
     """[(start, end, token)] of the words that name something: a tool, an employer, a school, a
     credential, a product. `loose`: a plain capital says nothing in this text. `foreign`: names of
     the posting, so that one is seen at the start of a sentence too."""
+    tool_words = _tool_words(text)
     if text.isupper():
         text = text.lower()
     out = []
@@ -227,75 +300,126 @@ def _names(text: str, loose: bool = False, foreign=frozenset()) -> list:
         if not low or low[0].isdigit() or plain in _PLAIN or (singular in _PLAIN and token[:2].isupper()) or _PERIOD_RE.fullmatch(low):
             continue
         capital, first = token[0].isupper(), _starts(text, m.start())
+        if low in TOOL_WORDS:
+            if m.start() in tool_words:
+                out.append((m.start(), m.start() + len(token), token))
+            continue
         body = re.sub(r"['’]s?$", "", token)
-        coded = any(c.isupper() for c in body[1:]) or (capital and any(c.isdigit() for c in body)) or "#" in body or "+" in body
+        coded = any(c.isupper() for c in body[1:]) or (capital and any(c.isdigit() for c in body)) or "#" in body or "+" in body or low.endswith(".js")
         single = len(low) == 1 and (token not in ("R", "C") or text[m.end():m.end() + 1] == "-")
-        if (low in _TOOLS or low in _CREDENTIALS or (capital and low in _TOOL_WORDS)
-                or (coded and not single) or (capital and first and low in foreign)
+        if (low in _TOOLS or low in _CREDENTIALS or (coded and not single) or (capital and low in foreign)
                 or (capital and not first and not single and not loose)):
             out.append((m.start(), m.start() + len(token), token))
     return out
 
 
-def posting_names(posting: str, title: str = "") -> frozenset:
-    """The names a job posting uses, from its running text: words with a capital in mid-sentence
-    that it never writes without one. Headings are skipped, and so are the words of the job title."""
+_WHO_RE = re.compile(r"(?:^|[.!?]\s+)([A-Z][\w&.'-]*)\s+(?:is|was|has|runs|builds|makes|offers|provides|helps|powers|operates|delivers|serves)\b"
+                     r"(?! (?:required|provided|preferred|expected|needed|necessary|offered|important|key|essential|a must|a plus)\b)", re.MULTILINE)
+_NOBODY = frozenset("this that it he she there here what who which where how everyone everything nobody nothing each one our your their "
+                    "all candidate applicant position role salary".split())
+
+
+def posting_names(posting: str, title: str = "", company: str = "") -> frozenset:
+    """The names a job posting uses and never writes without a capital: those in mid-sentence, a
+    sentence's "Fabrikam runs ...", the company, and what `title` says besides the kind of role.
+    Headings are skipped. In German every noun has a capital, so only names with a form of their own count."""
     posting = str(posting or "")[:60_000]
-    usual = set(re.findall(r"(?<![^\W_])[a-z][\w+#.&]*", posting)) | terms(title)
+    usual = set(re.findall(r"(?<![^\W_])[a-z][\w+#.&]*", posting))
+    german = is_german(posting)
     found = set()
     for line in posting.splitlines():
         words = re.findall(r"[^\W\d_]{2,}", line)
-        if len(words) >= 5 and sum(w[0].islower() for w in words) * 2 > len(words):
-            found.update(_low(token) for start, _, token in _names(line) if not _starts(line, start))
-    return frozenset(f for f in found if f not in usual and f not in _PLAIN)
+        if len(words) >= 5 and (german or sum(w[0].islower() for w in words) * 2 > len(words)):
+            found.update(_low(token) for start, _, token in _names(line, german) if not _starts(line, start))
+    if not german:
+        found.update(low for low in map(_low, _WHO_RE.findall(posting)) if low not in _NOBODY)
+        found.update(_low(token) for token in _TOKEN_RE.findall(str(title or "")) if token[0].isupper() and len(token) > 2)
+    found.update(_low(token) for token in _TOKEN_RE.findall(str(company or "")) if token[0].isupper() and len(token) > 2)
+    return frozenset(f for f in found if f not in usual and f not in _PLAIN and f not in _ROLE_NOUNS and f not in _RANK)
 
 
 # ── What the résumé shows ────────────────────────────────────────────────────
 
+_BECAME_RE = re.compile(r"\bpromoted\b|\b(?:acted|acting|served|worked) as\b", re.IGNORECASE)
+
+
 class Evidence:
     """The words of some lines of the résumé, or of the user's notes, ready to be looked up."""
 
-    def __init__(self, text: str):
-        text = str(text or "").replace("**", "")
+    def __init__(self, text: str, person: str = "", role: bool = False):
+        """`person` is read too, but the initials of a name stand for nothing: "Ana Ruiz" is no AR.
+        `role`: the text is one role, whose bullets speak of other people's titles too."""
+        text, person = _written_out(text), _written_out(person)
+        own = len([line for line in text.splitlines() if line.strip()])
+        text = f"{text}\n{person}"
         self.lines = [line for line in text.splitlines() if line.strip()]
         self.text = text.lower().replace("’", "'")
+        self.titles = [line.lower() for line in self.lines if not (role and line.startswith("- ")) or _BECAME_RE.search(line)]
         self.terms, self.initials, self.acronyms = set(), set(), set()
-        for line in self.lines:
+        self.tool_words = set(_tool_words(text).values())
+        self._on = {}   # word → the lines it is on
+        for at, line in enumerate(self.lines):
             words = [_low(w) for w in _TOKEN_RE.findall(line)]
             for word in words:
                 self.terms.add(word)
                 self.terms.update(terms(word))
+                self._on.setdefault(word, set()).add(at)
                 if len(word) > 3 and word.endswith("s"):
                     self.terms.add(word[:-1])
-            letters = [w[0] for w in words if w]
+                    self._on.setdefault(word[:-1], set()).add(at)
+            letters = [w[0] for w in words if w] if at < own else []
             for size in (3, 4, 5):
                 self.initials.update("".join(letters[n:n + size]) for n in range(len(letters) - size + 1))
+            if at < own:   # two letters fit almost anything, so only two capitals side by side, or an entry of a list: "Accounts payable"
+                self.initials.update((a + b).lower() for a, b in re.findall(r"\b([A-Z])[a-z]+[ -](?=([A-Z])[a-z])", line))
+                self.initials.update((a + b).lower() for a, b in re.findall(r"(?:^|[,;:])\s*([^\W\d_])[^\W\d_]+ ([^\W\d_])[^\W\d_]+(?=\s*(?:[,;(]|$))", line))
             self.acronyms.update(a.lower().replace("&", "") for a in re.findall(r"\b[A-Z][A-Z&]{1,4}\b", line))
+        parts = [t for t in self.terms if len(t) <= 60]
+        self._ends = {t[n:] for t in parts for n in range(len(t) - 3)}
+        self._begins = {t[:n] for t in parts for n in range(6, len(t) + 1)}
+        self._said = {}
 
     def phrase(self, words: str) -> bool:
-        return re.search(rf"(?<!\w){re.escape(words)}(?!\w)", self.text) is not None
+        if words not in self._said:
+            self._said[words] = re.search(rf"(?<!\w){re.escape(words)}(?!\w)", self.text) is not None
+        return self._said[words]
 
-    def shows(self, token: str) -> bool:
-        low = _low(token)
-        singular = low[:-1] if low.endswith("s") else low
-        if {low, singular} & self.terms or terms(low) & self.terms:
+    def titled(self, rank: str) -> bool:
+        """Whether the user has this rank. "Drafted papers for the audit manager" makes no manager."""
+        return any(re.search(rf"(?<!\w){re.escape(rank)}(?!\w)", line) for line in self.titles)
+
+    def says(self, name: str) -> bool:
+        """Whether the résumé has this very name. "Go" is not in "go-live", nor React in "reacted"."""
+        if name in TOOL_WORDS:
+            return name in self.tool_words or (name in ("chef", "greenhouse") and self.phrase(name))   # a cook's word too
+        return self.phrase(name)
+
+    def shows(self, token: str, loosely: bool = True) -> bool:
+        """`loosely`: a longer or shorter form of the word does too, "Vertriebsgebiet" for "Vertrieb"."""
+        low = _low(token).removesuffix(".js")
+        names = {low, low[:-1]} if low.endswith("s") else {low}
+        if names & TOOL_WORDS:
+            names &= TOOL_WORDS
+        elif names & self.terms or terms(low) & self.terms or f"{low}.js" in self.terms:
             return True
-        if any(self.phrase(other) for group in _SAME if low in group for other in group):
+        if any(self.says(n) for name in names for n in ({name} & TOOL_WORDS) | set(_SHOWN_BY.get(name, ()))):
             return True
-        if any(self.phrase(other) for other in _SHOWN_BY.get(low, ())):
+        if any(self.says(other) for group in _SAME if names & group for other in group):
             return True
-        if low in _TOOLS or low in _CREDENTIALS:
+        if names & (_TOOLS | TOOL_WORDS | _CREDENTIALS):
             return False
-        letters = singular.replace("&", "")
-        if token[:2].isupper() and 3 <= len(letters) <= 5 and letters in self.initials:   # "SLO" for "service level objective"
+        letters = (low[:-1] if token.endswith("s") else low).replace("&", "")   # "SLAs", and not "SMS"
+        if token[:2].isupper() and 2 <= len(letters) <= 5 and letters not in _ONE_MEANING and letters in self.initials:   # "SLO" for "service level objective"
             return True
-        if len(low) >= 4 and any(t.endswith(low) for t in self.terms):   # "RTOS" for "FreeRTOS"
+        if not loosely:
+            return False
+        if len(low) >= 4 and low in self._ends:   # "RTOS" for "FreeRTOS"
             return True
-        return len(low) >= 6 and any(t.startswith(low) or (len(t) >= 6 and low.startswith(t)) for t in self.terms)
+        return len(low) >= 6 and (low in self._begins or any(low[:n] in self.terms for n in range(6, len(low))))
 
     def on_one_line(self, *tokens) -> bool:
-        wanted = [_low(t) for t in tokens]
-        return any(all(re.search(rf"(?<!\w){re.escape(w)}", line.lower()) for w in wanted) for line in self.lines)
+        found = sorted((self._on.get(_low(t), set()) for t in tokens), key=len)
+        return any(all(at in others for others in found[1:]) for at in found[0])
 
 
 def affirmed(notes) -> str:
@@ -381,11 +505,14 @@ _CLAIMS = [(re.compile(claim, re.IGNORECASE), re.compile(shown or claim, re.IGNO
     (r"\btop[- ]secret\b|\bts\s?/\s?sci\b|\bts clearance\b", r"\btop[- ]secret\b|\bts\b"),
     (r"(?<!customs )\b(?:security )?clearance\b(?! (?:sale|item|stock))|\b(?:secret|security)[- ]cleared\b", r"\bclearance\b|\bcleared\b"),
     (r"\bpolygraph\b", None),
-    (r"\b(?:certified|licensed|licensure|accredited|chartered)\b",
-     r"\bcert|\blicen[cs]|\baccredit|\bcharter|\b(?:" + "|".join(sorted(_CREDENTIALS - {"phd", "mba", "msc", "bsc"})) + r")\b"),
-    (r"\bph\.?\s?d\b|\bdoctora\w+", None),
-    (r"\bmaster'?s (?:degree|in)\b|\bmaster of\b", r"\bmaster'?s\b|\bmaster of\b|\bm\.?(?:sc|eng|ba)\b|\bm\.[sa]\b|(?<!\d )\bms\b(?! (?:sql|office|excel|word|teams|project))"),
+    (r"\b(?:certified|certificated|certifications?|certs?|licensed|licensure|accredited|chartered|certifiée?s?|zertifi\w+|certificad[oa]s?)\b"
+     r"|(?<!ssl )(?<!tls )(?<!digital )(?<!server )(?<!client )(?<!gift )\bcertificates?\b",
+     r"\bcert|\bzertif|\blicen[cs]|\baccredit|\bcharter|\bregistered nurse\b|\b(?:" + "|".join(sorted(_CREDENTIALS - {"phd", "mba", "msc", "bsc"})) + r")\b"),
+    (r"\bph\.?\s?d\b|\bdoctora\w+|\bdoktor\w*|\bpromoviert\w*", None),
+    (r"\bmaster'?s (?:degree|in)\b|\bmaster (?:of|in|en)\b|\bmasterabschluss|\bmaestr[ií]a\b|\bma[iî]trise en\b",
+     r"\bmaster'?s\b|\bmaster (?:of|in|en)\b|\bmasterabschluss|\bmaestr[ií]a\b|\bma[iî]trise en\b|\bm\.?(?:sc|eng|ba)\b|\bm\.[sa]\b|(?<!\d )\bms\b(?! (?:sql|office|excel|word|teams|project))"),
     (r"\bbachelor", r"\bbachelor|\bb\.?(?:sc|s|a|eng|tech)\b"),
+    (r"\bdiplômée?\b|\blicenciad[oa]\b|\blicenciatura\b|\bhochschulabschluss\b|\bdiplom-\w+", r"\bdipl[oô]m|\blicen[cs]|\bmaster|\buniversi|\bhochschul|\bbachelor"),
     (r"(?<![\d-])\b(?:university |college )?degree (?:in|from|holder)\b|\bgraduate of\b",
      r"\bdegree\b|\buniversity\b|\bcollege\b|\bbachelor|\bmaster'?s|\bdiploma\b|\b[bm]\.?(?:sc|s|a|eng|ba)\b|\bph\.?d"),
     (r"\b(?:company|enterprise|organi[sz]ation|firm|nation|world|agency)[- ]?wide\b|\bglobal(?:ly)?\b|\bmultinational\b|\binternational(?:ly)?\b",
@@ -400,15 +527,36 @@ _CLAIMS = [(re.compile(claim, re.IGNORECASE), re.compile(shown or claim, re.IGNO
     (r"\bdata scien\w+", r"\bdata scien"),
     (r"\bpenetration test\w*|\bethical hack\w*", r"\bpen(?:etration)?[- ]?test|\bethical hack"),
     (r"\bcitizen(?:ship)?\b|\bgreen card\b", None),
+    (r"\bnurses?\b(?! (?:station|call|team))", r"\bnurs|\brn\b"),
+    (r"\b(?:attorney|lawyer|solicitor|barrister)\b(?! general)", r"\battorney|\blawyer|\bsolicitor|\bbarrister|\blegal\b|\blaw\b"),
+    (r"\b(?:was|were|been|got)\s+(?:\w+\s+)?promoted\b|\bpromoted (?:to|twice)\b", r"\bpromot"),
+    (r"\bzero[- ]days?\b|\bvulnerabilit\w+", r"\bvulnerab|\bsecurity\b|\bcves?\b|\bexploit"),
+    (r"\b(?:leitung|führung)\s+(?:\w+\s+){0,3}?(?:teams?|mitarbeiter\w*|abteilung)\b", r"\bleit(?:ung|e)|leiter|\bgeleitet|\bführ(?:ung|te)|\bgeführt"),
+    (r"\b(?:encadrement|management|direction)\s+(?:\S+\s+){0,2}?(?:d'une )?(?:équipes?|collaborateurs)\b", r"\bencadr|\bmanag|\bdirig|\bdirection\b|\bchef"),
+    (r"\b(?:dirección|liderazgo|jefatura)\s+(?:\S+\s+){0,3}?(?:equipos?|personas)\b", r"\bdirig|\bdirección|\blider|\bjef[ea]"),
 )]
 _ACTIVE_RE = re.compile(r"\b(?:active|current|valid)\b(?! directory)(?=(?:\s+[\w/+-]+){0,3}\s+(?:clearance|certifi\w+|licen[cs]e)\b|\s+(?:top\s+)?secret\b|\s+ts\b)", re.IGNORECASE)
 _HELD_RE = re.compile(r"\b(?:active|current|valid)\b(?! directory)", re.IGNORECASE)
 _HELD_THING_RE = re.compile(r"\bclearance\b|\bsecret\b|\bcertif|\blicen[cs]|\bts\b", re.IGNORECASE)
 _CERTIFIED_IN_RE = re.compile(r"\b([^\W_][\w+#]*)[- ]certified\b|\bcertified\s+((?:in\s+)?[A-Z][\w+#]*)")
+_CERTIFICATE_RE = re.compile(r"\b(?:certifications?|certificates?|certs?|zertifikate?|zertifizierung(?:en)?)\b", re.IGNORECASE)
+_LISTED_RE = re.compile(r"[\s,/&-]*(?:(?:and|or|und)\b)?[\s,/&-]*")
 _RANK_RE = re.compile(
-    r"\b(senior|sr|principal|director|vice president|vp|chief|head)\b(?!\s+(?:stakeholder|leader|manage|executive|staff|officer|office))"
+    r"\b(senior|sr|principal|director|vice president|vp|chief|head|president|supervisor|foreman|executive(?= (?:chef|director|editor|producer|vice|manager)))\b(?!\s+(?:stakeholder|leader|manage|executive|staff|officer|office))"
     r"|\b(lead) (?:[a-z]+ )?(?:engineer|developer|architect|analyst|designer|consultant|scientist|administrator)\b"
+    r"|\b(?:tech|technical|team|shift|squad|project|engineering)[ -](lead)\b"
+    r"|\b(\w*(?<!beg)leiter(?:in)?|geschäftsführer(?:in)?|directeur|directrice|directora|gerente|jef[ea]|chef(?= d['e]))\b"
     r"|\b(staff) (?:software |site |reliability )*(?:engineer|sre|developer|designer|scientist)\b|\b(manager)\b", re.IGNORECASE)
+# "Lead daily meetings" shows no Lead Engineer.
+_WAS_LEAD_RE = re.compile(r"\b(?:tech|technical|team|shift|squad|project|engineering)[ -]lead(?:er)?\b"
+                          r"|\blead(?:\s*[,/–—-]|\s*$|\s+at\s|\s+(?:[a-z]+\s+){0,2}(?:engineer|developer|architect|analyst|designer|consultant|scientist|administrator|nurse)\b)", re.IGNORECASE)
+_KEPT_UP_RE = re.compile(r"^\W*(?:maintain\w*|support\w*|fix\w*|monitor\w*|operat\w*|used?|administer\w*)\b", re.IGNORECASE)
+_CREATED_RE = re.compile(r"\b(?:architected|founded|pioneered|spearheaded|invented)\b", re.IGNORECASE)
+_EMPLOYER_RE = re.compile(r"\b[Bb]ei\s+((?!Bedarf\b)[A-ZÄÖÜ][\w&-]*[^\Wn])(?!\w)")   # "bei Siemens"; a plain noun has an article or a plural in -n
+# A summary that names one of these says that the user is one. Working with them does not show it.
+_PROFESSIONS = {"nurse": ("nurse", "rn", "lpn", "nursing"), "physician": ("physician", "md"), "surgeon": ("surgeon",), "dentist": ("dentist", "dds"),
+                "pharmacist": ("pharmacist", "pharmd"), "attorney": ("attorney", "lawyer", "jd"), "lawyer": ("lawyer", "attorney", "jd")}
+_PROFESSION_RE = re.compile(rf"\b({'|'.join(_PROFESSIONS)})\b(?!-)", re.IGNORECASE)
 _HELPED_RE = re.compile(r"^\W*(?:assist(?:ed|ing|s)?|help(?:ed|ing|s)?|contribut\w+|participat\w+|shadow(?:ed|ing)|support(?:ed|ing|s)|aided|took part)\b", re.IGNORECASE)
 _HELPED_ANYWHERE_RE = re.compile(r"\b(?:assist\w*|help\w*|contribut\w+|participat\w+|shadow\w*|support\w*|aid(?:ed|ing)|part (?:of|in)|joined)\b", re.IGNORECASE)
 _TOOK_CHARGE_RE = re.compile(r"\b(?:led|leading|architected|spearheaded|directed|headed|managed|owned|drove|oversaw|supervised|founded|pioneered|orchestrated)\b", re.IGNORECASE)
@@ -437,30 +585,43 @@ def _joined(text: str, spans: list) -> list:
 
 def problems(text: str, near: list, everywhere: list, pending: dict, *, source: str | None = None,
              used: list | None = None,
-             summary: bool = False, title: str = "", foreign=frozenset(), numbers: list = ()) -> str:
+             summary: bool = False, german: bool = False, foreign=frozenset(), numbers: list = ()) -> str:
     """Why `text` cannot stand, for the user to read, or "" when nothing speaks against it.
 
     `near` is the evidence for this text (its own role and the sections about the person as a
     whole), `used` the part of it that can show a tool, when that is less, and `everywhere` all of the résumé and the notes. `source` is the text it rewrites, and
-    `numbers` the quantities already found to be new. A summary may open with the title of the job
-    it is written for (the prompt asks for that), but not with a rank or a tool from it."""
-    text = str(text).replace("**", "").replace("’", "'")
-    loose = _capitals_mean_nothing(source or "") or (_capitals_mean_nothing(text) and len(_GERMAN & set(text.lower().split())) >= 2)
+    `numbers` the quantities already found to be new. `german`: the résumé is. A summary may open
+    with the title of the job it is written for (the prompt asks for that): it may call the user an
+    engineer or an analyst, but the rank, the tools and the names of that title need the résumé."""
+    text = _written_out(text).replace("’", "'")
+    loose = (_capitals_mean_nothing(source or "") or (german and not _is_english(text))
+             or (_capitals_mean_nothing(text) and len(_GERMAN & set(text.lower().split())) >= 2))
     where_used = near if used is None else used
-    aimed = (terms(title) - _RANK - _TOOLS - _CREDENTIALS) if summary else set()
     named = _names(text, loose, foreign)
-    absent, elsewhere = [], []
+    words = [(m.start(), _low(m.group())) for m in _TOKEN_RE.finditer(text)]
+    position = {start: n for n, (start, _) in enumerate(words)}
+    absent, elsewhere, made_by = [], [], set()
 
     for start, end, token in named:
+        low = _low(token)
         # A tool in the list of skills was used somewhere, which does not say that it was in this role.
-        tool = _low(token) in _TOOLS or _low(token) in _TOOL_WORDS
-        if any(e.shows(token) for e in (where_used if tool else near)) or terms(token) & aimed or _abbreviated(text, start, near):
+        tool = low in _TOOLS or low in TOOL_WORDS or low.endswith(".js")
+        proof = where_used if tool else near
+        if low in _MAKERS and _names_a_product(text[end:end + 30], _MAKERS[low], where_used):
+            made_by.add(start)
             continue
-        (elsewhere if any(e.shows(token) for e in everywhere) else absent).append((start, end))
+        if low in TOOL_WORDS and position[start] + 1 < len(words) and any(e.phrase(f"{low} {words[position[start] + 1][1]}") for e in near):
+            continue   # "Spring Gala" where the résumé has "the spring gala"
+        if any(e.shows(token) for e in proof) or (summary and low in _ROLE_NOUNS) or _abbreviated(words, position.get(start), near):
+            continue
+        (elsewhere if any(e.shows(token, loosely=False) for e in everywhere) else absent).append((start, end))
+    gone = set(absent)
     for (a, _, one), (b, end, two) in zip(named, named[1:], strict=False):
-        if (_low(one) in _VENDORS and text[a + len(one):b] == " " and (a, a + len(one)) not in absent and (b, end) not in absent
+        if (_low(one) in _VENDORS and a not in made_by and text[a + len(one):b] == " " and (a, a + len(one)) not in gone and (b, end) not in gone
                 and not any(e.on_one_line(one, two) for e in everywhere)):
             absent += [(a, a + len(one)), (b, end)]
+    if loose:
+        absent += [m.span(1) for m in _EMPLOYER_RE.finditer(text) if not any(e.shows(m.group(1)) for e in near)]
 
     lines = [line for e in near for line in e.lines]
     for claim, shown in _CLAIMS:
@@ -479,32 +640,44 @@ def problems(text: str, near: list, everywhere: list, pending: dict, *, source: 
     if summary:
         for rank, m in {m.group(m.lastindex).lower(): m for m in _RANK_RE.finditer(text)}.items():
             shown = {"senior", "sr"} if rank in ("senior", "sr") else {rank}
-            if rank not in aimed and not any(e.phrase(r) for e in near for r in shown):
+            if not (any(_WAS_LEAD_RE.search(x) for x in lines) if rank == "lead" else any(e.titled(r) for e in near for r in shown)):
                 absent.append(m.span(m.lastindex))
+        for name, m in {m.group().lower(): m for m in _PROFESSION_RE.finditer(text)}.items():
+            if not any(e.titled(n) for e in near for n in _PROFESSIONS[name]):
+                absent.append(m.span())
 
     # An overlap ("TS/SCI clearance" and "clearance") is one claim.
-    spans = [s for s in set(absent) if not any(o != s and o[0] <= s[0] and s[1] <= o[1] for o in absent)]
+    spans, reach = [], -1
+    for start, end in sorted(set(absent), key=lambda s: (s[0], -s[1])):
+        if end > reach:
+            spans.append((start, end))
+            reach = end
     out = []
     if numbers or spans:
         out.append(not_shown([*numbers, *_joined(text, spans)]))
     if elsewhere:
         out.append(f"{_spelled(_joined(text, elsewhere))} in the résumé, but not in this role")
-    out += _certified_without_proof(text, lines) if not spans else []
+    out += _certified_without_proof(text, named, lines) if not spans else []
     said = unqualified(text, pending)
     if said:
         out.append(f"The résumé says “{said[:120]}”")
-    if source and _HELPED_RE.search(source) and not _TOOK_CHARGE_RE.search(source) and _TOOK_CHARGE_RE.search(text) and not _HELPED_ANYWHERE_RE.search(text):
+    if source and ((_HELPED_RE.search(source) and not _TOOK_CHARGE_RE.search(source) and _TOOK_CHARGE_RE.search(text) and not _HELPED_ANYWHERE_RE.search(text))
+                   or (_KEPT_UP_RE.search(source) and _CREATED_RE.search(text) and not _CREATED_RE.search(source))):
         out.append(f"The résumé says “{' '.join(source.replace('**', '').split()[:8])}…”, and this claims more")
     if not out and _shares_nothing(text, everywhere):
         out.append("Nothing in the résumé or your notes shows this")
     return ". ".join(out)
 
 
-def _abbreviated(text: str, start: int, near: list) -> bool:
-    """Whether the name at `start` is part of what the résumé has as letters: "Know Your Customer"
+def _names_a_product(after: str, products: tuple, used: list) -> bool:
+    """Whether what follows a maker's name is a product of theirs that the résumé shows: "Amazon ECS"."""
+    after = after.lower()
+    return any(re.match(rf"\s+{re.escape(p)}(?!\w)", after) and any(e.says(p) for e in used) for p in products)
+
+
+def _abbreviated(words: list, at: int | None, near: list) -> bool:
+    """Whether the name at `at` in `words` is part of what the résumé has as letters: "Know Your Customer"
     where it says KYC. Not for a tool, whose letters can stand for anything."""
-    words = [(m.start(), _low(m.group())) for m in _TOKEN_RE.finditer(text)]
-    at = next((n for n, (s, _) in enumerate(words) if s == start), None)
     if at is None or words[at][1] in _TOOLS or words[at][1] in _CREDENTIALS:
         return False
     for size in (3, 4, 5, 2):
@@ -515,16 +688,30 @@ def _abbreviated(text: str, start: int, near: list) -> bool:
     return False
 
 
-def _certified_without_proof(text: str, lines: list) -> list:
-    """"AWS-certified" needs a line about the certificate; AWS in a list of tools is not one."""
-    for m in _CERTIFIED_IN_RE.finditer(text):
-        what = re.sub(r"^in\s+", "", m.group(1) or m.group(2))
+def _certified_without_proof(text: str, named: list, lines: list) -> list:
+    """"AWS-certified" and "AWS and Terraform certifications" need a line about the certificate; AWS
+    in a list of tools is not one."""
+    claimed = [(re.sub(r"^in\s+", "", m.group(1) or m.group(2)), m.group()) for m in _CERTIFIED_IN_RE.finditer(text)]
+    for m in _CERTIFICATE_RE.finditer(text):
+        at = m.start()
+        for start, end, token in reversed([n for n in named if n[1] <= m.start()]):
+            if not _LISTED_RE.fullmatch(text[end:at]):
+                break
+            claimed.append((token, f"{token} {m.group()}"))
+            at = start
+        of = re.match(r"\s+(?:in|for|on|from|with)\s+", text[m.end():])
+        at = m.end() + of.end() if of else len(text)
+        for start, end, token in named:
+            if start >= at and _LISTED_RE.fullmatch(text[at:start]):
+                claimed.append((token, f"{m.group()}{of.group()}{token}"))
+                at = end
+    held = {_low(t) for line in lines if _CREDENTIAL_RE.search(line) for t in _TOKEN_RE.findall(line)} if claimed else ()
+    for what, said in claimed:
         low = _low(what)
-        if low in _CREDENTIALS or low in ("a", "the", "is", "was", "fully", "and", "in", "professional", "professionals"):
+        if low in _CREDENTIALS or low in ("a", "the", "is", "was", "fully", "and", "in", "professional", "professionals", "ssl", "tls", "x.509"):
             continue
-        proof = re.compile(rf"(?<!\w){re.escape(low)}(?!\w)", re.IGNORECASE)
-        if not any(proof.search(x) and _CREDENTIAL_RE.search(x) for x in lines):
-            return [not_shown([m.group()])]
+        if low not in held:
+            return [not_shown([said])]
     return []
 
 
