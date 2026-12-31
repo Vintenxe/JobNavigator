@@ -9,7 +9,8 @@ import { useSettled, useWarm, NBSP, DASH } from '../hooks'
 import { Button, Card, Check, CopyGlyph, Dot, FlaskGlyph, FooterRow, HeaderRow, Heading, Helper, IconButton, Input, Label, Link, Menu, MenuItem, ModalPanel, PageTitle, Pill, Rule, Segmented, Select, Spinner, TableHead, Tag } from '../ui'
 import { BLOCKED_BADGE, MODE_BLOCKS, MODE_TERMS, SOURCE_BLOCKS } from '../sourceBlocks'
 import { useApifyBoards, boardLabel, testCost, usd } from '../apifyBoards'
-import { MODE_OPTIONS, defaultSources, isExtensionMode, isTestable, modeBadge, needsQuery, needsTerm } from '../searchModes'
+import { MODE_OPTIONS, defaultSources, isExtensionMode, isTestable, modeBadge, needsKey, needsQuery, needsTerm } from '../searchModes'
+import { USAJOBS_NOTE, UsajobsChoices, usajobsBits, usajobsCells, usajobsDraft, usajobsError, usajobsPayload } from './usajobs'
 import '../theme.css'
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -59,6 +60,7 @@ const configError = (s) => {
   const term = `${s.search_term || ''}`.trim()
   if (needsTerm(s.search_mode) && !term) return 'Add a search term before running'
   if (needsQuery(s.search_mode) && !(term || `${s.direct_url || ''}`.trim())) return 'Add a search term or a URL before running'
+  if (s.search_mode === 'usajobs') return usajobsError(s)
   return null
 }
 
@@ -108,6 +110,7 @@ const noteFor = (mode) => {
   if (mode === 'eluta') return ['Reads Canadian jobs from employer career sites through the RSS search of eluta.ca: no login and no key. Location is a city with a 50 km radius; empty means all of Canada. Eluta has no remote filter. It allows 10 RSS checks a day from one address, so give each search a run interval of 1440 minutes. One run reads one feed page and at most 6 job pages; the other new jobs wait for the next run.', 'sm-eluta']
   if (mode === 'remote_rocketship') return ['Set the filters on Remote Rocketship (job title, location, minimum salary, remote / hybrid / on-site, visa, industries to exclude, hide ghost jobs) and paste the link of the results page. Every job links to the employer’s own posting (Workday, Greenhouse, Ashby, ...), and its text is read from there: at most 150 new jobs a run, the rest on the next run. The site has no date filter: keep its newest-first order and set Hours old, and the listing stops at the first page older than that.', 'sm-rocketship']
   if (mode === 'hiring_cafe') return ['Set the filters on hiring.cafe (search, places, date posted, seniority, pay) and paste the link of the results page. Every job links to the employer’s own posting (Workday, Greenhouse, Ashby, ...), and its text is read: at most 150 new jobs a run, the rest on the next run. For several titles use hiring.cafe’s Job title box with quotes and OR ("product manager" OR "program manager"); the main search box takes | instead and matches loosely. Use one of hiring.cafe’s own Date posted choices; Hours old filters again on the posting date.', 'sm-hiringcafe']
+  if (mode === 'usajobs') return [USAJOBS_NOTE, 'sm-usajobs']
   if (mode === 'extension') return ['Jobs come from the “Save to Job Feed” button on any website. The filters and auto-score depth below apply to each job as it is saved.', 'sm-levels']
   if (mode === 'linkedin_extension') return ['Jobs are captured while you browse linkedin.com/jobs/collections pages. The filters below are applied on import.', 'sm-levels']
   return null
@@ -168,6 +171,7 @@ const summaryOf = (s, boards = []) => {
   if (m === 'eluta') return `“${s.search_term || ''}” · ${s.location || 'Canada'}${last}`
   if (m === 'remote_rocketship') return `${s.direct_url ? 'Remote Rocketship search' : 'No Remote Rocketship link yet'} · max ${s.results_wanted || 50}${s.hours_old ? ` · ${s.hours_old} h` : ''}${s.require_salary ? ' · require salary' : ''}${last}`
   if (m === 'hiring_cafe') return `${s.direct_url ? 'hiring.cafe search' : 'No hiring.cafe link yet'} · max ${s.results_wanted || 50}${s.require_salary ? ' · require salary' : ''}${last}`
+  if (m === 'usajobs') return [s.search_term && `“${s.search_term}”`, s.location, ...usajobsBits(s.source_options)].filter(Boolean).join(' · ') + ` · max ${s.results_wanted || 50}${last}`
   return `${short(s.direct_url) || 'no URL'}${last}`
 }
 
@@ -182,6 +186,7 @@ const draftOf = (s) => ({
   job_type: s.job_type || 'fulltime', hours_old: s.hours_old ?? 24, results_wanted: s.results_wanted ?? 50,
   max_pages: s.max_pages ?? 50, min_fit_score: s.min_fit_score ?? 0, require_salary: !!s.require_salary,
   sources: [...(s.sources || [])],
+  source_options: usajobsDraft(s.source_options),
   title_include_keywords: (s.title_include_keywords || []).join(', '),
   title_exclude_keywords: (s.title_exclude_keywords || []).join(', '),
   company_filter: (s.company_filter || []).join(', '),
@@ -241,6 +246,7 @@ const toPayload = (d) => {
     p.location = d.location || ''
     p.country = d.country || DEFAULT_COUNTRY
   }
+  if (d.search_mode === 'usajobs') { p.location = d.location || ''; p.source_options = usajobsPayload(d.source_options) }
   return p
 }
 
@@ -413,6 +419,9 @@ function ConfigForm({ d, set }) {
       <Cell key="rw" label="Results wanted · 1–500" mono type="number" min={BOUNDS.results_wanted[0]} max={BOUNDS.results_wanted[1]} value={d.results_wanted} onChange={(v) => set({ results_wanted: v })}
         sub="40 results a page" />,
     )
+  } else if (m === 'usajobs') {
+    fields.push(...usajobsCells({ d, set, Cell, resultsWanted:
+      <Cell key="rw" label="Results wanted · 1–500" mono type="number" min={BOUNDS.results_wanted[0]} max={BOUNDS.results_wanted[1]} value={d.results_wanted} onChange={(v) => set({ results_wanted: v })} /> }))
   } else if (m === 'trulyremote') {
     // The whole board is read on every run; this caps the new jobs whose pages one run opens.
     fields.push(
@@ -459,6 +468,7 @@ function ConfigForm({ d, set }) {
           <Helper>Free; Apify has paid Behance and Hollylist boards as a fallback</Helper>
         </div>
       )}
+      {m === 'usajobs' && <UsajobsChoices d={d} set={set} />}
       {m === 'linkedin_personal' && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
           <Label style={{ marginRight: 3 }}>Collections</Label>
@@ -654,13 +664,14 @@ export default function Searches() {
   // the Apify account; say so, or the card's "Paused" would look like a glitch.
   const notePaused = (row, verb) => {
     if (row?.search_mode === 'apify' && row.active === false) pushToast({ kind: 'success', msg: `“${row.name}” ${verb} paused. Apify bills every run, so resume it once the boards and Results wanted look right` })
+    else if (needsKey(row?.search_mode) && row.active === false) pushToast({ kind: 'success', msg: `“${row.name}” ${verb} paused. Save your key in Settings, run a Test, then resume it` })
   }
   const save = async (s) => {
     if (busy) return
     setBusy(s.id)
     try {
       const { data } = await api.patch(`/searches/${s.id}`, toPayload(draft)); setEditing(null); load(); loadAux()
-      if (s.search_mode !== 'apify' && data?.search_mode === 'apify' && s.active) { bumpCounts(); notePaused(data, 'is') }
+      if (s.search_mode !== data?.search_mode && data?.active === false && s.active) { bumpCounts(); notePaused(data, 'is') }
     } catch (e) { fail(e, 'Could not save this search') }
     finally { if (mounted.current) setBusy(null) }
   }
@@ -834,7 +845,7 @@ export default function Searches() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '14px 16px', background: 'var(--recessed)', borderBottomLeftRadius: 8, borderBottomRightRadius: 8 }}>
               <ConfigForm d={newDraft} set={(p) => setNewDraft((x) => ({ ...x, ...p }))} />
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 12, borderTop: '1px solid var(--line-soft)' }}>
-                <Helper>{newDraft.search_mode === 'apify' ? 'Starts paused: resume it on its card when the boards look right' : 'Runs at the next scheduled scrape after you create it'}</Helper>
+                <Helper>{newDraft.search_mode === 'apify' ? 'Starts paused: resume it on its card when the boards look right' : needsKey(newDraft.search_mode) ? 'Starts paused: save your key in Settings, run a Test, then resume it' : 'Runs at the next scheduled scrape after you create it'}</Helper>
                 <Button variant="secondary" size="sm" onClick={() => { setNewOpen(false); setNewDraft(NEW_DRAFT) }} style={{ marginLeft: 'auto' }}>Cancel</Button>
                 <Button size="sm" onClick={create} busy={busy === 'new'}>{busy === 'new' ? 'Creating…' : 'Create search'}</Button>
               </div>
@@ -1045,6 +1056,8 @@ function TestModal({ test, tab, setTab, onClose }) {
     params.push('Remote Rocketship search', `${cfg.results_wanted} wanted`)
   } else if (cfg.mode === 'hiring_cafe') {
     params.push('hiring.cafe search', `${cfg.results_wanted} wanted`)
+  } else if (cfg.mode === 'usajobs') {
+    params.push(...[cfg.location, ...usajobsBits(cfg.source_options), `${cfg.results_wanted} wanted`].filter(Boolean))
   } else if (cfg.mode === 'trulyremote') {
     params.push('worldwide remote')
     if (cfg.results_wanted) params.push(`${cfg.results_wanted} new per run`)
