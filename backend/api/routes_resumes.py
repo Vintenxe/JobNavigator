@@ -1516,6 +1516,8 @@ def delete_resume(resume_id: str, db: Session = Depends(get_db)):
     children = db.query(Resume).filter(Resume.parent_id == resume_id).all()
     child_ids = [c.id for c in children]
     all_ids = [resume.id] + child_ids
+    from backend.submitted import keep_after_resume
+    keep_after_resume(db, all_ids)   # what an application was sent with stays on record
     # A tracer link can be shared with a cover letter for the same job (same token);
     # the letter outlives the résumé (ON DELETE SET NULL), so release our side of a shared row instead of deleting it and taking the letter's link with it.
     shared = db.query(TracerLink).filter(

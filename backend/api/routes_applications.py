@@ -1,6 +1,6 @@
 """Application management endpoints."""
 import logging
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -48,6 +48,9 @@ class ApplicationCreate(BaseModel):
     status: Optional[str] = None          # applied|interview|offer (Log-application modal)
     applied_at: Optional[str] = None      # ISO date/datetime for back-dated entries
     location: Optional[str] = None        # optional; the feed's territorial filter reads it
+    # The résumé that was sent, kept as it is now. Left out: the job's tailored copy, else the
+    # base résumé called `cv_version_used`. null: not known yet, nothing is kept.
+    resume_id: Optional[str] = None
 
 
 class InterviewCreate(BaseModel):
@@ -310,6 +313,10 @@ def create_application(
     # Generate external_id for dedup (use same normalization as scrapers)
     from backend.scraper._shared.dedup import make_external_id
     external_id = make_external_id(data.company, data.title, data.url)
+    from backend import submitted
+    from backend.accounts.owned import get_owned_or_404
+    from backend.models.db import Resume
+    chosen = get_owned_or_404(db, Resume, data.resume_id) if data.resume_id else None
 
     job = db.query(Job).filter(Job.external_id == external_id).first()
     if not job:
@@ -370,6 +377,9 @@ def create_application(
     if applied_at:
         app.applied_at = applied_at
     db.add(app)
+    if "resume_id" not in data.model_fields_set:
+        chosen = submitted.tailored_copy(db, job.id) or submitted.named_resume(db, data.cv_version_used)
+    submitted.record(db, app, chosen)
     db.commit()
 
     # Auto-create company if it doesn't exist (only on application, not during scraping)
@@ -422,6 +432,12 @@ def list_applications(
     total = q.count()
     apps = q.order_by(desc(Application.updated_at)).offset(offset).limit(limit).all()
 
+    return {"total": total, "applications": _app_dicts(db, apps)}
+
+
+def _app_dicts(db, apps) -> list[dict]:
+    """The API form of `apps`, with what belongs to their jobs loaded once for the whole list."""
+    from backend import submitted
     from backend.models.db import build_company_lookup, Resume, CoverLetter
     lookup = build_company_lookup(db)
     job_ids = [a.job_id for a in apps]
@@ -437,11 +453,88 @@ def list_applications(
             tailored[str(r.job_id)] = r      # asc → last write wins = most recent
     from backend.analyzer.score_keys import resume_names
     names = resume_names(db)
-    return {
-        "total": total,
-        "applications": [_app_to_dict(a, lookup, tailored.get(str(a.job_id)),
-                                      str(a.job_id) in with_letter, names=names) for a in apps],
-    }
+    sent = submitted.views(db, apps)
+    return [{**_app_to_dict(a, lookup, tailored.get(str(a.job_id)), str(a.job_id) in with_letter, names=names),
+             **sent[a.id]} for a in apps]
+
+
+# (JSON key, CSV heading) in the order of the file; plain ASCII headings, which every
+# spreadsheet reads whatever encoding it guesses.
+_EXPORT_COLUMNS = (
+    ("company", "Company"), ("title", "Title"), ("status", "Status"), ("applied_on", "Applied on"),
+    ("next_action", "Next action"), ("next_action_date", "Due"), ("closes_on", "Posting closes"),
+    ("link", "Link"), ("location", "Location"), ("salary", "Salary as posted"), ("resume", "Resume used"),
+    ("cover_letter", "Cover letter"), ("interviews", "Interviews"), ("last_change", "Last change"),
+    ("job_number", "Job number"))
+
+
+def _export_row(a: dict, notes: bool) -> dict:
+    """One application (an `_app_dicts` row) as the export gives it."""
+    def day(value):
+        return (value or "")[:10] or None
+
+    sent, letter = a["submitted_resume"], a["submitted_letter"]
+    row = {
+        "company": a["company"], "title": a["title"], "status": a["status"], "applied_on": day(a["applied_at"]),
+        "next_action": a["next_action"], "next_action_date": a["next_action_date"],
+        "closes_on": day(a["closes_at"]), "link": a["url"], "location": a["location"],
+        "salary": _pay_text(a["pay"]),
+        "resume": sent["name"] if sent else (a["tailored_resume_name"] or a["cv_version_used"]),
+        "cover_letter": letter["name"] if letter else None,
+        "interviews": len(a["interviews"]), "last_change": day(a["updated_at"]), "job_number": a["short_id"]}
+    if notes:
+        row["notes"] = a["notes"]
+    return row
+
+
+def _pay_text(pay: Optional[dict]) -> Optional[str]:
+    """The pay as the posting states it ("USD 90,000 to 110,000 a year"), or None."""
+    if not pay:
+        return None
+    low, high = pay.get("min"), pay.get("max")
+    if low is not None and high is not None:
+        amount = f"{low:,}" if low == high else f"{low:,} to {high:,}"
+    else:
+        amount = f"from {low:,}" if low is not None else f"up to {high:,}"
+    period = pay.get("period")
+    per = f"an {period}" if period == "hour" else f"a {period}" if period else ""
+    return " ".join(p for p in (pay.get("currency"), amount, per) if p)
+
+
+def _csv_cell(value) -> str:
+    """A cell a spreadsheet shows as text: one that starts like a formula gets an apostrophe,
+    because titles and links come from web pages."""
+    text = "" if value is None else str(value)
+    return f"'{text}" if text.lstrip(" ").startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else text
+
+
+@router.get("/export")
+def export_applications(format: Literal["csv", "json"] = "csv", include_notes: bool = False,
+                        db: Session = Depends(get_db)):
+    """This account's applications as a file, newest first. Notes only with `include_notes=true`."""
+    import csv
+    import io
+    import json
+    from fastapi.responses import Response
+    from sqlalchemy.orm import selectinload
+    apps = (db.query(Application).options(selectinload(Application.interviews), selectinload(Application.job))
+            .order_by(desc(Application.applied_at), Application.id).all())
+    rows = [_export_row(a, include_notes) for a in _app_dicts(db, apps)]
+    name = f"applications-{utcnow():%Y-%m-%d}.{format}"
+    if format == "json":
+        content = json.dumps({"format": "jobnavigator-applications", "version": 1,
+                              "exported_at": utcnow().isoformat(), "applications": rows}, ensure_ascii=False, indent=1)
+        media = "application/json"
+    else:
+        columns = _EXPORT_COLUMNS + ((("notes", "Notes"),) if include_notes else ())
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow([heading for _key, heading in columns])
+        writer.writerows([_csv_cell(row[key]) for key, _heading in columns] for row in rows)
+        content, media = out.getvalue(), "text/csv; charset=utf-8"
+    # A lone surrogate in scraped text must not fail the whole file.
+    return Response(content=content.encode("utf-8", "replace"), media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.patch("/{app_id}")
@@ -450,7 +543,8 @@ def update_application(app_id: str, updates: dict, db: Session = Depends(get_db)
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    allowed = {"status", "notes", "next_action", "next_action_date", "cv_version_used", "applied_at"}
+    allowed = {"status", "notes", "next_action", "next_action_date", "cv_version_used", "applied_at", "checklist"}
+    updates = {**updates, **_checked_tracking(updates)}
     if "status" in updates and updates["status"] not in VALID_STATUSES:
         raise HTTPException(status_code=400,
                             detail=f"status must be one of {sorted(VALID_STATUSES)}")
@@ -474,9 +568,99 @@ def update_application(app_id: str, updates: dict, db: Session = Depends(get_db)
     if changed:
         app.updated_at = utcnow()
     db.commit()
-    from backend.models.db import build_company_lookup
-    lookup = build_company_lookup(db)
-    return _app_to_dict(app, lookup)
+    return _app_dicts(db, [app])[0]
+
+
+NEXT_ACTION_MAX = 300
+CHECKLIST_MAX, CHECKLIST_TEXT_MAX = 30, 200
+
+
+def _checked_tracking(updates: dict) -> dict:
+    """The dates, next action and checklist of a PATCH in the form they are stored, or 422. An
+    empty text or null clears the field."""
+    from datetime import date
+    out = {}
+    if "next_action" in updates:
+        text = updates["next_action"]
+        if text is not None and (not isinstance(text, str) or len(text.strip()) > NEXT_ACTION_MAX):
+            raise HTTPException(status_code=422, detail=f"next_action must be text of at most {NEXT_ACTION_MAX} characters")
+        out["next_action"] = (text or "").strip() or None
+    if "next_action_date" in updates:
+        value = updates["next_action_date"]
+        try:
+            out["next_action_date"] = date.fromisoformat(value) if value not in (None, "") else None
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="next_action_date must be a date such as 2027-01-31, or empty")
+    if "applied_at" in updates:
+        out["applied_at"] = _parse_dt(updates["applied_at"])
+        if updates["applied_at"] and out["applied_at"] is None:
+            raise HTTPException(status_code=422, detail="applied_at must be a date such as 2027-01-31")
+    if "checklist" in updates:
+        out["checklist"] = _checked_checklist(updates["checklist"])
+    return out
+
+
+def _checked_checklist(items):
+    """[{text, done}] as stored, None for an empty one, or 422."""
+    if items is None:
+        return None
+    if not isinstance(items, list) or len(items) > CHECKLIST_MAX:
+        raise HTTPException(status_code=422, detail=f"checklist must be a list of at most {CHECKLIST_MAX} steps")
+    out = []
+    for item in items:
+        text = item.get("text") if isinstance(item, dict) else None
+        if (not isinstance(text, str) or not text.strip() or len(text.strip()) > CHECKLIST_TEXT_MAX
+                or not isinstance(item.get("done", False), bool)):
+            raise HTTPException(status_code=422, detail="Each step needs a text of at most "
+                                                        f"{CHECKLIST_TEXT_MAX} characters, and done as true or false")
+        out.append({"text": text.strip(), "done": item.get("done", False)})
+    return out or None
+
+
+@router.post("/{app_id}/submitted")
+def record_submitted(app_id: str, body: Optional[dict] = None, db: Session = Depends(get_db)):
+    """Keep what was sent with this application, as it is now: the résumé `resume_id` (left out:
+    the job's tailored copy) and the job's newest cover letter. Replaces what was kept before."""
+    from backend import submitted
+    from backend.accounts.owned import get_owned_or_404
+    from backend.models.db import Resume
+    app = get_owned_or_404(db, Application, app_id)
+    wanted = (body or {}).get("resume_id")
+    resume = get_owned_or_404(db, Resume, wanted) if wanted else submitted.tailored_copy(db, app.job_id)
+    if resume is None:
+        raise HTTPException(status_code=409, detail="This job has no tailored résumé. Pick the résumé you sent.")
+    submitted.record(db, app, resume)
+    app.updated_at = utcnow()
+    db.commit()
+    return _app_dicts(db, [app])[0]
+
+
+def _pdf_response(made, missing: str):
+    from fastapi.responses import Response
+    from backend.api.routes_resumes import _content_disposition
+    if made is None:
+        raise HTTPException(status_code=404, detail=missing)
+    pdf, stem = made
+    return Response(content=pdf, media_type="application/pdf",
+                    headers={"Content-Disposition": _content_disposition(stem, "pdf")})
+
+
+@router.get("/{app_id}/submitted-resume/pdf")
+async def submitted_resume_pdf(app_id: str, db: Session = Depends(get_db)):
+    """The résumé as it was sent, whatever became of it since. 404 when none was recorded."""
+    from backend import submitted
+    from backend.accounts.owned import get_owned_or_404
+    app = get_owned_or_404(db, Application, app_id)
+    return _pdf_response(await submitted.resume_pdf(db, app), "No résumé was recorded for this application")
+
+
+@router.get("/{app_id}/submitted-letter/pdf")
+async def submitted_letter_pdf(app_id: str, db: Session = Depends(get_db)):
+    """The cover letter as it was sent. 404 when none was recorded."""
+    from backend import submitted
+    from backend.accounts.owned import get_owned_or_404
+    app = get_owned_or_404(db, Application, app_id)
+    return _pdf_response(await submitted.letter_pdf(db, app), "No cover letter was recorded for this application")
 
 
 @router.delete("/{app_id}")
@@ -484,12 +668,8 @@ def delete_application(app_id: str, db: Session = Depends(get_db)):
     app = db.query(Application).filter(Application.id == app_id).first()
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
-    # Deleting the application must also release the job, otherwise it stays
-    # status='applied' forever and keeps counting in the Companies "Apps" column.
-    job = app.job
-    if job is not None and job.status == "applied":
-        job.status = "saved"
-    db.delete(app)
+    from backend.submitted import delete_application as drop
+    drop(db, app)
     db.commit()
     return {"deleted": True}
 
@@ -568,6 +748,7 @@ def bulk_delete_applications(body: dict, db: Session = Depends(get_db)):
     The job each row points at is released back to 'saved' so it stops counting
     as applied, and the row's interviews go with it (delete-orphan cascade).
     """
+    from backend.submitted import delete_application as drop
     ids = _bulk_ids(body)
     deleted = 0
     not_found: list[str] = []
@@ -580,10 +761,7 @@ def bulk_delete_applications(body: dict, db: Session = Depends(get_db)):
         if app is None:
             not_found.append(str(raw))
             continue
-        job = app.job
-        if job is not None and job.status == "applied":
-            job.status = "saved"
-        db.delete(app)
+        drop(db, app)
         deleted += 1
     db.commit()
     return {"deleted": deleted, "not_found": not_found}
@@ -880,7 +1058,9 @@ def prep_bundle(app_id: str, db: Session = Depends(get_db)):
             add("- Location: " + job.location + (" (remote)" if job.remote else ""))
         sal = money(job.salary_min, job.salary_max)
         if sal:
-            add("- Listed salary: " + sal)
+            from backend.api.routes_jobs import _salary_state
+            guess = _salary_state(job) == "estimated"
+            add(("- Estimated salary (from H-1B filings, not from the posting): " if guess else "- Listed salary: ") + sal)
         if job_link(job):
             add("- Posting: " + job_link(job))
     add("- Stage: " + (app.status or "applied").capitalize())
@@ -949,6 +1129,7 @@ def _app_to_dict(a: Application, lookup=None, tailored=None, has_cover_letter=Fa
                  names: dict | None = None) -> dict:
     """Serialize an Application; pass lookup={lowercase: Company} (from build_company_lookup) to populate company_canonical for alias-aware grouping, else it falls back to the raw company name. `names` ({résumé id: name}, score_keys.resume_names) is loaded once by a list caller."""
     from backend.analyzer.score_keys import display_best
+    from backend.api.routes_jobs import _pay, _salary_state
     job = a.job
     raw = job.company if job else None
     canonical_co = (lookup or {}).get((raw or "").lower())
@@ -961,6 +1142,9 @@ def _app_to_dict(a: Application, lookup=None, tailored=None, has_cover_letter=Fa
         "notes": a.notes,
         "next_action": a.next_action,
         "next_action_date": a.next_action_date.isoformat() if a.next_action_date else None,
+        "checklist": a.checklist or [],
+        # the posting's own closing date, read from the job each time (never copied)
+        "closes_at": job.closes_at.isoformat() if (job and job.closes_at) else None,
         "last_email_received": a.last_email_received.isoformat() if a.last_email_received else None,
         "last_email_snippet": a.last_email_snippet,
         "status_transitions": a.status_transitions or [],
@@ -975,6 +1159,9 @@ def _app_to_dict(a: Application, lookup=None, tailored=None, has_cover_letter=Fa
         "location": job.location if job else None,
         "salary_min": job.salary_min if job else None,
         "salary_max": job.salary_max if job else None,
+        # as the feed says it: what the posting states, never the H-1B estimate
+        "pay": _pay(job) if job else None,
+        "salary_state": _salary_state(job) if job else "unknown",
         "source": job.source if job else None,
         "has_cached_page": bool(job.cached_page_html) if job else False,
         "discovered_at": job.discovered_at.isoformat() if (job and job.discovered_at) else None,

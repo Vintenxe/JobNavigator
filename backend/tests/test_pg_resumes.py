@@ -52,3 +52,41 @@ def test_versions_and_backup(database, request):
             assert db.query(m.ResumeVersion).count() == 1
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("database", ["pg_fresh", "pg_upgraded"])
+def test_what_was_sent_outlives_the_resume(database, request):
+    """The foreign keys both ways: a sent version is detached before its résumé goes, and an
+    application whose version goes keeps its row."""
+    from sqlalchemy import text
+    from backend import submitted
+    request.getfixturevalue(database)
+    db = m.SessionLocal()
+    try:
+        owner = db.query(m.Account).filter(m.Account.role == "owner").first().id
+        with use_account(owner, session=db):
+            job = m.Job(external_id="sent-1", company="Acme", title="Dev", url="https://acme.example/1", status="applied")
+            db.add(job)
+            db.flush()
+            made = m.Resume(name="PG sent", is_base=False, job_id=job.id, template="inter", json_data=document())
+            app = m.Application(job_id=job.id)
+            db.add_all([made, app])
+            db.flush()
+            submitted.record(db, app, submitted.tailored_copy(db, job.id))
+            resume_versions.snapshot(db, made, "review")
+            db.commit()
+            assert db.execute(text("SELECT submitted_letter IS NULL AND checklist IS NULL FROM applications WHERE id = :i"),
+                              {"i": app.id}).scalar() is True      # SQL NULL, not the JSON word
+            rr.delete_resume(str(made.id), db=db)
+            db.expire_all()
+            version = db.query(m.ResumeVersion).filter(m.ResumeVersion.id == app.resume_version_id).one()
+            assert version.resume_id is None and version.json_data == document()
+            db.query(m.ResumeVersion).filter(m.ResumeVersion.id == version.id).delete()
+            db.commit()
+            db.expire_all()
+            assert app.resume_version_id is None and submitted.views(db, [app])[app.id]["submitted_resume"] is None
+            submitted.delete_application(db, app)
+            db.commit()
+            assert job.status == "saved"
+    finally:
+        db.close()

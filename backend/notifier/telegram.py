@@ -869,6 +869,8 @@ async def _handle_callback(callback_data: str, message_id: int = None):
                     app = Application(job_id=job.id, status="applied",
                                      status_transitions=[{"from": None, "to": "applied", "at": datetime.now(timezone.utc).isoformat(), "source": "telegram"}])
                     db.add(app)
+                    from backend import submitted
+                    submitted.record(db, app, submitted.tailored_copy(db, job.id))
                 db.commit()
                 return "Marked as applied!"
 

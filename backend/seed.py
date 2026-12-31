@@ -705,6 +705,8 @@ REQUIRED_COLUMN_STATEMENTS = [f"ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c}" fo
     ("jobs", "benefits_evidence TEXT"),
     ("jobs", "ignored_reason VARCHAR(10)"),
     ("personas", "scoring_profile JSONB"),
+    ("applications", "resume_version_id UUID REFERENCES resume_versions(id) ON DELETE SET NULL"),
+    ("applications", "submitted_letter JSONB"), ("applications", "checklist JSONB"),
 )]
 
 
@@ -747,6 +749,8 @@ def run_migrations(db):
         "ALTER TABLE searches ADD COLUMN IF NOT EXISTS company_exclude JSONB DEFAULT '[]'",
         "ALTER TABLE searches ADD COLUMN IF NOT EXISTS max_pages INTEGER DEFAULT 50",
         "ALTER TABLE companies ALTER COLUMN tier DROP NOT NULL",
+        # a version sent with an application outlives its résumé (submitted.py)
+        "ALTER TABLE resume_versions ALTER COLUMN resume_id DROP NOT NULL",
         "ALTER TABLE companies ALTER COLUMN tier SET DEFAULT NULL",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS language_flag",
         "ALTER TABLE jobs DROP COLUMN IF EXISTS language_snippet",
