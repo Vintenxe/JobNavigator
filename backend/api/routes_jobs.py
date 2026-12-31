@@ -1314,10 +1314,11 @@ def create_manual_job(body: dict, background_tasks: BackgroundTasks, db: Session
     return {"id": str(job.id), "created": True, "status": job.status}
 
 
-# Column types for the three fields both job writers accept. Without this a
+# Column types for the fields both job writers accept. Without this a
 # `{"saved": "banana"}` reaches the driver and 500s (R4-T1-11); `status` stays a
 # free string on purpose (the feed invents statuses like "ignored").
-_JOB_UPDATE_TYPES = {"seen": bool, "saved": bool, "status": str}
+_JOB_UPDATE_TYPES = {"seen": bool, "saved": bool, "status": str, "ignored_reason": str}
+_IGNORED_REASONS = ("filter", "body", "copy", "country")     # dedup.mark_ignored
 
 
 def _validate_job_updates(updates: dict, allowed: set) -> None:
@@ -1336,20 +1337,33 @@ def _validate_job_updates(updates: dict, allowed: set) -> None:
         elif not isinstance(value, expected):
             raise HTTPException(status_code=400,
                                 detail=f"{key} must be a string")
+        elif key == "ignored_reason" and value not in _IGNORED_REASONS:
+            raise HTTPException(status_code=400,
+                                detail=f"ignored_reason must be one of {', '.join(_IGNORED_REASONS)}")
 
 
-def _set_by_user(job, key: str, value) -> None:
-    """One field the user set. A status set by hand is the user's own from then on: without the
-    reason a filter left there, no later search takes an Ignored job for one a filter dropped
-    and returns it to the feed (sightings.py)."""
-    if key == "status":
-        job.ignored_reason = None
-    setattr(job, key, value)
+def _set_by_user(job, updates: dict) -> dict:
+    """Set the fields the user changed; returns what they were, for an undo.
+
+    A status set by hand is the user's own from then on: without the reason a filter left there,
+    no later search takes an Ignored job for one a filter dropped and returns it to the feed
+    (sightings.py). So `ignored_reason` is part of what is returned, and an undo that sends it
+    back with the status `ignored` makes the job the filter's again."""
+    before = {}
+    for key in ("status", "seen", "saved"):
+        if key in updates:
+            before[key] = getattr(job, key)
+            setattr(job, key, updates[key])
+    if "status" in updates:
+        if job.ignored_reason:
+            before["ignored_reason"] = job.ignored_reason
+        job.ignored_reason = updates.get("ignored_reason") if job.status == "ignored" else None
+    return before
 
 
 @router.post("/bulk-update")
 def bulk_update_jobs(body: dict, db: Session = Depends(get_db)):
-    """Bulk update multiple jobs at once (status, seen, saved); returns {"updated": count, "not_found": [<ids>], "previous": {<id>: {<key>: <old value>}}} so the frontend can reconcile stale client-side selections and a caller can undo the change."""
+    """Bulk update multiple jobs at once (status, seen, saved); returns {"updated": count, "not_found": [<ids>], "previous": {<id>: {<key>: <old value>}}} so the frontend can reconcile stale client-side selections and a caller can undo the change by sending each job's old values back. They hold `ignored_reason` when the job was one the filters had ignored."""
     import uuid as _uuid
     job_ids = body.get("job_ids") or []
     updates = body.get("updates") or {}
@@ -1357,8 +1371,7 @@ def bulk_update_jobs(body: dict, db: Session = Depends(get_db)):
         raise HTTPException(status_code=422, detail="job_ids must be a list")
     if not isinstance(updates, dict):
         raise HTTPException(status_code=422, detail="updates must be an object")
-    allowed = {"status", "seen", "saved"}
-    _validate_job_updates(updates, allowed)
+    _validate_job_updates(updates, set(_JOB_UPDATE_TYPES))
     count = 0
     not_found: list[str] = []
     previous: dict[str, dict] = {}  # id -> the values before this call, for an undo
@@ -1373,12 +1386,7 @@ def bulk_update_jobs(body: dict, db: Session = Depends(get_db)):
             continue
         job = db.query(Job).filter(Job.id == parsed).first()
         if job:
-            before = {}
-            for k, v in updates.items():
-                if k in allowed:
-                    before[k] = getattr(job, k)
-                    _set_by_user(job, k, v)
-            previous[str(job.id)] = before
+            previous[str(job.id)] = _set_by_user(job, updates)
             count += 1
         else:
             not_found.append(str(job_id))
@@ -1417,11 +1425,8 @@ async def update_job(job_id: str, updates: dict, background_tasks: BackgroundTas
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    allowed = {"seen", "saved", "status"}
-    _validate_job_updates(updates, allowed)
-    for key, value in updates.items():
-        if key in allowed:
-            _set_by_user(job, key, value)
+    _validate_job_updates(updates, set(_JOB_UPDATE_TYPES))
+    previous = _set_by_user(job, updates)
     db.commit()
 
     # Trigger CV scoring when job is saved (respects on_save_action); launched as a tracked
@@ -1494,6 +1499,7 @@ async def update_job(job_id: str, updates: dict, background_tasks: BackgroundTas
                           facts=_feed_facts(db, [job])[job.id])
     result["created_application_id"] = created_application_id
     result["created_company_id"] = created_company_id
+    result["previous"] = previous     # what an undo sends back, as in bulk-update
     return result
 
 

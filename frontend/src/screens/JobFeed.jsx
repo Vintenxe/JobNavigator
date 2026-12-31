@@ -525,14 +525,15 @@ export default function V2JobFeed() {
   }, [])
   // "Applied" is compound — the PATCH also creates an Application and, for an unknown company, a Company row.
   // `created` carries those ids so Undo can delete them; an already-applied/known-company job reports nothing.
-  const showUndo = useCallback((job, prevStatus, prevSaved, msg, created) => {
+  // `reason` is why a filter had ignored the job (the PATCH reports it): sent back, the job is the filter's again.
+  const showUndo = useCallback((job, prevStatus, prevSaved, msg, { created, reason } = {}) => {
     pushToast({ kind: 'undo', msg, action: 'Undo', onAction: async () => {
       try {
         // the application first: DELETE releases its job back to `saved`, so the
         // status PATCH has to be the last word on the job's status
         if (created?.appId) await api.delete(`/applications/${created.appId}`)
         if (created?.coId) await api.delete(`/companies/${created.coId}`)
-        await api.patch(`/jobs/${job.id}`, { status: prevStatus, saved: prevSaved })
+        await api.patch(`/jobs/${job.id}`, { status: prevStatus, saved: prevSaved, ...(reason && { ignored_reason: reason }) })
         fetchJobs(); refreshStats()
         if (created?.appId || created?.coId) {
           pushToast({ kind: 'success', msg: 'Application removed' })
@@ -541,8 +542,8 @@ export default function V2JobFeed() {
       } catch (e) { console.error(e); pushToast({ kind: 'error', msg: `Couldn't undo that — "${job.title}" is unchanged` }); fetchJobs() }
     } })
   }, [pushToast, fetchJobs, refreshStats])
-  const saveJob = async (j) => { const willSave = !j.saved, ps = j.status, pv = j.saved; if (willSave && scoredCount(j) === 0) watchForScore(j.id, j.score_error); if (await patchRemote(j, { saved: willSave, status: willSave ? 'saved' : 'new' })) { showUndo(j, ps, pv, `${willSave ? 'Saved' : 'Unsaved'} "${j.title}"`); if (willSave) track('job_saved') } }
-  const skipJob = async (j) => { const ps = j.status, pv = j.saved; if (await patchRemote(j, { status: 'skip' })) { showUndo(j, ps, pv, `Skipped "${j.title}"`); track('job_skipped') } }
+  const saveJob = async (j) => { const willSave = !j.saved, ps = j.status, pv = j.saved; if (willSave && scoredCount(j) === 0) watchForScore(j.id, j.score_error); const res = await patchRemote(j, { saved: willSave, status: willSave ? 'saved' : 'new' }); if (res) { showUndo(j, ps, pv, `${willSave ? 'Saved' : 'Unsaved'} "${j.title}"`, { reason: res.previous?.ignored_reason }); if (willSave) track('job_saved') } }
+  const skipJob = async (j) => { const ps = j.status, pv = j.saved, res = await patchRemote(j, { status: 'skip' }); if (res) { showUndo(j, ps, pv, `Skipped "${j.title}"`, { reason: res.previous?.ignored_reason }); track('job_skipped') } }
   const opened = (j) => track('job_opened', { link_kind: j?.link_kind || 'none' })
   const applyJob = async (j) => {
     const ps = j.status, pv = j.saved
@@ -551,7 +552,7 @@ export default function V2JobFeed() {
     // only ids this very PATCH created — never a pre-existing row
     const created = { appId: res.created_application_id || null, coId: res.created_company_id || null }
     if (created.appId || created.coId) window.dispatchEvent(new CustomEvent('jn:counts-changed'))
-    showUndo(j, ps, pv, `Applied to "${j.title}"`, created)
+    showUndo(j, ps, pv, `Applied to "${j.title}"`, { created, reason: res.previous?.ignored_reason })
   }
   // "Ignore {company} everywhere" — add to the global company-exclude setting
   // (matches classic ignoreCompany) and drop every job from that company now.
@@ -706,13 +707,13 @@ export default function V2JobFeed() {
     focusAt(i)
   }
   // restore a whole batch: rows can have had different prior statuses, so group them and
-  // send one bulk-update per (status, saved) pair — the same endpoint the forward path used.
+  // send one bulk-update per (status, saved, ignored_reason) — the same endpoint the forward path used.
   const bulkUndo = async (prev) => {
     if (!prev.length) return
     const groups = new Map()
     prev.forEach((p) => {
-      const key = `${p.status}|${p.saved}`
-      if (!groups.has(key)) groups.set(key, { updates: { status: p.status, saved: p.saved }, ids: [] })
+      const key = `${p.status}|${p.saved}|${p.reason || ''}`
+      if (!groups.has(key)) groups.set(key, { updates: { status: p.status, saved: p.saved, ...(p.reason && { ignored_reason: p.reason }) }, ids: [] })
       groups.get(key).ids.push(p.id)
     })
     try {
@@ -731,7 +732,7 @@ export default function V2JobFeed() {
     // the server response only reconciles now, a failure reloads.
     setChecked(new Set())
     patchLocalMany(ids, updates)
-    try { await api.post('/jobs/bulk-update', { job_ids: ids, updates }); refreshStats(); pushToast({ kind: 'undo', msg: `${status === 'saved' ? 'Saved' : 'Skipped'} ${ids.length} job${ids.length === 1 ? '' : 's'}.`, action: 'Undo', onAction: () => bulkUndo(prev) }) }
+    try { const { data } = await api.post('/jobs/bulk-update', { job_ids: ids, updates }); refreshStats(); pushToast({ kind: 'undo', msg: `${status === 'saved' ? 'Saved' : 'Skipped'} ${ids.length} job${ids.length === 1 ? '' : 's'}.`, action: 'Undo', onAction: () => bulkUndo(prev.map((p) => ({ ...p, reason: data?.previous?.[p.id]?.ignored_reason }))) }) }
     catch (e) { console.error(e); pushToast({ kind: 'error', msg: `Could not update ${ids.length} job${ids.length === 1 ? '' : 's'}${e?.response?.data?.detail ? ' — ' + e.response.data.detail : ''}` }); fetchJobs() }   // the optimistic write did not stick — take the server's list back
   }
   // the bulk bar's Score opens the same résumé + depth picker as `r`; scored rows in the

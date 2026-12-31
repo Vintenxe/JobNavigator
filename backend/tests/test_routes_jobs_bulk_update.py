@@ -64,3 +64,16 @@ def test_bulk_update_all_bogus_ids(api_client, test_db):
     assert data.get("updated") == 0
     not_found = data.get("not_found") or []
     assert set(not_found) == {bogus1, bogus2}
+
+
+def test_an_ignored_reason_is_one_the_filters_give(api_client, test_db):
+    from backend.models.db import Job, Setting
+    test_db.add(Setting(key="dashboard_api_key", value=""))
+    job = Job(external_id="r1", company="Acme", title="Engineer", url="https://acme.test/1", status="new")
+    test_db.add(job)
+    test_db.commit()
+    for reason in ("because", 3):
+        updates = {"status": "ignored", "ignored_reason": reason}
+        assert api_client.patch(f"/api/jobs/{job.id}", json=updates).status_code == 400
+        r = api_client.post("/api/jobs/bulk-update", json={"job_ids": [str(job.id)], "updates": updates})
+        assert r.status_code == 400 and "ignored_reason" in r.json()["detail"]

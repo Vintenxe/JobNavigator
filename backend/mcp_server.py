@@ -364,17 +364,20 @@ async def _signed_link(ctx: Context, path: str, **body) -> str:
 
 @_tool(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
 async def update_jobs(ctx: Context, job_ids: list[str], status: Optional[str] = None,
-                      saved: Optional[bool] = None, seen: Optional[bool] = None) -> str:
+                      saved: Optional[bool] = None, seen: Optional[bool] = None,
+                      ignored_reason: Optional[str] = None) -> str:
     """Set `status`, `saved` or `seen` on many jobs in one call.
 
     Usual `status` values: `new`, `saved`, `applied`, `skip`. The reply has `updated`
     (a count), `not_found` (ids) and `previous` ({job_id: the values before this call}).
-    Keep `previous` to undo the change. For an application that was sent, use
+    Keep `previous` to undo the change: send the old values back, `ignored_reason` too when it
+    is there (it is used only together with the status `ignored`). For an application that was sent, use
     `mark_job_applied`: this tool sets the status only and creates no application.
     """
     updates = _present({"status": status, "saved": saved, "seen": seen})
     if not updates:
         raise ToolError("Give at least one of status, saved, seen")
+    updates.update(_present({"ignored_reason": ignored_reason}))
     return await _post(ctx, "/api/jobs/bulk-update", job_ids=job_ids, updates=updates)
 
 

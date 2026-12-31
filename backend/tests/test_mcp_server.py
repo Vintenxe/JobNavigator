@@ -110,6 +110,14 @@ def test_update_jobs_returns_the_previous_values(client, test_db):
     assert {test_db.get(Job, a.id).status, test_db.get(Job, b.id).status} == {"skip"}
 
 
+def test_update_jobs_can_undo_what_it_did_to_a_filtered_job(client, test_db):
+    job = make_job(test_db, status="ignored", ignored_reason="filter")
+    out = _data(_call(client, "update_jobs", {"job_ids": [str(job.id)], "status": "skip"}))
+    _data(_call(client, "update_jobs", {"job_ids": [str(job.id)], **out["previous"][str(job.id)]}))
+    test_db.expire_all()
+    assert (job.status, job.ignored_reason) == ("ignored", "filter")
+
+
 def test_update_jobs_needs_a_field(client, test_db):
     job = make_job(test_db)
     assert _call(client, "update_jobs", {"job_ids": [str(job.id)]})["isError"]
