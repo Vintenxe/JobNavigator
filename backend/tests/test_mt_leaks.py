@@ -180,6 +180,8 @@ def _seed(db, account_id, ids, text, token, persona_id):
             loc_country="US", loc_city=f"city{token}", status="applied", saved=True, seen=False,
             cv_scores={f"Resume {text}": 81}, best_cv=f"Resume {text}", best_cv_score=81,
             scoring_report={f"Resume {text}": {"summary": text}}, h1b_verdict="likely",
+            score_meta={f"Resume {text}": {"depth": "full", "resume_name": text, "model": f"model-{text}"}},
+            score_error=text, score_error_at=now,
             discovered_at=now - timedelta(days=1)))
         # A second, untouched job: new, unscored, unsaved (the feed's default view and
         # the unscored counters only see jobs like this one).
@@ -214,7 +216,8 @@ def _seed(db, account_id, ids, text, token, persona_id):
                           resume_id=ids["resume"], json_data={"greeting": text, "body_paragraphs": [text]}),
             m.Persona(id=persona_id, contact={"name": text, "email": f"{token}@example.com"},
                       work_auth={"note": text}, demographics={}, compensation={"note": text},
-                      preferences={"note": text}, resume_content={"summary": text},
+                      preferences={"note": text}, scoring_profile={"objectives": text},
+                      resume_content={"summary": text},
                       qa_bank=[{"question": text, "answer": text}]),
             m.ActivityLog(id=ids["activity"], type="scrape", message=text, company=co_name,
                           details={"note": text}),

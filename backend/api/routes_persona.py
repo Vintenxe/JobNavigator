@@ -23,6 +23,7 @@ _NODES = {
     "demographics",
     "compensation",
     "preferences",
+    "scoring_profile",
     "resume_content",
     "qa_bank",
 }
@@ -36,6 +37,8 @@ def _to_dict(p: Persona) -> dict:
         "demographics": p.demographics or {},
         "compensation": p.compensation or {},
         "preferences": p.preferences or {},
+        # Read by scoring only (analyzer/scoring_context.py); never by autofill or letters.
+        "scoring_profile": p.scoring_profile or {},
         "resume_content": p.resume_content or {},
         "qa_bank": p.qa_bank or [],
         "created_at": p.created_at.isoformat() if p.created_at else None,
@@ -51,10 +54,17 @@ def get_persona(db: Session = Depends(get_db)):
 
 @router.patch("")
 def update_persona(updates: dict, db: Session = Depends(get_db)):
-    """Replace one or more node values atomically; callers must send the complete intended value of each node they update. Unknown top-level keys → 400."""
+    """Replace one or more node values atomically; callers must send the complete intended value of each node they update. Unknown top-level keys → 400; a scoring_profile value that cannot be used → 422 naming its field."""
     unknown = set(updates.keys()) - _NODES
     if unknown:
         raise HTTPException(status_code=400, detail=f"Unknown persona node(s): {sorted(unknown)}")
+
+    if "scoring_profile" in updates:
+        from backend.analyzer.scoring_context import validate_scoring_profile
+        clean, errors = validate_scoring_profile(updates["scoring_profile"])
+        if errors:
+            raise HTTPException(status_code=422, detail="; ".join(errors))
+        updates = {**updates, "scoring_profile": clean}
 
     p = _account_persona(db)
 

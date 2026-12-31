@@ -7,6 +7,7 @@ from backend.models.db import SessionLocal, Setting, Company, Search, Resume
 from backend.accounts.settings import install_row, put_setting
 from sqlalchemy import text
 from backend.analyzer.llm_client import LOCAL_LLM_URLS, REASONING_EFFORTS
+from backend.analyzer.scoring_context import JOB_TEXT_CHARS_BOUNDS
 
 logger = logging.getLogger("jobnavigator.seed")
 
@@ -188,6 +189,9 @@ DEFAULT_SETTINGS = {
     "tailor_auto_quick_score": ("light", "After tailoring finishes, auto-launch a score chain. Values: 'off' | 'light' | 'full'. Default 'light'. Legacy 'true'='light', 'false'='off'."),
     "prompt_caching_enabled": ("true", "Use Anthropic prompt caching on resume scoring (claude_api only; ~50% cheaper input tokens on same-batch calls). Set false to disable as a rollback lever."),
     "scoring_default_depth": ("light", "Default scoring depth: light or full"),
+    "scoring_candidate_context": ("true", "Send the job-relevant facts confirmed in the Persona (scoring profile, availability, and work authorization when the posting asks for it) with each scoring call: true or false"),
+    "scoring_job_text_chars": ("8000", "How many characters of a posting a scoring call may send (2000-60000). A longer posting keeps its start and the parts on requirements, pay, clearance and employment terms; more characters cost more input tokens"),
+    "scoring_full_scope": ("best", "A Full run over several résumés: best (one call, the report describes the best résumé) or each (one call and one report per résumé)"),
     # Dashboard-only switch: the Jobs pane reads it, nothing on the backend does.
     # The zoom LEVEL itself is per-browser (localStorage), never a setting.
     "feed_zoom_floater": ("true", "Show the + / - zoom control on postings in the Jobs pane"),
@@ -469,6 +473,7 @@ ENUM_SETTING_VALUES = {
     "cover_letter_llm_effort": _EFFORTS,
     "autofill_llm_effort": _EFFORTS,
     "scoring_default_depth": _DEPTHS,
+    "scoring_full_scope": {"best", "each"},
     "on_save_action": {"off"} | _DEPTHS,
     "tailor_auto_quick_score": {"off", "false", "no", "0", "true", "yes", "1", ""} | _DEPTHS,
     "tracer_links_url_style": {"path", "param", "path_jobid", "param_jobid"},
@@ -479,6 +484,14 @@ ENUM_SETTING_VALUES = {
 
 
 LOCAL_URL_SETTING_KEYS = {key for key, _env, _default in LOCAL_LLM_URLS.values()}
+
+
+# Whole numbers with a range of their own; the reader clamps too (scoring_context.job_text_budget).
+INT_SETTING_BOUNDS = {"scoring_job_text_chars": JOB_TEXT_CHARS_BOUNDS}
+
+# Switches where a typo must not count as "on": what this one lets out is personal. GET serves
+# them as JSON booleans, so both spellings are taken.
+BOOL_SETTING_KEYS = {"scoring_candidate_context"}
 
 
 def _cron_error(value: str) -> str | None:
@@ -519,6 +532,14 @@ def invalid_setting_values(updates: dict) -> list:
                 problems.append(f"{key}: must be a whole number (got {value!r})")
             elif int(str(value).strip()) < 0:
                 problems.append(f"{key}: must not be negative (got {value!r})")
+            elif key in INT_SETTING_BOUNDS:
+                low, high = INT_SETTING_BOUNDS[key]
+                if not low <= int(str(value).strip()) <= high:
+                    problems.append(f"{key}: must be from {low} to {high} (got {value!r})")
+            continue
+        if key in BOOL_SETTING_KEYS:
+            if str(value).strip().lower() not in ("true", "false"):
+                problems.append(f"{key}: must be true or false (got {value!r})")
             continue
         if key.endswith("_cron"):
             if not isinstance(value, str):
@@ -1950,6 +1971,7 @@ def seed_persona(db):
         demographics={},
         compensation={},
         preferences={},
+        scoring_profile={},
         resume_content={},
         qa_bank=[],
     )

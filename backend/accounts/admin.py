@@ -310,7 +310,7 @@ def copy_from(db, source_id, new_id, items: Iterable[str], owner_id) -> dict:
             dst = db.query(Persona).filter(Persona.account_id == new_id).first()
             if src is not None and dst is not None:
                 nodes = (["contact", "work_auth", "demographics", "compensation", "preferences",
-                          "resume_content", "qa_bank"] if "persona" in items else ["qa_bank"])
+                          "scoring_profile", "resume_content", "qa_bank"] if "persona" in items else ["qa_bank"])
                 for node in nodes:
                     setattr(dst, node, copy.deepcopy(getattr(src, node)))
                 if "persona" in items:
