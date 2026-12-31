@@ -145,7 +145,7 @@ def test_the_pass_takes_what_any_scoring_search_found(owner):
     assert cs.pass_due(0) is True
     q = db.query(m.Job).filter(cs.unscored_filter(), cs._retry_due(), cs._due(db, "new"))
     rows = q.order_by(m.Job.score_error_at.isnot(None), m.Job.discovered_at.desc().nullslast(), m.Job.id).all()
-    assert [r.external_id for r in rows] == ["seen", "own", "legacy", "failed"]
+    assert [r.external_id for r in rows] == ["seen", "own", "failed"]      # "legacy": not known to be kept
     found = cs.finders_of(db, db.query(m.Job).all())
     assert [s.name for s in found[jobs["seen"]]] == ["full", "off"] and [s.name for s in found[jobs["dropped"]]] == ["off"]
     assert list(cs._texts_for_job(db, None, found[jobs["seen"]])) == ["B"]

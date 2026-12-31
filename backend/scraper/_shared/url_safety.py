@@ -45,6 +45,10 @@ class UnsafeURLError(ValueError):
     """Raised when a URL fails SSRF validation."""
 
 
+class NameNotResolvedError(UnsafeURLError):
+    """The name could not be looked up here, so nothing is known about where it leads."""
+
+
 class ResponseTooLargeError(httpx.HTTPError):
     """The site sent more than the size cap; reading stopped there."""
 
@@ -253,7 +257,7 @@ def resolve_public_http_url(url: str) -> ResolvedURL:
     try:
         infos = _lookup(host)
     except (OSError, UnicodeError) as e:   # gaierror, or a label the idna codec refuses
-        raise UnsafeURLError(f"DNS resolution failed for {host!r}: {e}") from e
+        raise NameNotResolvedError(f"DNS resolution failed for {host!r}: {e}") from e
 
     if not infos:
         raise UnsafeURLError(f"No DNS records for {host!r}")
@@ -376,6 +380,19 @@ def environment_proxy(url: str) -> str | None:
     return proxy if proxy and not proxy_bypass(parts.hostname or "") else None
 
 
+async def resolve_unless_proxied(url: str, proxy: str | None):
+    """The checked address of `url`. None when the operator's proxy opens the connection and this
+    server cannot look the name up, as on a network where only the proxy can: the proxy then
+    decides where it may go. A private address or a local name written out is refused all the same."""
+    try:
+        return await _resolve_public_http_url_async(url)
+    except NameNotResolvedError:
+        if not proxy:
+            raise
+        check_fetch_url_syntax(url)
+        return None
+
+
 class _PublicTransport(httpx.AsyncBaseTransport):
     """Checks and pins every request of one client, so the redirects httpx follows by itself are
     checked too. Each host is resolved once per client and has its own connection pool: two names
@@ -391,8 +408,8 @@ class _PublicTransport(httpx.AsyncBaseTransport):
         url = str(request.url)
         key = (request.url.scheme, request.url.host, request.url.port)
         if key not in self._hosts:
-            target = await _resolve_public_http_url_async(url)
             proxy = environment_proxy(url)
+            target = await resolve_unless_proxied(url, proxy)
             self._hosts[key] = (None if proxy else target, httpx.AsyncHTTPTransport(proxy=proxy))
         target, transport = self._hosts[key]
         if target is None:

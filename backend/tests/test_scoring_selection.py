@@ -104,7 +104,9 @@ def test_a_search_whose_filters_dropped_the_job_did_not_find_it(test_db, cvs):
     job, s = make_job(test_db, description=JD), _search(test_db, depth="full", picks=[cvs["B"]])
     _saw(test_db, job, s, kept=False)
     assert cs.finders_of(test_db, [job]) == {job.id: []} and _names(test_db, job) == ["A"]
-    _saw(test_db, job, s, kept=None)            # a row from before the filters were noted
+    _saw(test_db, job, s, kept=None)            # its filters never ran on the job: no reason to spend money
+    assert _names(test_db, job) == ["A"]
+    _saw(test_db, job, s, kept=True)
     assert _names(test_db, job) == ["B"]
 
 

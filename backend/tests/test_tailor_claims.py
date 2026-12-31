@@ -385,3 +385,10 @@ def test_the_time_grows_with_the_length_only():
 def test_numbers_in_words(text, amounts):
     from backend.analyzer.tailor_merge import _quantities
     assert _quantities(text) == {(float(a), "") for a in amounts}
+
+
+@pytest.mark.parametrize("title", ["Bilingual Customer Service Representative", "Bilingual Teller"])
+def test_a_title_shows_no_language_skill(title):
+    base = {"summary": "Support agent with 6 years.", "experience": [{"company": "Acme", "title": "Support Agent", "bullets": ["Answered calls"]}]}
+    data, review = merge_tailored(base, {"summary": f"{title} with 6 years."}, posting="We answer calls.", job_title=title)
+    assert data["summary"] == base["summary"] and "Bilingual" in review[0]["reason"]

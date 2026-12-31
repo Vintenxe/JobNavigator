@@ -88,8 +88,8 @@ without changing what they check.
 10. A copy of a paused search is created paused. Marking a job applied keeps its
     tailored résumé and letter as sent; without a tailored copy you pick the résumé.
 11. Startup stops on a half-migrated database.
-12. A job is scored automatically when **any** search that found it says so, not only the first, with that
-    search's résumés. A limit per pass exists and is off (Settings › Scoring › Jobs per automatic pass).
+12. A job is scored automatically when **any** search that kept it says so, not only the first, with that
+    search's résumés, while it is at most a week in the feed: an upgrade starts no scoring of old jobs. A limit per pass exists and is off (Settings › Scoring › Jobs per automatic pass).
 
 ## 4. Security review
 

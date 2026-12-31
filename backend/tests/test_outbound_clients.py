@@ -278,3 +278,21 @@ async def test_an_h1b_lookup_follows_no_redirect_inside(monkeypatch):
     with pytest.raises(url_safety.UnsafeURLError):
         await h._fetch_h1bdata("Acme")
     assert made
+
+
+@pytest.mark.asyncio
+async def test_a_name_only_the_operators_proxy_can_look_up_is_left_to_it(monkeypatch):
+    from backend.scraper._shared import url_safety as u
+
+    def no_dns(host):
+        raise OSError("Name or service not known")
+    monkeypatch.setattr(u, "_lookup", no_dns)
+    assert await u.resolve_unless_proxied("https://board.example.com/x", "http://proxy:3128") is None
+    with pytest.raises(u.UnsafeURLError):
+        await u.resolve_unless_proxied("https://board.example.com/x", None)
+    for inside in ("http://10.0.0.5/", "http://127.0.0.1:8000/", "http://localhost/", "http://db.internal/"):
+        with pytest.raises(u.UnsafeURLError):
+            await u.resolve_unless_proxied(inside, "http://proxy:3128")
+    monkeypatch.setattr(u, "_lookup", lambda host: [(2, 1, 6, "", ("10.0.0.5", 0))])
+    with pytest.raises(u.UnsafeURLError):
+        await u.resolve_unless_proxied("https://looks-public.example.com/", "http://proxy:3128")

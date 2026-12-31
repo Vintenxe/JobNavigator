@@ -125,6 +125,11 @@ _SAME = tuple(frozenset(names) for names in (
     ("rhcsa",), ("rhce",), ("gsec",), ("gcih",)))
 _SAME_IN_CONTEXT = tuple(frozenset(names) for names in (
     ("a+",), ("cisa", "information systems auditor"), ("cloud+",), ("data+",), ("project+",), ("tech+",)))
+# Spelled out, these are job titles as well: "3 years as a Cybersecurity Analyst" asks for work, and
+# the same words in a résumé are a job. They name the certification only beside such a word.
+_ALSO_TITLES = frozenset(("cybersecurity analyst", "information security manager", "cloud security professional",
+                          "ethical hacker", "kubernetes administrator", "kubernetes application developer",
+                          "project management professional", "information systems security professional"))
 _CONTEXT = re.compile(r"\bcertif\w*|\bcerts?\b|\blicen[sc]\w*|\bcredential\w*|\baccredit\w*|\bcomptia\b|\bisaca\b", re.I)
 _FILLER = {"comptia", "isc", "isc2", "isaca", "giac", "certified", "certification", "certifications", "certificate",
            "certificates", "cert", "certs", "exam", "ce", "the", "a", "an", "in", "of", "for"}
@@ -168,6 +173,8 @@ def _names(text: str, forms: list, alone: bool, context: str = "") -> bool:
     if not alone and not _CONTEXT.search(f"{context} {text}"):
         return False
     words = _tokens(text)
+    if any(" ".join(f) in _ALSO_TITLES for f in forms) and not _CONTEXT.search(f"{context} {text}"):
+        forms = [f for f in forms if " ".join(f) not in _ALSO_TITLES]
     return any(words[i:i + len(f)] == f for f in forms for i in range(len(words) - len(f) + 1))
 
 

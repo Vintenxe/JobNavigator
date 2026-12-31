@@ -206,3 +206,19 @@ def test_a_batch_tells_how_many_claims_to_check(client, test_db, monkeypatch):
     out = _wait(client, _start(client, jobs, base).json()["batch_id"])
     assert fakes.tailored and out["jobs"][str(jobs[0].id)]["claims_to_check"] == 3
     assert "claims_to_check" not in out["jobs"][str(jobs[1].id)]
+
+
+@pytest.mark.parametrize("name,line", [(n, line) for n, lines in INVENTED_LINES.items() for line in lines])
+def test_a_title_that_ends_in_the_level_i_hides_no_claim(name, line):
+    """"Software Engineer I": the level mark is not the "I" who writes the letter."""
+    document, title, company, posting = _JOBS[name]
+    assert _claims([line], document, f"{title} I", company, posting)
+
+
+def test_a_long_claim_ends_with_a_whole_word():
+    line = ("I negotiated contracts, redesigned forecasting, " + "choreographed weddings, " * 11 + "refurbished bicycles and translated novels.")
+    assert len(line) > 300
+    for claim in _claims([line], *_JOBS["backend"]):
+        assert len(claim["text"]) <= 300
+        after = line[line.index(claim["text"]) + len(claim["text"]):]
+        assert not after[:1].isalnum()

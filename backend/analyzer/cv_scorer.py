@@ -142,13 +142,13 @@ def _rank(search) -> int:
 def finders_of(db, jobs) -> dict:
     """{job.id: [Search]}: the searches that found each job, deepest automatic scoring first, then
     the one on the job itself, then by when they first saw it. A search whose own filters dropped
-    the job did not find it. Two queries for the whole list."""
+    the job did not find it, nor did one that is not known to have kept it. Two queries for the whole list."""
     from backend.models.db import JobSighting, Search
     ids = {j.id: [j.search_id] if j.search_id else [] for j in jobs}
     if not ids:
         return {}
     seen = (db.query(JobSighting.job_id, JobSighting.search_id)
-            .filter(JobSighting.job_id.in_(list(ids)), JobSighting.search_id.isnot(None), JobSighting.kept.isnot(False))
+            .filter(JobSighting.job_id.in_(list(ids)), JobSighting.search_id.isnot(None), JobSighting.kept.is_(True))
             .order_by(JobSighting.first_seen_at, JobSighting.id))
     for job_id, search_id in seen:
         if search_id not in ids[job_id]:
@@ -161,12 +161,19 @@ def finders_of(db, jobs) -> dict:
 
 def _texts_for_job(db, company, finders, default=None, seen: dict | None = None) -> dict:
     """The résumés a job is scored against when nobody names them: the company's selection, else
-    that of the search that found it, else `default` (worked out when None). Of several searches
+    that of the search that found it, else `default` (worked out when None). A company that holds
+    just the default résumé made no choice: the app fills that in itself (accounts/settings.py
+    default_resume_ids), so there the search's selection goes first. Of several searches
     the one that scores deepest decides; among equals the first with a selection. `seen` keeps the
     selections already read, for a caller with many jobs."""
     seen = {} if seen is None else seen
     deepest = [s for s in finders if _rank(s) == _rank(finders[0])]
-    for owner in ([company] if company is not None else []) + deepest:
+    own = [company] if company is not None else []
+    if own and any(s.selected_resume_ids for s in deepest):
+        from backend.accounts.settings import default_resume_ids
+        if list(company.selected_resume_ids or []) == default_resume_ids(db):
+            own = []
+    for owner in own + deepest:
         selected = tuple(getattr(owner, "selected_resume_ids", None) or ())
         if selected and selected not in seen:
             seen[selected] = _selection_texts(db, selected)
@@ -657,10 +664,15 @@ def claimed_jobs() -> frozenset:
     return frozenset(_sweep_claims)
 
 
+# A search that finds a job another one brought in has it scored while it is this new to the feed.
+LATER_FINDER_DAYS = 7
+
+
 def _due(db, status: str):
     """SQL predicate for the jobs an automatic pass takes besides being unscored: the saved ones,
     or those with this status whose company, or any search that found them, scores its jobs. None
     when nothing does."""
+    from datetime import datetime, timedelta, timezone
     from sqlalchemy import and_, func, or_, select
     from backend.models.db import Company, JobSighting, Search
     if status == "saved":
@@ -673,10 +685,14 @@ def _due(db, status: str):
     if names:
         found.append(func.lower(Job.company).in_(list(names)))
     if searches:
-        # The job names the first search only; the others are in its sightings.
+        # The job names the first search only; the others are in its sightings. Those count for a
+        # recent job that passed their own filters: scoring costs money, and the first runs after
+        # an upgrade meet every old posting of the feed again.
+        recent = datetime.now(timezone.utc) - timedelta(days=LATER_FINDER_DAYS)
         found += [Job.search_id.in_(searches),
-                  Job.id.in_(select(JobSighting.job_id).where(JobSighting.search_id.in_(searches),
-                                                              JobSighting.kept.isnot(False)))]
+                  and_(Job.discovered_at >= recent,
+                       Job.id.in_(select(JobSighting.job_id).where(JobSighting.search_id.in_(searches),
+                                                                   JobSighting.kept.is_(True))))]
     return and_(Job.status == status, or_(*found)) if found else None
 
 

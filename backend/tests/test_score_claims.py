@@ -180,3 +180,15 @@ def test_blockers_stay_as_they_are_where_no_evidence_was_asked_for():
     assert X.asks_blocker_evidence(FULL)
     assert not X.asks_blocker_evidence('{"scores": {}, "hard_blockers": ["x"]}')              # no table: nothing was added to it
     assert not X.asks_blocker_evidence('{"requirement_mapping": [], "hard_blockers": "one sentence"}')
+
+
+@pytest.mark.parametrize("name,asked,line,status", [
+    ("CySA+", "3+ years as a Cybersecurity Analyst", "SOC Analyst, Acme, 2019-2024", "met"),
+    ("CISM", "5+ years as an Information Security Manager", "Head of Security, Acme", "met"),
+    ("CySA+", "CySA+ certification required", "Cybersecurity Analyst, Acme, 2019-2024", "not_met"),
+    ("CISM", "CISM certification required", "Information Security Manager, Acme, 2017-2024", "not_met"),
+    ("CKA", "Certified Kubernetes Administrator", "Kubernetes Administrator, Acme", "not_met"),
+    ("CEH", "CEH required", "Certified Ethical Hacker, 2022", "met")])
+def test_a_job_title_is_not_the_certification_of_the_same_words(name, asked, line, status):
+    got = _settle(_row(asked), {"certifications": [{"name": name, "status": "in_progress"}]}, {"Net": f"## Experience\n{line}"})
+    assert got["status"] == status

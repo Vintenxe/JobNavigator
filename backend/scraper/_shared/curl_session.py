@@ -34,9 +34,9 @@ class PublicSession(AsyncSession):
         parts = urlsplit(url)
         key = (parts.scheme.lower(), parts.netloc.lower())
         if key not in self._checked:
-            target = await url_safety._resolve_public_http_url_async(url)
-            host = target.sni_hostname.rstrip(".")
-            if url_safety._literal_ip(host) is None:
+            target = await url_safety.resolve_unless_proxied(url, url_safety.environment_proxy(url))
+            host = target.sni_hostname.rstrip(".") if target else ""
+            if target and url_safety._literal_ip(host) is None:
                 pin = f"{host}:{target.port or (443 if target.tls else 80)}:{','.join(target.ips)}"
                 self.curl_options.setdefault(CurlOpt.RESOLVE, []).append(pin)
             self._checked.add(key)

@@ -89,7 +89,7 @@ strategist technician technologist tester trainee trainer writer
 _TITLE_WORDS = frozenset("""
 academic access accounting acquisition activities actuarial administration administrative admissions advertising aerospace
 agriculture animal area art assembly assistance attendant auditor auto automotive bakery bank banking bar barista bartender
-benefits bilingual biomedical bookkeeper bookkeeping branch brand build building buyer call camp caregiver carpenter case cashier
+benefits biomedical bookkeeper bookkeeping branch brand build building buyer call camp caregiver carpenter case cashier
 catering center centre chain channel chat chemical child childcare city civil claims cleaner cleaning clerical clerk clinical
 collections commerce commercial community companion computer configuration construction controls conversion cook copywriter
 corporate cost counter courier creative credit crew custodian cyber cybersecurity day delivery demand demonstrator dental
@@ -395,11 +395,18 @@ class JobTitle:
     def __init__(self, title: str = "", company: str = "", posting: str = "", own_titles=()):
         """`own_titles`: the titles the user has had, for the rank."""
         title, posting = str(title or ""), str(posting or "")[:60_000]
-        marks = [rf"\b{re.escape(m.group())}\b".replace("\\ ", "[ -]?").replace("\\-", "[ -]?") for m in _LEVEL_MARK_RE.finditer(title)]
+        marks = []
+        for m in _LEVEL_MARK_RE.finditer(title):
+            before = re.findall(r"\w+", title[:m.start()])
+            if m.group() == "I":       # elsewhere it is the writer: "I have used Kafka"
+                marks += [rf"(?<=\b{before[-1]} )I\b"] if before else []
+            else:
+                marks.append(rf"\b{re.escape(m.group())}\b".replace("\\ ", "[ -]?").replace("\\-", "[ -]?"))
         marks += [rf"(?<=\b{word} ){number}\b(?![%.]\d)" for word, number in _NUMBERED_RE.findall(title)]
         self._marks = re.compile("|".join(sorted(marks, key=len, reverse=True))) if marks else None
         found = {_low(t) for t in _TOKEN_RE.findall(title)} - {""}
         barred = {w for m in _LICENSED_RE.finditer(title) for w in map(_low, _TOKEN_RE.findall(m.group()))}
+        barred |= found & {"bilingual", "multilingual", "trilingual"}      # a skill, not a kind of work
         # Claims, also where the posting writes them small, at the start of the summary too.
         self.names = frozenset(barred | found & _PRODUCT_WORDS)
         # A name of one word is the employer's whatever it means; "Acme Solutions" does not take "Solutions".

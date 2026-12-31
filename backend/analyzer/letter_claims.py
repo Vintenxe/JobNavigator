@@ -122,6 +122,14 @@ def _same_text(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("**", "").replace("’", "'")).lower()
 
 
+def _short(text: str) -> str:
+    """At most MAX_TEXT characters, ending with a whole word: the editor looks for it as words."""
+    text = text.strip()
+    if len(text) <= MAX_TEXT:
+        return text
+    return re.sub(r"\W+$", "", text[:MAX_TEXT + 1].rsplit(None, 1)[0])
+
+
 class _Letter:
     """One letter's evidence, and the check of its sentences."""
 
@@ -174,7 +182,7 @@ class _Letter:
             if self._preferred(said):
                 continue
             # A piece that reads otherwise in the letter ("MS Excel") could not be found there again.
-            yield (said if _same_text(said) in whole else sentence)[:MAX_TEXT].strip(), reason
+            yield _short(said if _same_text(said) in whole else sentence), reason
 
     def _preferred(self, said) -> bool:
         """Whether the preferences say it: a notice period, a place, who referred the user. They are
