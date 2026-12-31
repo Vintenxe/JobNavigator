@@ -53,8 +53,10 @@ Run in a Linux container: Python 3.12, Node 22, PostgreSQL 16, Chromium. Outside
 
 The failing browser case, `mt-flows`, fails two checks on the baseline as well: they need an account that
 already has applications. It and `mt-switch` sometimes also stumble at the step that types the owner's PIN, on
-the baseline and on the candidate; the cause was not established. The 77 skipped tests need a live site, a
-running install or Playwright's own browser build; the PDF ones among them were run separately (106). The seven backend tests
+the baseline and on the candidate; the cause was not established. Of the 77 skipped tests, 52 need a
+running install, 16 Playwright's own browser build (the 8 PDF ones were run separately, with the browser of
+this machine), 5 a PostgreSQL `DATABASE_URL` (run separately, pass) and 4 a private dump of the original
+maintainer. The seven backend tests
 that failed on the baseline when their file ran alone (they left a stub of a library behind) were repaired
 without changing what they check.
 
