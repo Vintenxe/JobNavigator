@@ -75,7 +75,7 @@ function Toast({ t, onClose }) {
 // ui: keep — pure layout, no design keys; z-index 80 puts a toast over an open modal (70) and drawer (30)
 export function ToastStack({ toasts, onClose }) {
   return (
-    <div style={{ position: 'fixed', right: 16, bottom: 16, zIndex: 80, display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
+    <div role="status" style={{ position: 'fixed', right: 16, bottom: 16, zIndex: 80, display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
       {toasts.map((t) => <Toast key={t.id} t={t} onClose={() => onClose(t.id)} />)}
     </div>
   )

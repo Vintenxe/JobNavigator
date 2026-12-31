@@ -67,4 +67,16 @@ describe('CopyFrom', () => {
     expect(onCloned).not.toHaveBeenCalled()
     expect(screen.getByText('Globex')).toBeTruthy()
   })
+
+  it('a search with several terms says how many there are', async () => {
+    route(2)
+    const base = get.getMockImplementation()
+    get.mockImplementation((url) => (url === '/searches/clone-sources' ? Promise.resolve({ data: { accounts: [{ ...SOURCES.accounts[0], items: [
+      { id: 's1', name: 'Group', search_term: 'net eng', term_count: 3, location: 'Austin' }, { id: 's2', name: 'One', search_term: 'tpm', term_count: null },
+    ] }] } }) : base(url)))
+    render(<CopyFrom kind="searches" pushToast={() => {}} onCloned={() => {}} />)
+    fireEvent.click(await screen.findByText('Copy from…'))
+    expect(await screen.findByText('net eng +2 more · Austin')).toBeTruthy()
+    expect(screen.getByText('tpm')).toBeTruthy()
+  })
 })

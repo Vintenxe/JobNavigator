@@ -171,7 +171,8 @@ def search_clone_sources(db) -> dict:
             out.append({"id": str(acc["id"]), "name": acc["name"], "color": acc["color"],
                         "role": acc["role"],
                         "items": [{"id": str(s.id), "name": s.name, "search_mode": s.search_mode,
-                                   "search_term": s.search_term, "direct_url": s.direct_url,
+                                   "search_term": s.search_term, "term_count": len(s.search_terms or []) or None,
+                                   "direct_url": s.direct_url,
                                    "location": s.location, "country": s.country,
                                    "active": bool(s.active)} for s in rows]})
     return {"accounts": out}
