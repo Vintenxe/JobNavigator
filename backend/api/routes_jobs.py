@@ -277,7 +277,7 @@ def list_jobs(
 
 
 # The long fields a `brief=1` listing leaves out; `matched_by_count` stays.
-_BRIEF_DROPPED = ("description", "scoring_report", "h1b_jd_snippet", "benefits_evidence", "matched_by")
+_BRIEF_DROPPED = ("description", "scoring_report", "score_meta", "h1b_jd_snippet", "benefits_evidence", "matched_by")
 
 
 def _expand_company_filter(db, company):
@@ -452,10 +452,7 @@ def _stale_reasons(db, jobs) -> dict:
     jobs = [j for j in jobs if j.score_meta]
     if not jobs:
         return {}
-    try:
-        from backend.analyzer.score_meta import stale_reasons_for
-    except ImportError:
-        return {}
+    from backend.analyzer.score_meta import stale_reasons_for
     return stale_reasons_for(db, jobs) or {}
 
 
@@ -1730,7 +1727,8 @@ def _feed_facts(db, jobs) -> dict:
     matched, copies, stale = _matched_by(db, [j.id for j in jobs]), _possible_copies(db, jobs), _stale_reasons(db, jobs)
     scoring = _being_scored()
     return {j.id: {"matched_by": matched.get(j.id, []), "possible_copy_of": copies.get(j.id),
-                   "score_state": _score_state(j, scoring, stale.get(j.id))} for j in jobs}
+                   "score_state": _score_state(j, scoring, stale.get(j.id)),
+                   "stale": stale.get(j.id) or {}} for j in jobs}
 
 
 def _score_state(j, scoring, stale=None) -> str:
@@ -1780,6 +1778,7 @@ def _job_to_dict(j: Job, tailored_resume_id=None, in_flight: list[str] | None = 
     """`names` is {résumé id: name} for the account (score_keys.resume_names), loaded once by a
     list caller; a single job loads it itself. `facts` is the job's entry of `_feed_facts`."""
     from backend.analyzer.score_keys import display, resume_names
+    from backend.analyzer.score_meta import score_meta_view
     if names is None:
         from sqlalchemy.orm import object_session
         sess = object_session(j)
@@ -1789,7 +1788,8 @@ def _job_to_dict(j: Job, tailored_resume_id=None, in_flight: list[str] | None = 
                                       j.cv_score_names, names)
     numeric_scores = [v for v in scores.values() if isinstance(v, (int, float))]
     best_score = max(numeric_scores) if numeric_scores else 0
-    facts = facts or {"matched_by": [], "possible_copy_of": None, "score_state": _score_state(j, (set(), set()))}
+    facts = facts or {"matched_by": [], "possible_copy_of": None, "stale": {},
+                      "score_state": _score_state(j, (set(), set()))}
     return {
         "id": str(j.id),
         "external_id": j.external_id,
@@ -1852,6 +1852,9 @@ def _job_to_dict(j: Job, tailored_resume_id=None, in_flight: list[str] | None = 
         "best_score": best_score,
         "score_state": facts["score_state"],
         "score_error": j.score_error,
+        # Per résumé, named as in `cv_scores`: the depth, model and time of its score, whether its
+        # report belongs to it (`report_current`) and why it is out of date (`stale`).
+        "score_meta": score_meta_view(None, j, stale=facts["stale"], names=names),
         "has_cached_page": bool(j.has_cached_page),
         "page_cached_at": j.page_cached_at.isoformat() if j.page_cached_at else None,
         "seen": j.seen,
